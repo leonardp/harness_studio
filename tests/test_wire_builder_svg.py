@@ -1,0 +1,297 @@
+"""Regression tests for SVG report generation, wire builder editing, and simplified harness wire rows."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest import mock
+
+from studio.catalog import ensure_catalog_tables, upsert_connector, upsert_wire
+from studio.diagram import render_harness_diagram_svg as generate_harness_diagram_svg
+from studio.reports import render_continuity_html_form
+from studio.harness import EndpointRole, Harness, HarnessCable, HarnessConnection, HarnessEndpoint, HarnessRepository
+from nicegui_stubs import install_nicegui_stubs as _install_nicegui_stubs
+
+
+class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
+    def setUp(self) -> None:
+        _install_nicegui_stubs()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / "svg_wire_edit.db"
+        ensure_catalog_tables(self.db_path)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_generate_harness_diagram_svg_and_html_report(self) -> None:
+        with sqlite3.connect(str(self.db_path)) as conn:
+            c1 = upsert_connector(conn, "C-2P", "2-Pin Header", "Header", "male", ["1", "2"])
+            w1 = upsert_wire(conn, "W-2C", "2-Core Wire", "0.25 mm2", "Multi-core", ["BN", "BU"])
+            conn.commit()
+        repo = HarnessRepository(self.db_path)
+        hid = repo.upsert_harness(Harness(dwg_no="DWG-2001", rev="A", title="SVG Test Harness"))
+        repo.upsert_endpoint(
+            HarnessEndpoint(harness_id=hid, designator="X1", connector_id=c1, role=EndpointRole.SOURCE, sort_order=1),
+            ["1", "2"],
+        )
+        repo.upsert_cable(HarnessCable(harness_id=hid, cable_key="W1", wire_id=w1, sort_order=1))
+        repo.replace_connections(
+            hid,
+            [
+                HarnessConnection(
+                    harness_id=hid,
+                    seq=1,
+                    signal_name="VCC_24V",
+                    from_endpoint="X1",
+                    from_pin="1",
+                    cable_key="W1",
+                    cable_core="1",
+                    to_endpoint="",
+                    to_pin="",
+                )
+            ],
+        )
+        bundle = repo.load_bundle(hid)
+        assert bundle is not None
+        svg = generate_harness_diagram_svg(bundle)
+        self.assertIn("<svg", svg)
+        self.assertIn("VCC_24V", svg)
+        html = render_continuity_html_form(bundle, diagram_svg=svg)
+        self.assertIn("VCC_24V", html)
+        self.assertIn("<svg", html)
+
+    def test_wire_edit_and_harness_builder_render(self) -> None:
+        with sqlite3.connect(str(self.db_path)) as conn:
+            upsert_connector(conn, "C-2P", "2-Pin Header", "Header", "male", ["1", "2"])
+            upsert_wire(conn, "W-2C", "2-Core Wire", "0.25 mm2", "Multi-core", ["BN", "BU"])
+            conn.commit()
+        import app as app_mod
+
+        with mock.patch.object(app_mod, "DEFAULT_DB_PATH", self.db_path):
+            ctrl = app_mod.main_page()
+            ctrl.refresh_all(reload_form_fields=True)
+
+
+    def test_wire_builder_card_is_inside_component_builder_tab(self) -> None:
+        views_dir = Path(__file__).resolve().parent.parent / "studio" / "views"
+        cat_src = (views_dir / "admin_catalog_tabs.py").read_text(encoding="utf-8")
+        sig_src = (views_dir / "admin_signal_tabs.py").read_text(encoding="utf-8")
+        conn_builder_pos = cat_src.index('Connector Builder Card')
+        conn_table_pos = cat_src.index('ui.label("Connectors & Terminations")')
+        tab4_pos = cat_src.index('TAB 4: WIRES & CABLES')
+        wire_builder_pos = cat_src.index('ui.label("Wire / Cable Builder")')
+        wire_table_pos = cat_src.index('ui.label("Wires & Cables")')
+        self.assertLess(conn_builder_pos, conn_table_pos)
+        self.assertLess(conn_table_pos, tab4_pos)
+        self.assertLess(tab4_pos, wire_builder_pos)
+        self.assertLess(wire_builder_pos, wire_table_pos)
+        self.assertIn('TAB 5: SIGNAL GROUPS', sig_src)
+
+
+
+    def test_topological_svg_handles_templates_loops_and_cycles_valid_xml(self) -> None:
+        import xml.etree.ElementTree as ET
+        from bootstrap import bootstrap_all
+        from studio.catalog import load_catalog_maps
+        from studio.diagram import render_harness_diagram_svg
+        from studio.harness import HarnessConnection
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = Path(tmp) / "topo_svg.db"
+            res = bootstrap_all(db_file)
+            repo = HarnessRepository(db_file)
+            conns_map, wires_map = load_catalog_maps(db_file)
+
+            for tpl_id in res["templates"].values():
+                b = repo.load_bundle(int(tpl_id))
+                assert b is not None
+                svg = render_harness_diagram_svg(b, conns_map, wires_map)
+                root = ET.fromstring(svg)
+                self.assertTrue(root.tag.endswith("svg"))
+
+            tpl2_id = int(res["templates"]["TPL/PROD-0002"])
+            b2 = repo.load_bundle(tpl2_id)
+            assert b2 is not None
+            w_id = b2.cables[0].wire_id
+            repo.upsert_cable(HarnessCable(tpl2_id, "W2", w_id, 0.5, sort_order=2))
+            conns = list(b2.connections)
+            conns.extend(
+                [
+                    HarnessConnection(
+                        harness_id=tpl2_id,
+                        seq=len(conns) + 1,
+                        signal_name="DTR-DSR",
+                        from_endpoint="X1",
+                        from_pin="4",
+                        cable_key="",
+                        cable_core="",
+                        to_endpoint="X1",
+                        to_pin="6",
+                    ),
+                    HarnessConnection(
+                        harness_id=tpl2_id,
+                        seq=len(conns) + 2,
+                        signal_name="RTS-CTS",
+                        from_endpoint="X2",
+                        from_pin="7",
+                        cable_key="",
+                        cable_core="",
+                        to_endpoint="X2",
+                        to_pin="8",
+                    ),
+                    HarnessConnection(
+                        harness_id=tpl2_id,
+                        seq=len(conns) + 3,
+                        signal_name="FEEDBACK",
+                        from_endpoint="X2",
+                        from_pin="9",
+                        cable_key="W2",
+                        cable_core="1",
+                        to_endpoint="X1",
+                        to_pin="9",
+                    ),
+                ]
+            )
+            repo.replace_connections(tpl2_id, conns)
+            b2_cyc = repo.load_bundle(tpl2_id)
+            assert b2_cyc is not None
+            svg_cyc = render_harness_diagram_svg(b2_cyc, conns_map, wires_map)
+            root_cyc = ET.fromstring(svg_cyc)
+            self.assertTrue(root_cyc.tag.endswith("svg"))
+            self.assertIn('class="connector-loop"', svg_cyc)
+            self.assertIn("DTR-DSR", svg_cyc)
+            self.assertIn("RTS-CTS", svg_cyc)
+
+
+    def test_wide_daisy_chain_folds_into_printable_bands_and_report_has_print_css(self) -> None:
+        import re
+        import xml.etree.ElementTree as ET
+        from bootstrap import bootstrap_all
+        from studio.catalog import load_catalog_maps
+        from studio.diagram import render_harness_diagram_svg
+        from studio.reports import render_manufacturing_overview_html
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = Path(tmp) / "folded_svg.db"
+            res = bootstrap_all(db_file)
+            repo = HarnessRepository(db_file)
+            conns_map, wires_map = load_catalog_maps(db_file)
+
+            b1 = repo.load_bundle(int(res["templates"]["TPL/PROD-0001"]))
+            assert b1 is not None
+            svg1 = render_harness_diagram_svg(b1, conns_map, wires_map)
+            root = ET.fromstring(svg1)
+            self.assertTrue(root.tag.endswith("svg"))
+
+            m = re.search(r'viewBox="0 0 (\d+) (\d+)"', svg1)
+            self.assertIsNotNone(m)
+            assert m is not None
+            w_px, h_px = int(m.group(1)), int(m.group(2))
+            # Folded width stays compact for A4 printing (was 3018 px unfolded!)
+            self.assertLessEqual(w_px, 1300)
+            self.assertGreater(h_px, 400)
+            self.assertIn('class="connector-continuation"', svg1)
+            self.assertIn("3 folded rows", svg1)
+            self.assertIn('data-designator="X1" data-col="0" data-band="0"', svg1)
+            self.assertIn('data-designator="X6" data-col="10" data-band="2"', svg1)
+
+            mfg_html = render_manufacturing_overview_html(b1, conns_map, wires_map, diagram_svg=svg1)
+            self.assertIn("@page { margin: 12mm; }", mfg_html)
+            self.assertIn("break-inside: avoid", mfg_html)
+
+
+    def test_cross_band_folded_wires_stay_in_bounds_and_avoid_node_overlap(self) -> None:
+        import re
+        import xml.etree.ElementTree as ET
+        from bootstrap import bootstrap_all
+        from studio.catalog import load_catalog_maps
+        from studio.diagram import render_harness_diagram_svg
+        from studio.harness import HarnessConnection
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = Path(tmp) / "cross_band_svg.db"
+            res = bootstrap_all(db_file)
+            repo = HarnessRepository(db_file)
+            conns_map, wires_map = load_catalog_maps(db_file)
+
+            tpl1_id = int(res["templates"]["TPL/PROD-0001"])
+            b1 = repo.load_bundle(tpl1_id)
+            assert b1 is not None
+            wid = b1.cables[0].wire_id
+            repo.upsert_cable(HarnessCable(tpl1_id, "W6", wid, 0.5, sort_order=6))
+            conns = list(b1.connections)
+            s0 = len(conns) + 1
+            conns.extend(
+                [
+                    HarnessConnection(tpl1_id, s0, "X1", "1", "1", "CROSS_A", "W6", "X6", "1"),
+                    HarnessConnection(
+                        tpl1_id, s0 + 1, "X1", "2", "2", "CROSS_B", "W6", "X6", "2",
+                        resistor_ohm=120.0, resistor_tol_pct=1.0, resistor_power_w=0.25, resistor_pn="R120",
+                    ),
+                    HarnessConnection(tpl1_id, s0 + 2, "X3", "3", "", "X3_TO_X6", "", "X6", "3"),
+                    HarnessConnection(tpl1_id, s0 + 3, "X6", "4", "", "FB_X6_X1", "", "X1", "4"),
+                    HarnessConnection(tpl1_id, s0 + 4, "X1", "3", "", "LP_X1", "", "X1", "4"),
+                    HarnessConnection(tpl1_id, s0 + 5, "X6", "1", "", "LP_X6", "", "X6", "2"),
+                ]
+            )
+            repo.replace_connections(tpl1_id, conns)
+            b1_cross = repo.load_bundle(tpl1_id)
+            assert b1_cross is not None
+
+            svg = render_harness_diagram_svg(b1_cross, conns_map, wires_map)
+            root = ET.fromstring(svg)
+            vb = [float(v) for v in root.attrib["viewBox"].split()]
+            cw, ch = vb[2], vb[3]
+            ns = {"s": "http://www.w3.org/2000/svg"}
+
+            node_boxes = []
+            for g in root.findall(".//s:g", ns):
+                if g.attrib.get("class", "") in ("connector-node", "cable-node", "connector-continuation"):
+                    r = g.find("s:rect", ns)
+                    if r is not None:
+                        rx, ry, rw, rh = float(r.attrib["x"]), float(r.attrib["y"]), float(r.attrib["width"]), float(r.attrib["height"])
+                        node_boxes.append((rx, ry, rx + rw, ry + rh))
+
+            num_re = re.compile(r"([MLC])\s*([^MLC]+)")
+            cross_paths = []
+            for p in root.findall(".//s:path", ns):
+                pts = []
+                for _cmd, body in num_re.findall(p.attrib["d"]):
+                    nums = [float(n) for n in re.findall(r"-?\d+(?:\.\d+)?", body)]
+                    for i in range(0, len(nums) - 1, 2):
+                        px, py = nums[i], nums[i + 1]
+                        self.assertGreaterEqual(px, 0.0)
+                        self.assertLessEqual(px, cw)
+                        self.assertGreaterEqual(py, 0.0)
+                        self.assertLessEqual(py, ch)
+                        pts.append((px, py))
+                if p.attrib.get("class") == "cross-band-wire":
+                    cross_paths.append(tuple(pts))
+                    for seg_i in (2, 3, 4):
+                        ax, ay = pts[seg_i]
+                        bx, by = pts[seg_i + 1]
+                        xlo, xhi = min(ax, bx), max(ax, bx)
+                        ylo, yhi = min(ay, by), max(ay, by)
+                        for nx1, ny1, nx2, ny2 in node_boxes:
+                            overlaps = xhi > nx1 + 0.5 and xlo < nx2 - 0.5 and yhi > ny1 + 0.5 and ylo < ny2 - 0.5
+                            self.assertFalse(overlaps, f"Cross-band segment {(ax, ay)}->{(bx, by)} overlaps node {(nx1, ny1, nx2, ny2)}")
+
+            for t in root.findall(".//s:text", ns):
+                tx, ty = float(t.attrib["x"]), float(t.attrib["y"])
+                self.assertGreaterEqual(tx, 0.0)
+                self.assertLessEqual(tx, cw)
+                self.assertGreaterEqual(ty, 0.0)
+                self.assertLessEqual(ty, ch)
+
+            uniq_cross = list(dict.fromkeys(cross_paths))
+            self.assertEqual(len(uniq_cross), 4)
+            bus_xs = [pts[3][0] for pts in uniq_cross]
+            self.assertEqual(len(bus_xs), len(set(bus_xs)))
+            # Verify no old out-of-bounds text stubs remain
+            self.assertNotIn("→ X6:", svg)
+
+
+if __name__ == "__main__":
+    unittest.main()

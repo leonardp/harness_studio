@@ -1,0 +1,322 @@
+import sqlite3
+import tempfile
+from pathlib import Path
+import unittest
+
+from studio.catalog import ensure_catalog_tables, load_catalog_maps, upsert_connector, upsert_wire
+from studio.diagram import render_harness_diagram_svg
+from studio.harness import (
+    ConnectorSpec,
+    EndpointRole,
+    Harness,
+    HarnessBundle,
+    HarnessCable,
+    HarnessConnection,
+    HarnessEndpoint,
+    HarnessRepository,
+    WireSpec,
+    normalize_signal_label,
+)
+from studio.reports import (
+    DEFAULT_LOOP_MAX_RESISTANCE_OHM,
+    DEFAULT_MIN_INSULATION_MOHM,
+    _parse_gauge_area_mm2,
+    build_collapsed_isolation_rows,
+    build_continuity_test_rows,
+    compute_max_resistance_ohm,
+    render_continuity_html_form,
+    render_manufacturing_overview_html,
+)
+
+
+class TestContinuityAcceptanceReport(unittest.TestCase):
+    def test_html_atr_generated_with_rows_and_diagram(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = Path(tmp) / "cont_catalog.db"
+            ensure_catalog_tables(db_file)
+            with sqlite3.connect(str(db_file)) as conn:
+                c_id = upsert_connector(conn, "CONN-3P", "3-Pin Connector", "Molex KK 254", "female", ["1", "2", "3"])
+                w_id = upsert_wire(conn, "WIRE-3C", "3-Core 0.25mm2", "0.25 mm2", "Multi-core", ["BN", "BU", "BK"])
+                conn.commit()
+            repo = HarnessRepository(db_file)
+            hid = repo.upsert_harness(
+                Harness(
+                    dwg_no="DWG-200",
+                    title="Control Cable",
+                    rev="B",
+                    cat_l1="Custom",
+                    cat_l2="Test",
+                    length_m=0.80,
+                )
+            )
+            repo.upsert_endpoint(HarnessEndpoint(harness_id=hid, designator="X1", connector_id=c_id, role=EndpointRole.SOURCE, sort_order=1), pin_nums=["1", "2", "3"])
+            repo.upsert_endpoint(HarnessEndpoint(harness_id=hid, designator="X2", connector_id=c_id, role=EndpointRole.ENDPOINT, sort_order=2), pin_nums=["1", "2", "3"])
+            repo.upsert_cable(HarnessCable(harness_id=hid, cable_key="W1", wire_id=w_id, length_m=0.80, sort_order=1))
+            repo.replace_connections_1to1(hid, 3, cable_key="W1", from_endpoint="X1", to_endpoint="X2")
+
+            conns_map, wires_map = load_catalog_maps(db_file)
+            bundle = repo.load_bundle(hid)
+            assert bundle is not None
+
+            rows = build_continuity_test_rows(bundle, conns_map, wires_map)
+            self.assertEqual(len(rows), 3)
+
+            html_txt = render_continuity_html_form(bundle, conns_map, wires_map, diagram_svg="<svg><rect/></svg>")
+            self.assertIn("DWG-200", html_txt)
+            self.assertIn("Harness Wiring Drawing", html_txt)
+            self.assertIn("<svg><rect/></svg>", html_txt)
+            self.assertIn(f"{DEFAULT_MIN_INSULATION_MOHM} M&Omega;", html_txt)
+            self.assertNotIn("Active Test Nets", html_txt)
+
+    def test_gauge_parsing_and_resistance_threshold(self) -> None:
+        self.assertAlmostEqual(_parse_gauge_area_mm2("0.25 mm2") or 0.0, 0.25, places=6)
+        r_max = compute_max_resistance_ohm(1.0, "0.25 mm2", base_max_ohm=0.1)
+        self.assertGreater(r_max, 0.1)
+
+    def test_collapsed_net_isolation_rows_deduplicate_daisy_chains(self) -> None:
+        c1 = ConnectorSpec(id=1, name="KK254", conn_type="Molex KK 254", subtype="female", pin_count=2, rated_current_a=3.0)
+        w1 = WireSpec(id=1, name="2x0.25", wirecount=2, gauge="0.25 mm2", colors=["BK", "RD"])
+        bundle = HarnessBundle(
+            harness=Harness(id=1, dwg_no="DWG-ISO-1", title="Daisy Chain", rev="A", length_m=0.5),
+            endpoints=[
+                HarnessEndpoint(id=1, harness_id=1, designator="X1", connector_id=1, role=EndpointRole.SOURCE, sort_order=1),
+                HarnessEndpoint(id=2, harness_id=1, designator="X2", connector_id=1, role=EndpointRole.BRANCH, sort_order=2),
+                HarnessEndpoint(id=3, harness_id=1, designator="X3", connector_id=1, role=EndpointRole.ENDPOINT, sort_order=3),
+            ],
+            cables=[
+                HarnessCable(id=1, harness_id=1, cable_key="W1", wire_id=1, length_m=0.25, wirecount=2),
+                HarnessCable(id=2, harness_id=1, cable_key="W2", wire_id=1, length_m=0.25, wirecount=2),
+            ],
+            connections=[
+                HarnessConnection(id=1, harness_id=1, seq=1, signal_name="GND", from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="1", to_endpoint="X2", to_pin="1", is_active=True),
+                HarnessConnection(id=2, harness_id=1, seq=2, signal_name="GND", from_endpoint="X2", from_pin="1", cable_key="W2", cable_core="1", to_endpoint="X3", to_pin="1", is_active=True),
+                HarnessConnection(id=3, harness_id=1, seq=3, signal_name="+5V", from_endpoint="X1", from_pin="2", cable_key="W1", cable_core="2", to_endpoint="X2", to_pin="2", is_active=True),
+                HarnessConnection(id=4, harness_id=1, seq=4, signal_name="+5V", from_endpoint="X2", from_pin="2", cable_key="W2", cable_core="2", to_endpoint="X3", to_pin="2", is_active=True),
+            ],
+        )
+        iso_rows = build_collapsed_isolation_rows(bundle, {1: c1}, {1: w1})
+        self.assertEqual(len(iso_rows), 2)
+        self.assertEqual([r["signal"] for r in iso_rows], ["GND", "+5V"])
+        self.assertEqual(iso_rows[0]["net_nodes"], "X1:1, X2:1, X3:1")
+        self.assertEqual(iso_rows[1]["net_nodes"], "X1:2, X2:2, X3:2")
+
+        html_form = render_continuity_html_form(bundle, {1: c1}, {1: w1})
+        self.assertIn("Collapsed Nets — 1-to-All-Others", html_form)
+        self.assertIn("X1:1, X2:1, X3:1", html_form)
+
+    def test_signal_label_normalization_in_diagram_and_reports(self) -> None:
+        self.assertEqual(normalize_signal_label("  CAN_H / CAN_L / CAN_H "), "CAN_H/CAN_L")
+        self.assertEqual(normalize_signal_label("   "), "")
+
+        c1 = ConnectorSpec(id=1, name="Conn1", conn_type="Molex", subtype="KK", pin_count=2, pins=["1", "2"])
+        c2 = ConnectorSpec(id=2, name="Conn2", conn_type="Molex", subtype="KK", pin_count=2, pins=["1", "2"])
+        w1 = WireSpec(id=1, name="Wire1", gauge="22 AWG", wire_type="Multi-core", wirecount=2, colors=["RD", "BK"])
+        bundle = HarnessBundle(
+            harness=Harness(id=10, dwg_no="DWG-1010", rev="A", title="Signal Norm Test", length_m=0.5),
+            endpoints=[
+                HarnessEndpoint(id=1, harness_id=10, designator="X1", connector_id=1, sort_order=1),
+                HarnessEndpoint(id=2, harness_id=10, designator="X2", connector_id=2, sort_order=2),
+            ],
+            cables=[HarnessCable(id=1, harness_id=10, cable_key="W1", wire_id=1, length_m=0.5, sort_order=1)],
+            connections=[
+                HarnessConnection(
+                    id=1,
+                    harness_id=10,
+                    seq=1,
+                    signal_name=" CAN_H / CAN_H ",
+                    from_endpoint="X1",
+                    from_pin="1",
+                    cable_key="W1",
+                    cable_core="1",
+                    to_endpoint="X2",
+                    to_pin="1",
+                )
+            ],
+        )
+        svg = render_harness_diagram_svg(bundle, {1: c1, 2: c2}, {1: w1})
+        self.assertIn("CAN_H", svg)
+
+        rows = build_continuity_test_rows(bundle, {1: c1, 2: c2}, {1: w1})
+        self.assertEqual(rows[0]["signal"], "CAN_H")
+
+        mfg_html = render_manufacturing_overview_html(bundle, {1: c1, 2: c2}, {1: w1})
+        self.assertIn("<strong>CAN_H</strong>", mfg_html)
+
+    def test_loop_continuity_and_union_find_isolation_collapsing(self) -> None:
+        c1 = ConnectorSpec(id=1, part_number="C-DE9", name="DE-9", conn_type="D-Sub", subtype="female", pin_count=9, pins=[str(i) for i in range(1, 10)])
+        w1 = WireSpec(id=1, part_number="W-3C", name="3-Core", gauge="0.25 mm2", wire_type="Multi-core", colors=["WH", "BN", "GN"])
+
+        bundle = HarnessBundle(
+            harness=Harness(id=20, dwg_no="DWG-LOOP-1", title="Bridged + Standalone Loop", rev="A", length_m=0.5),
+            endpoints=[
+                HarnessEndpoint(id=1, harness_id=20, designator="X1", connector_id=1, role=EndpointRole.SOURCE, sort_order=1),
+                HarnessEndpoint(id=2, harness_id=20, designator="X2", connector_id=1, role=EndpointRole.ENDPOINT, sort_order=2),
+            ],
+            cables=[HarnessCable(id=1, harness_id=20, cable_key="W1", wire_id=1, length_m=0.5, sort_order=1)],
+            connections=[
+                HarnessConnection(id=1, harness_id=20, seq=1, signal_name="PWR_A", from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="1", to_endpoint="X2", to_pin="1"),
+                HarnessConnection(id=2, harness_id=20, seq=2, signal_name="PWR_B", from_endpoint="X1", from_pin="2", cable_key="W1", cable_core="2", to_endpoint="X2", to_pin="2"),
+                HarnessConnection(id=3, harness_id=20, seq=3, signal_name="PWR_TIE", from_endpoint="X1", from_pin="1", cable_key="", cable_core="", to_endpoint="X1", to_pin="2"),
+                HarnessConnection(id=4, harness_id=20, seq=4, signal_name="DTR_DSR", from_endpoint="X1", from_pin="4", cable_key="", cable_core="", to_endpoint="X1", to_pin="6"),
+            ],
+        )
+
+        cont_rows = build_continuity_test_rows(bundle, {1: c1}, {1: w1})
+        self.assertEqual(len(cont_rows), 4)
+        loop_rows = [r for r in cont_rows if r["test_type"] == "LOOP CONTINUITY"]
+        self.assertEqual(len(loop_rows), 2)
+        self.assertEqual(loop_rows[0]["max_resistance_ohm"], f"{DEFAULT_LOOP_MAX_RESISTANCE_OHM:.4f}")
+        self.assertEqual(loop_rows[1]["from_pin"], "X1:4")
+        self.assertEqual(loop_rows[1]["to_pin"], "X1:6")
+
+        iso_rows = build_collapsed_isolation_rows(bundle, {1: c1}, {1: w1})
+        self.assertEqual(len(iso_rows), 2)
+        self.assertIn("X1:1", iso_rows[0]["net_nodes"])
+        self.assertIn("X2:2", iso_rows[0]["net_nodes"])
+        self.assertEqual(iso_rows[0]["isolation_check"], "ALL_OTHER_NETS")
+        self.assertIn("X1:4", iso_rows[1]["net_nodes"])
+        self.assertIn("X1:6", iso_rows[1]["net_nodes"])
+
+        mfg_html = render_manufacturing_overview_html(bundle, {1: c1}, {1: w1})
+        self.assertIn("DTR_DSR", mfg_html)
+        self.assertIn("LOOP", mfg_html)
+
+        plug = HarnessBundle(
+            harness=Harness(id=21, dwg_no="DWG-LOOP-PLUG", title="Pure Loopback Plug", rev="A", length_m=0.05),
+            endpoints=[HarnessEndpoint(id=1, harness_id=21, designator="X1", connector_id=1, role=EndpointRole.SOURCE, sort_order=1)],
+            connections=[
+                HarnessConnection(id=1, harness_id=21, seq=1, signal_name="DTR_DSR", from_endpoint="X1", from_pin="4", cable_key="", cable_core="", to_endpoint="X1", to_pin="6"),
+                HarnessConnection(id=2, harness_id=21, seq=2, signal_name="RTS_CTS", from_endpoint="X1", from_pin="7", cable_key="", cable_core="", to_endpoint="X1", to_pin="8"),
+            ],
+        )
+        plug_cont = build_continuity_test_rows(plug, {1: c1}, {1: w1})
+        plug_iso = build_collapsed_isolation_rows(plug, {1: c1}, {1: w1})
+        self.assertEqual(len(plug_cont), 2)
+        self.assertEqual(len(plug_iso), 2)
+        self.assertTrue(all(r["isolation_check"] == "ALL_OTHER_NETS" for r in plug_iso))
+
+
+    def test_resistor_atr_window_isolation_safety_bom_and_svg(self) -> None:
+        import xml.etree.ElementTree as ET
+
+        c1 = ConnectorSpec(id=1, part_number="C-DE9", name="DE-9", conn_type="D-Sub", subtype="female", pin_count=9, pins=[str(i) for i in range(1, 10)])
+        w1 = WireSpec(id=1, part_number="W-3C", name="3-Core", gauge="0.25 mm2", wire_type="Multi-core", colors=["WH", "BN", "GN"])
+
+        bundle = HarnessBundle(
+            harness=Harness(id=30, dwg_no="DWG-RES-1", title="CAN + Series Resistor", rev="A", length_m=0.5),
+            endpoints=[
+                HarnessEndpoint(id=1, harness_id=30, designator="X1", connector_id=1, role=EndpointRole.SOURCE, sort_order=1),
+                HarnessEndpoint(id=2, harness_id=30, designator="X2", connector_id=1, role=EndpointRole.ENDPOINT, sort_order=2),
+            ],
+            cables=[HarnessCable(id=1, harness_id=30, cable_key="W1", wire_id=1, length_m=0.5, sort_order=1)],
+            connections=[
+                # Plain wire CAN_H (pin 1) & CAN_L (pin 2)
+                HarnessConnection(id=1, harness_id=30, seq=1, signal_name="CAN_H", from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="1", to_endpoint="X2", to_pin="1"),
+                HarnessConnection(id=2, harness_id=30, seq=2, signal_name="CAN_L", from_endpoint="X1", from_pin="2", cable_key="W1", cable_core="2", to_endpoint="X2", to_pin="2"),
+                # 120 Ohm 1% 0.25W terminating loop resistor across X2:1 <-> X2:2
+                HarnessConnection(
+                    id=3, harness_id=30, seq=3, signal_name="CAN_TERM",
+                    from_endpoint="X2", from_pin="1", cable_key="", cable_core="", to_endpoint="X2", to_pin="2",
+                    resistor_ohm=120.0, resistor_tol_pct=1.0, resistor_power_w=0.25, resistor_pn="RC0603FR-07120RL",
+                ),
+                # Series 4.7 kOhm 1% 0.25W resistor on pin 3
+                HarnessConnection(
+                    id=4, harness_id=30, seq=4, signal_name="SENSE",
+                    from_endpoint="X1", from_pin="3", cable_key="W1", cable_core="3", to_endpoint="X2", to_pin="3",
+                    resistor_ohm=4700.0, resistor_tol_pct=1.0, resistor_power_w=0.25, resistor_pn="RC0603FR-074K7L",
+                ),
+            ],
+        )
+
+        rows = build_continuity_test_rows(bundle, {1: c1}, {1: w1})
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0]["test_type"], "CONTINUITY")
+        self.assertEqual(rows[0]["min_resistance_ohm"], "0.0000")
+        self.assertEqual(rows[2]["test_type"], "LOOP RESISTANCE")
+        self.assertAlmostEqual(float(rows[2]["min_resistance_ohm"]), 118.8, places=2)
+        self.assertGreater(float(rows[2]["max_resistance_ohm"]), 121.2)
+        self.assertEqual(rows[3]["test_type"], "RESISTANCE CHECK")
+        self.assertAlmostEqual(float(rows[3]["min_resistance_ohm"]), 4653.0, places=1)
+        self.assertGreater(float(rows[3]["max_resistance_ohm"]), 4747.0)
+
+        # HTML ATR includes Min R column, data-min-r, and two-sided evalRow check
+        atr_html = render_continuity_html_form(bundle, {1: c1}, {1: w1})
+        self.assertIn("Min R (&Omega;)", atr_html)
+        self.assertIn('data-min-r="118.8000"', atr_html)
+        self.assertIn("val >= minR && val <= maxR", atr_html)
+
+        # Isolation collapses CAN_H + CAN_L + terminator into 1 DC-coupled net, separate from SENSE net
+        iso_rows = build_collapsed_isolation_rows(bundle, {1: c1}, {1: w1})
+        self.assertEqual(len(iso_rows), 2)
+        self.assertIn("X1:1", iso_rows[0]["net_nodes"])
+        self.assertIn("X2:2", iso_rows[0]["net_nodes"])
+        self.assertIn("[DC-coupled via resistor]", iso_rows[0]["net_nodes"])
+        self.assertIn("X1:3", iso_rows[1]["net_nodes"])
+        self.assertIn("X2:3", iso_rows[1]["net_nodes"])
+
+        # Manufacturing Overview BOM rolls up both resistors with PNs, specs & power ratings
+        mfg_html = render_manufacturing_overview_html(bundle, {1: c1}, {1: w1})
+        self.assertIn("RC0603FR-07120RL", mfg_html)
+        self.assertIn("RC0603FR-074K7L", mfg_html)
+        self.assertIn("Resistor (Loop/Term)", mfg_html)
+        self.assertIn("Resistor (Series)", mfg_html)
+        self.assertIn("0.25 W", mfg_html)
+
+        # Topological SVG draws valid XML with resistor symbols on both wire and loop
+        svg = render_harness_diagram_svg(bundle, {1: c1}, {1: w1})
+        root = ET.fromstring(svg)
+        self.assertTrue(root.tag.endswith("svg"))
+        self.assertEqual(svg.count('class="resistor-symbol"'), 2)
+        self.assertIn("120 Ω ±1%", svg)
+        self.assertIn("4.7 kΩ ±1%", svg)
+
+
+    def test_bom_csv_export_and_report_artifact_download_buttons(self) -> None:
+        import csv
+        import io
+        from studio.reports import build_bom_rows, render_bom_csv
+
+        c1 = ConnectorSpec(id=1, part_number="C-DE9", name="DE-9", conn_type="D-Sub", subtype="female", pin_count=9, pins=[str(i) for i in range(1, 10)], rated_current_a=3.0)
+        w1 = WireSpec(id=1, part_number="W-3C", name="3-Core", gauge="0.25 mm2", wire_type="Multi-core", colors=["WH", "BN", "GN"], rated_current_a=2.5)
+        bundle = HarnessBundle(
+            harness=Harness(id=42, dwg_no="STD/PROD-1042", title="Artifact Test Harness", rev="A", length_m=0.75),
+            endpoints=[
+                HarnessEndpoint(id=1, harness_id=42, designator="X1", connector_id=1, role=EndpointRole.SOURCE, sort_order=1),
+                HarnessEndpoint(id=2, harness_id=42, designator="X2", connector_id=1, role=EndpointRole.ENDPOINT, sort_order=2),
+            ],
+            cables=[HarnessCable(id=1, harness_id=42, cable_key="W1", wire_id=1, length_m=0.75, sort_order=1)],
+            connections=[
+                HarnessConnection(
+                    id=1, harness_id=42, seq=1, signal_name="CAN_TERM",
+                    from_endpoint="X2", from_pin="1", cable_key="", cable_core="", to_endpoint="X2", to_pin="2",
+                    resistor_ohm=120.0, resistor_tol_pct=1.0, resistor_power_w=0.25, resistor_pn="RC0603FR-07120RL",
+                ),
+            ],
+        )
+
+        bom_rows = build_bom_rows(bundle, {1: c1}, {1: w1})
+        self.assertEqual(len(bom_rows), 4)  # X1, X2, W1, R1
+        csv_txt = render_bom_csv(bundle, {1: c1}, {1: w1})
+        parsed = list(csv.DictReader(io.StringIO(csv_txt)))
+        self.assertEqual(len(parsed), 4)
+        self.assertEqual(parsed[3]["Part Number"], "RC0603FR-07120RL")
+        self.assertEqual(parsed[3]["Category"], "Resistor (Loop/Term)")
+
+        svg = render_harness_diagram_svg(bundle, {1: c1}, {1: w1})
+        atr_html = render_continuity_html_form(bundle, {1: c1}, {1: w1}, diagram_svg=svg)
+        mfg_html = render_manufacturing_overview_html(bundle, {1: c1}, {1: w1}, diagram_svg=svg)
+
+        expected_zip_url = "/reports/artifacts_42_STD_PROD-1042_A.zip"
+        self.assertIn(expected_zip_url, atr_html)
+        self.assertIn("Download Artifacts (.zip)", atr_html)
+        self.assertIn(expected_zip_url, mfg_html)
+        self.assertIn("Download Artifacts (.zip)", mfg_html)
+        self.assertIn("Download SVG", mfg_html)
+
+        # Draft previews omit the saved-ID server ZIP link
+        draft_atr = render_continuity_html_form(bundle, {1: c1}, {1: w1}, diagram_svg=svg, draft_banner_text="DRAFT")
+        self.assertNotIn("Download Artifacts (.zip)", draft_atr)
+
+
+if __name__ == "__main__":
+    unittest.main()

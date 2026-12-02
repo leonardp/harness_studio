@@ -1,0 +1,167 @@
+# Usage Guide, Roles, Loops, Resistors & Search
+
+Harness Studio manages reusable connector/wire/signal catalogs, authors 1:1 connector loops and inline/terminating resistors, attaches multi-image photo galleries, renders pure-Python topological SVG wiring drawings, BOMs, Manufacturing Overviews, Continuity & Resistance Acceptance Test Reports (ATRs), and downloadable `.zip` artifact bundles, and provides a single-connector-perspective continuity search API and CLI client.
+
+---
+
+## 1. Bootstrapping Sample Data
+
+Before starting the web UI for the first time, optionally create and seed `./harness_studio.db` with the built-in component catalog (DE-9, Molex KK 254, Micro-Fit 3.0, 4 mm Banana, crimp ferrules, tinned leads, hookup/multi-core wires, starter signal groups) and starter templates (`TPL/PROD-0001`, `TPL/PROD-0002`, `TPL/PROD-0003`):
+
+```bash
+# Creates ./harness_studio.db in SQLite WAL mode (refuses to touch an existing DB file)
+python bootstrap.py
+
+# Explicitly delete and recreate ./harness_studio.db from scratch
+python bootstrap.py --reset
+```
+
+Pass `--db /path/to/harness_studio.db` (or set `HARNESS_DB_PATH`) to target a custom SQLite database path, and `HARNESS_REPORTS_DIR` (defaults to `./`) to customize where rendered HTML reports are cached.
+
+---
+
+## 2. Running the Web Application (`app.py`)
+
+`app.py` supports three launch roles via `--role` along with `--port`, `--host`, and opt-in `--reload`. By default it runs headless and production-safe (`show=False`, `reload=False`) and logs lifecycle and mutation audit events to the `harness_studio` logger:
+
+```bash
+# Viewer: Tab 1 (Harnesses) only, read-only, Pin-Pair/Loop Search panel, no top bar
+python app.py --role viewer --port 8081
+
+# Editor: Tabs 1 & 2 (Harnesses + Harness Builder), loops/resistors, attach pictures, no deletion
+python app.py --role editor --port 8082
+
+# Admin (default): All 6 tabs, catalog/SSOT management, attach pictures, and delete drawings/templates
+python app.py --role admin --port 8083
+
+# Local development with NiceGUI auto-reload enabled
+python app.py --role admin --port 8080 --reload
+```
+
+You can also bind a specific network interface with `--host 0.0.0.0` or set the launch role through the `HARNESS_STUDIO_ROLE=viewer|editor|admin` environment variable. Verify server and SQLite WAL readiness via:
+
+```bash
+curl http://127.0.0.1:8081/healthz
+# -> {"status": "ok", "journal_mode": "wal"}
+```
+
+### Role Permissions Matrix
+
+| Capability | Viewer (`--role viewer`) | Editor (`--role editor`) | Admin (`--role admin`, default) |
+| :--- | :---: | :---: | :---: |
+| **Visible Tabs** | Tab 1 (`Harnesses`) only, no top bar | Tabs 1 & 2 (`Harnesses`, `Harness Builder`) | All 6 tabs (`Harnesses` – `Signal SSOT`) |
+| **Table Column Filters (`Drawing / Rev`, `Title`, `Type`, `Stage`)** | Yes | Yes | Yes |
+| **UI Pin-Pair / Loop Search Panel (Tab 1)** | Yes | No *(use REST API / CLI)* | No *(use REST API / CLI)* |
+| **Health Probe (`GET /healthz`), Search API (`POST /api/harnesses/search`) & CLI** | Yes | Yes | Yes |
+| **Open ATR, Manufacturing Overview & Download Artifact Bundles (`.zip`)** | Yes | Yes | Yes |
+| **View Attached Drawing Pictures (Gallery)** | Yes | Yes | Yes |
+| **Create / Revise Drawings, Loops & Resistors** | No | Yes | Yes |
+| **Attach / Reorder / Caption / Remove Drawing Pictures** | No | Yes (modal upload) | Yes (modal upload) |
+| **Manage Catalogs & Signal SSOT (Tabs 3–6)** | No | No | Yes |
+| **Delete Drawings & Templates** | No (hidden & blocked) | No (hidden & blocked) | Yes (confirmation modal) |
+
+### Safe Draft-Staged Builder Workflow & Alphabetic Revisions (Tab 2)
+
+All editing in Tab 2 (`Harness Builder`) happens strictly in an in-memory **draft copy**—existing drawings in SQLite are never mutated in place. Opening a saved drawing loads a clean draft copy; click **Preview** / **Preview ATR** to inspect your changes, **Export ZIP** to download an unsaved draft bundle, **Revert** to discard unsaved edits, **Save as New Drawing** to create a new drawing number, or **Save as New Revision** to commit your draft edits into the next revision while keeping the original drawing untouched.
+
+All Standard, Custom, and Template drawings share a single uppercase alphabetic revision convention: new drawings start at revision `A` (`TYPE/STAGE-NNNN-RA`), and each subsequent revision increments cleanly (`-RB`, `-RC`, …, `-RZ`, `-RAA`).
+
+### Connector Loops & Wire Resistors (Tab 2 — Pin-Mapping & Netlist)
+
+* **1-to-N Quick-Add:** Entering comma-separated or range target pins (e.g. `2,4` or `2..4`) in the Quick-Add `To Pin` box inserts one connection row per target pin (advancing cable cores automatically when a cable is selected).
+* **1:1 Connector Loops (`Add Loop`):** Click **Add Loop** in the **Pin-Mapping & Netlist** toolbar (or select the same connector for `From` and `To` with `Cable = Direct / Loop` in Quick-Add) to add an intra-connector jumper (e.g., `X1:4 ↔ X1:6`). Loop rows are highlighted in amber, rendered as outer-gutter arcs on the SVG diagram, checked as `LOOP CONTINUITY` in the ATR (`0.05 Ω` default ceiling), and collapsed via Union-Find in isolation checks.
+* **Inline & Terminating Resistors (`+ R`):** Click **+ R** (or the resistor chip) on any wire row or 1:1 loop row to open the resistor dialog:
+  * **Resistance (`Ω`):** Supports engineering notation such as `120`, `220R`, `4.7k`, `4k7`, `10k`, or `1M`.
+  * **Tolerance (`%`):** Defaults to `1.0%` and sets the two-sided ATR pass window (`Min R` .. `Max R`).
+  * **Power Rating (`W`, required)** and **Part Number (required):** Validated before saving and rolled up automatically into the Manufacturing Overview **Bill of Materials (BOM)** as `R1`, `R2`, … with derived max current ratings ($\sqrt{P/R}$).
+  * **Isolation & Search behavior:** Resistive links are grouped as `[DC-coupled via resistor]` in collapsed-net isolation tables (so high-voltage megger tests are never applied across intentional resistors) and excluded from continuity-only pin-pair/loop searches.
+
+### Downloading Artifact Bundles (`.zip` & Standalone `.svg`)
+
+Every saved harness can be exported as a single self-contained ZIP archive (`artifacts_<id>_<dwg>_<rev>.zip`, built on demand in memory with zero stray files in `./`) containing:
+
+* `<dwg>_<rev>_diagram.svg` — standalone, infinite-zoom topological SVG wiring diagram.
+* `<dwg>_<rev>_manufacturing_overview.html` — self-contained offline Manufacturing Overview.
+* `<dwg>_<rev>_atr.html` — self-contained interactive/printable Continuity & Resistance ATR form.
+* `<dwg>_<rev>_bom.csv` — spreadsheet-ready Bill of Materials (connectors, cables/wires, and rolled-up resistors).
+* `<dwg>_<rev>_photo.<ext>` (or `_photo_01.<ext>`, `_photo_02.<ext>`, … when multiple images are attached) — all attached reference photos.
+
+Trigger downloads from the **Artifacts** (`Download .zip`) column or **Download Artifacts** button in Tab 1 (`Harnesses`), from the **Download Artifacts (.zip)** / **Download SVG** buttons at the bottom of the HTML reports, from `search_client.py`'s output table, or via **Export ZIP** in Tab 2 (`Harness Builder`) to export an unsaved draft.
+
+### Drawing Pictures Workflow (Multi-Image Gallery)
+
+* **Attaching & Managing Pictures (`editor` and `admin`):** Click **Attach Image** in Tab 1 (`Harnesses`) or Tab 2 (`Harness Builder`) to open the **Manage Pictures** modal. Upload one or multiple image files (`PNG`, `JPG`, `SVG`, `WEBP`, up to 10 MB each), add optional captions per photo, reorder them with the up/down arrows (image `#1` is the primary photo), remove individual photos or click **Remove All**, and click **Save Images**. All images and captions are stored in SQLite (`harness_images`) and automatically carried forward when saving a new revision.
+* **Viewing Pictures (`viewer`, `editor`, and `admin`):** Click **View Picture** in the Harnesses toolbar or the inline **View** / **View (N)** button in the `Picture` table column to browse the full gallery. All attached pictures and captions are embedded directly inside the **Manufacturing Overview** HTML report (2-column grid for multiple photos) and exported inside the `.zip` artifact bundle.
+
+---
+
+## 3. Continuity Pin-Pair & Loop Search CLI (`search_client.py`)
+
+`search_client.py` queries `POST /api/harnesses/search` over HTTP and writes a standalone HTML table listing matched harnesses with direct links to their **Manufacturing Overview**, **ATR Report**, and **Artifacts (`Download .zip`)** bundle (all rendered on demand by the server).
+
+Search is **continuity-only** and evaluated from a **single connector's perspective**: resistive wires and terminating resistors are ignored so a resistor never matches a dead-short wire or plain jumper loop. Plain connections and loops are collapsed via Union-Find into per-connector views (`local_pin : remote_pin` directed pairs plus loops on that same connector). A harness matches if **at least one** connector satisfies the entire query from its own perspective (for example, on `TPL/PROD-0003`, `1:6` matches via `X2` and `6:1` matches via `X1`, while `1:6 6:1` does not match because no single connector sees both):
+
+* **Subset matching (default):** Matches any harness where at least one connector sees *at least* the requested directed pairs and local loops.
+* **Exact matching (`--exact`):** Matches any harness where at least one connector's own continuity pairs and loops equal the requested sets with *no extra nets on that connector* (e.g., `1:6 --exact` matches `TPL/PROD-0003` via `X2`).
+
+### CLI Options
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `pairs` (positional) | *(optional if `--loop` set)* | Inter-connector continuity pin pairs (`1:1`, `2-4`, 1-to-N `1:2,4`, `1:2..4`, or straight `1..9`) |
+| `-l`, `--loop` | `[]` | Repeatable intra-connector continuity loop jumper (`4:6`) |
+| `-u`, `--url` | `http://127.0.0.1:8080` | Server URL or `host:port` (`http://` is added automatically if omitted) |
+| `--exact` | `False` | Require an exact match with no extra continuity nets or loops on the matched connector |
+| `-o`, `--output` | `matched_mfg_overviews.html` | Output HTML filename |
+
+### Examples
+
+```bash
+# Subset match on D-Sub DE-9 extension TPL/PROD-0002 (matches TPL/PROD-0002)
+python search_client.py 1:1 -o subset_1_1.html
+
+# Exact match on 1:1 only (omits TPL/PROD-0002 because it also connects pins 2..9)
+python search_client.py 1:1 --exact -o exact_1_1.html
+
+# Exact match with all 9 straight-through DE-9 pairs (matches TPL/PROD-0002)
+python search_client.py 1..9 --exact -o exact_de9_full.html
+
+# Query a viewer instance running on port 8081
+python search_client.py 1:1 2:4 -u 127.0.0.1:8081 -o custom_matches.html
+
+# 1-to-N fan-out search (pin 1 connected to both pin 2 and pin 4)
+python search_client.py 1:2,4 -u 127.0.0.1:8081 -o fanout.html
+
+# Search for harnesses or loopback plugs with specific continuity connector loops
+python search_client.py --loop 4:6 --loop 7:8 --exact -u 127.0.0.1:8081 -o loopbacks.html
+```
+
+### Direct REST API Equivalent
+
+Each match object includes `matched_connectors` (the connector designator(s) satisfying the query), `pin_pairs`, `loops`, `html_url`, `mfg_url`, and `artifacts_url`:
+
+```python
+import requests
+
+resp = requests.post(
+    "http://127.0.0.1:8081/api/harnesses/search",
+    json={"pairs": [["1", "1"], ["1", "2"], ["2", "4"]], "loops": [["4", "6"]], "exact": False},
+    timeout=10,
+)
+resp.raise_for_status()
+print(resp.json())
+```
+
+---
+
+## 4. Running the Test Suite
+
+All unit tests live in `tests/` and run headlessly with zero external UI or diagram binaries:
+
+```bash
+# Standard library unittest
+python -m unittest discover -s tests -t . -v
+
+# Or pytest
+pytest -v
+```
