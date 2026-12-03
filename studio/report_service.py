@@ -73,18 +73,19 @@ def _bundle_cache_sig(
         h.cat_l2,
         h.length_m,
         h.tol_m,
+        bool(h.hide_unconnected_pins),
         tuple(
             (img.image_path, img.image_mime, img.caption, len(img.image_blob))
             for img in bundle.effective_images()
         ),
         tuple((ep.designator, ep.connector_id, ep.role.value, ep.sort_order) for ep in bundle.endpoints),
-        tuple((c.cable_key, c.wire_id, c.length_m, c.shield_mode, c.wirecount, c.cable_type) for c in bundle.cables),
+        tuple((c.cable_key, c.wire_id, c.length_m) for c in bundle.cables),
         tuple(
             (cn.seq, cn.signal_name, cn.from_endpoint, cn.from_pin, cn.cable_key, cn.cable_core, cn.to_endpoint, cn.to_pin, cn.is_active, cn.resistor_ohm, cn.resistor_tol_pct, cn.resistor_power_w, cn.resistor_pn)
             for cn in bundle.connections
         ),
-        tuple((k, getattr(v, "image_path", ""), getattr(v, "image_mime", ""), len(getattr(v, "image_blob", b"") or b"")) for k, v in sorted(conns_by_id.items())),
-        tuple((k, getattr(v, "image_path", ""), getattr(v, "image_mime", ""), len(getattr(v, "image_blob", b"") or b"")) for k, v in sorted(wires_by_id.items())),
+        tuple((k, v.has_case, v.image_path, v.image_mime, len(v.image_blob)) for k, v in sorted(conns_by_id.items())),
+        tuple((k, v.has_shield, v.image_path, v.image_mime, len(v.image_blob)) for k, v in sorted(wires_by_id.items())),
     )
 
 
@@ -348,7 +349,7 @@ def register_api_and_report_routes(
         html_doc = render_report_by_filename(db_path_provider(), filename, reports_dir=reports_dir)
         if html_doc is None:
             raise HTTPException(status_code=404, detail="Report not found.")
-        return HTMLResponse(content=html_doc)
+        return HTMLResponse(content=html_doc, headers={"Cache-Control": "no-store"})
 
     _REGISTERED_APPS.add(app_key)
     return True

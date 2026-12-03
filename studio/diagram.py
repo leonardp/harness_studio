@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import html as html_lib
 
 from studio.harness import (
+    SHIELD_CORE_LABEL,
     ConnectorSpec,
     EndpointRole,
     HarnessBundle,
@@ -17,6 +18,7 @@ from studio.harness import (
     format_resistance_ohm,
     normalize_signal_label,
     pin_sort_key,
+    probe_image_dimensions,
     resolve_image_src,
 )
 
@@ -38,11 +40,15 @@ _WIRE_COLOR_HEX: dict[str, str] = {
     "SR": "#94a3b8",
     "SL": "#94a3b8",
     "SHIELD": "#475569",
-    "S": "#475569",
+    "SHLD": "#475569",
 }
 
 _LIGHT_COLORS = {"WH", "YE", "SR", "SL"}
 _FOLD_BAND_STEP = 4  # Fold wide diagrams into bands of 5 visual slots (3 connectors + 2 cables)
+CONNECTOR_IMG_HEIGHT = 60     # Connectors are uniformly restrained by height (px)
+WIRE_IMG_WIDTH = 140          # Wires/cables are uniformly restrained by width (px)
+WIRE_IMG_MAX_HEIGHT = 140     # Safety vertical cap for unusually tall portrait wire photos
+WIRE_IMG_DEFAULT_HEIGHT = 60  # Fallback height when path-only wire dimensions cannot be probed
 
 NodeId = tuple[str, str]
 ResolvedSegment = tuple[NodeId, NodeId, tuple[str, str], tuple[str, str], list[str], str, str, str]
@@ -59,6 +65,7 @@ class _DiagramInputs:
     cab_by_key: dict[str, HarnessCable]
     labels_by_ep: dict[str, dict[str, str]]
     pins_by_ep: dict[str, list[str]]
+    full_pin_count_by_ep: dict[str, int]
     cores_by_cab: dict[str, list[str]]
     loops_by_ep: dict[str, list[HarnessConnection]]
 
@@ -107,7 +114,9 @@ class _BandGeometry:
     canvas_w: int
     canvas_h: int
     ep_img_map: dict[str, str]
+    ep_img_size: dict[str, tuple[int, int]]
     cab_img_map: dict[str, str]
+    cab_img_size: dict[str, tuple[int, int]]
     node_h: dict[NodeId, int]
     node_hdr_h: dict[NodeId, int]
     node_y: dict[NodeId, int]
@@ -128,7 +137,7 @@ def _color_tokens_for_core(
 ) -> list[str]:
     """Resolve 1 or 2 IEC color codes for a cable core token (by color name or 1-based index)."""
     raw = str(core_tok or "").strip().upper()
-    if raw in ("S", "WS", "SHIELD"):
+    if raw in ("SHIELD", "SHLD"):
         return ["SHIELD"]
     parts = [p.strip() for p in raw.replace("-", "/").split("/") if p.strip()]
     if parts and all(p in _WIRE_COLOR_HEX for p in parts):
@@ -268,6 +277,8 @@ def _build_diagram_inputs(
     bundle: HarnessBundle,
     conns_map: dict[int, ConnectorSpec],
     wires_map: dict[int, WireSpec],
+    *,
+    hide_unconnected_pins: bool = False,
 ) -> _DiagramInputs:
     """Phase 1: collect sorted endpoints, cables, pin labels, pins, cable cores, and connector loops."""
     endpoints = sorted(bundle.endpoints, key=lambda e: (e.sort_order, e.id or 0))
@@ -294,25 +305,30 @@ def _build_diagram_inputs(
         if cn.to_endpoint and cn.to_pin:
             labels_by_ep.setdefault(cn.to_endpoint, {}).setdefault(str(cn.to_pin).strip(), sig)
 
+    connected_pins_by_ep: dict[str, set[str]] = defaultdict(set)
+    for cn in all_active:
+        if cn.from_endpoint and cn.from_pin:
+            connected_pins_by_ep[cn.from_endpoint.strip()].add(str(cn.from_pin).strip())
+        if cn.to_endpoint and cn.to_pin:
+            connected_pins_by_ep[cn.to_endpoint.strip()].add(str(cn.to_pin).strip())
+
     pins_by_ep: dict[str, list[str]] = {}
+    full_pin_count_by_ep: dict[str, int] = {}
     for ep in endpoints:
         spec = conns_map.get(ep.connector_id)
-        if spec and spec.pins:
-            ep_pins = [str(p).strip() for p in spec.pins]
-        elif spec and spec.pin_count:
-            ep_pins = [str(i) for i in range(1, max(1, int(spec.pin_count)) + 1)]
+        connected = connected_pins_by_ep.get(ep.designator, set())
+        if spec and (spec.pins or spec.pin_count):
+            all_ep_pins = spec.effective_pins()
+            full_pin_count_by_ep[ep.designator] = len(all_ep_pins)
+            if hide_unconnected_pins and connected:
+                filtered = [p for p in all_ep_pins if p in connected]
+                extras = sorted((connected - set(filtered)), key=pin_sort_key)
+                ep_pins = filtered + extras
+            else:
+                ep_pins = all_ep_pins
         else:
-            inferred: set[str] = set()
-            for cn in active_conns:
-                if cn.from_endpoint == ep.designator and cn.from_pin:
-                    inferred.add(str(cn.from_pin).strip())
-                if cn.to_endpoint == ep.designator and cn.to_pin:
-                    inferred.add(str(cn.to_pin).strip())
-            for lp in loops:
-                if lp.from_endpoint == ep.designator:
-                    inferred.add(str(lp.from_pin).strip())
-                    inferred.add(str(lp.to_pin).strip())
-            ep_pins = sorted(inferred, key=pin_sort_key) or ["1"]
+            ep_pins = sorted(connected, key=pin_sort_key) or ["1"]
+            full_pin_count_by_ep[ep.designator] = len(ep_pins)
         pins_by_ep[ep.designator] = ep_pins
 
     cores_by_cab: dict[str, list[str]] = {}
@@ -326,11 +342,12 @@ def _build_diagram_inputs(
                     used_cores.append(cc)
         if used_cores:
             cores_by_cab[cab.cable_key] = used_cores
-        elif w_spec and w_spec.colors:
-            cores_by_cab[cab.cable_key] = [str(i) for i in range(1, len(w_spec.colors) + 1)]
         else:
-            wc = int(cab.wirecount or (w_spec.wirecount if w_spec and w_spec.wirecount else 1) or 1)
-            cores_by_cab[cab.cable_key] = [str(i) for i in range(1, max(1, wc) + 1)]
+            wc = w_spec.core_count if w_spec is not None else 1
+            base_cores = [str(i) for i in range(1, wc + 1)]
+            if w_spec and w_spec.has_shield:
+                base_cores.append(SHIELD_CORE_LABEL)
+            cores_by_cab[cab.cable_key] = base_cores
 
     loops_by_ep: dict[str, list[HarnessConnection]] = defaultdict(list)
     for lp in loops:
@@ -345,6 +362,7 @@ def _build_diagram_inputs(
         cab_by_key={c.cable_key: c for c in cables},
         labels_by_ep=labels_by_ep,
         pins_by_ep=pins_by_ep,
+        full_pin_count_by_ep=full_pin_count_by_ep,
         cores_by_cab=cores_by_cab,
         loops_by_ep=loops_by_ep,
     )
@@ -576,23 +594,38 @@ def _compute_band_geometry(
     right_margin = 22 + (0 if n_cross else max(outer_r_allow, stub_allow))
     canvas_w = max(680, (bus_x_start + bus_span + 18) if n_cross else (max_right_x + right_margin))
 
-    def _spec_image(spec: ConnectorSpec | WireSpec | None) -> str:
+    def _spec_image_info(spec: ConnectorSpec | WireSpec | None) -> tuple[str, tuple[float, float] | None]:
         if spec is None:
-            return ""
-        return resolve_image_src(
-            getattr(spec, "image_path", ""),
-            getattr(spec, "image_blob", b""),
-            getattr(spec, "image_mime", ""),
-        )
+            return "", None
+        src = resolve_image_src(spec.image_path, spec.image_blob, spec.image_mime)
+        if not src:
+            return "", None
+        return src, probe_image_dimensions(spec.image_blob, spec.image_path)
 
     ep_img_map: dict[str, str] = {}
+    ep_img_size: dict[str, tuple[int, int]] = {}
     cab_img_map: dict[str, str] = {}
+    cab_img_size: dict[str, tuple[int, int]] = {}
     node_h: dict[NodeId, int] = {}
     node_hdr_h: dict[NodeId, int] = {}
     for ep in inp.endpoints:
-        img_src = _spec_image(conns_map.get(ep.connector_id))
+        img_src, nat_dims = _spec_image_info(conns_map.get(ep.connector_id))
         ep_img_map[ep.designator] = img_src
-        hh = 96 if img_src else 46
+        if img_src:
+            max_w = slot_w[plan.node_slot[("ep", ep.designator)]] - 20
+            if nat_dims is not None:
+                nat_w, nat_h = nat_dims
+                img_h = CONNECTOR_IMG_HEIGHT
+                img_w = max(1, round(img_h * nat_w / nat_h))
+                if img_w > max_w:
+                    img_w = max_w
+                    img_h = max(1, round(img_w * nat_h / nat_w))
+            else:
+                img_w, img_h = max_w, CONNECTOR_IMG_HEIGHT
+            ep_img_size[ep.designator] = (img_w, img_h)
+            hh = 44 + 4 + (CONNECTOR_IMG_HEIGHT + 4) + 4
+        else:
+            hh = 46
         node_hdr_h[("ep", ep.designator)] = hh
         node_h[("ep", ep.designator)] = hh + max(1, len(inp.pins_by_ep[ep.designator])) * pin_row_h + 8
     for b_i, desigs in plan.cont_eps_by_band.items():
@@ -601,10 +634,26 @@ def _compute_band_geometry(
             node_hdr_h[cnode] = 36
             node_h[cnode] = 36 + max(1, len(inp.pins_by_ep[desig])) * pin_row_h + 8
     for cab in inp.cables:
-        img_src = _spec_image(wires_map.get(cab.wire_id))
+        img_src, nat_dims = _spec_image_info(wires_map.get(cab.wire_id))
         cab_img_map[cab.cable_key] = img_src
-        hh = 92 if img_src else 46
-        shield_extra = 20 if (cab.shield_mode or "").strip() else 0
+        if img_src:
+            max_w = slot_w[plan.node_slot[("cab", cab.cable_key)]] - 20
+            target_w = min(WIRE_IMG_WIDTH, max_w)
+            if nat_dims is not None:
+                nat_w, nat_h = nat_dims
+                img_w = target_w
+                img_h = max(16, round(img_w * nat_h / nat_w))
+                if img_h > WIRE_IMG_MAX_HEIGHT:
+                    img_h = WIRE_IMG_MAX_HEIGHT
+                    img_w = max(1, round(img_h * nat_w / nat_h))
+            else:
+                img_w, img_h = target_w, WIRE_IMG_DEFAULT_HEIGHT
+            cab_img_size[cab.cable_key] = (img_w, img_h)
+            hh = 44 + 4 + (img_h + 4) + 4
+        else:
+            hh = 46
+        w_spec_h = wires_map.get(cab.wire_id)
+        shield_extra = 20 if (w_spec_h and w_spec_h.has_shield) else 0
         node_hdr_h[("cab", cab.cable_key)] = hh
         node_h[("cab", cab.cable_key)] = hh + max(1, len(inp.cores_by_cab[cab.cable_key])) * core_row_h + shield_extra + 8
 
@@ -695,7 +744,9 @@ def _compute_band_geometry(
         canvas_w=canvas_w,
         canvas_h=max(240, cur_band_y),
         ep_img_map=ep_img_map,
+        ep_img_size=ep_img_size,
         cab_img_map=cab_img_map,
+        cab_img_size=cab_img_size,
         node_h=node_h,
         node_hdr_h=node_hdr_h,
         node_y=node_y,
@@ -767,6 +818,33 @@ def _append_connector_pin_rows(
             node_layer.append(f'<circle cx="{x}" cy="{cy}" r="3.5" fill="#0284c7" stroke="#ffffff" stroke-width="1"/>')
         if (node_id, p_tok) in right_ports:
             node_layer.append(f'<circle cx="{x + w}" cy="{cy}" r="3.5" fill="#0284c7" stroke="#ffffff" stroke-width="1"/>')
+
+
+def _append_node_image_frame(
+    node_layer: list[str],
+    *,
+    x: int,
+    y: int,
+    w: int,
+    hh: int,
+    img_src: str,
+    img_w: int,
+    img_h: int,
+    frame_h: int,
+    scale_mode: str,
+    max_px: int,
+) -> None:
+    img_y = y + 48
+    img_x = x + (w - img_w) / 2.0
+    img_y_in = img_y + (frame_h - img_h) / 2.0
+    node_layer.append(
+        f'<g class="autoscaled-img" data-scale-mode="{scale_mode}" data-max-px="{max_px}">'
+        f'<rect x="{x + 8}" y="{img_y}" width="{w - 16}" height="{frame_h}" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.8"/>'
+        f'<image x="{img_x:.1f}" y="{img_y_in:.1f}" width="{img_w}" height="{img_h}" preserveAspectRatio="xMidYMid meet" '
+        f'href="{_esc(img_src)}" xlink:href="{_esc(img_src)}"/>'
+        f'</g>'
+        f'<line x1="{x}" y1="{y + hh}" x2="{x + w}" y2="{y + hh}" stroke="#e2e8f0" stroke-width="1"/>'
+    )
 
 
 def _render_svg_layers(
@@ -920,6 +998,13 @@ def _render_svg_layers(
         sub_txt = f"{spec.conn_type} · {spec.subtype}" if spec else ep.role.value
         img_src = geo.ep_img_map.get(desig, "")
         cont_tag = " (cont. ↓)" if desig in plan.continued_ep_set else ""
+        shown_pins_cnt = len(inp.pins_by_ep[desig])
+        full_pins_cnt = inp.full_pin_count_by_ep.get(desig, shown_pins_cnt)
+        hidden_pins_note = (
+            f'<text x="{x + w - 8}" y="{y + 34}" text-anchor="end" font-size="9" font-family="monospace" fill="#64748b">{shown_pins_cnt}/{full_pins_cnt} pins</text>'
+            if shown_pins_cnt < full_pins_cnt
+            else ""
+        )
 
         node_layer.append(
             f'<g class="connector-node" data-designator="{_esc(desig)}" data-col="{c_idx}" data-band="{b_idx}">'
@@ -929,16 +1014,14 @@ def _render_svg_layers(
             f'<text x="{x + 9}" y="{y + 17}" font-size="12" font-weight="700" fill="#0f172a">{_esc(desig)}{_esc(cont_tag)}</text>'
             f'<text x="{x + w - 8}" y="{y + 17}" text-anchor="end" font-size="9.5" font-family="monospace" fill="#475569">{_esc(pn_txt)}</text>'
             f'<text x="{x + 9}" y="{y + 34}" font-size="10" fill="#64748b">{_esc(sub_txt)}</text>'
+            f'{hidden_pins_note}'
         )
         if img_src:
-            img_y = y + 48
-            node_layer.append(
-                f'<g class="autoscaled-img" data-max-px="44">'
-                f'<rect x="{x + 8}" y="{img_y}" width="{w - 16}" height="42" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.8"/>'
-                f'<image x="{x + 10}" y="{img_y + 2}" width="{w - 20}" height="38" preserveAspectRatio="xMidYMid meet" '
-                f'href="{_esc(img_src)}" xlink:href="{_esc(img_src)}"/>'
-                f'</g>'
-                f'<line x1="{x}" y1="{y + hh}" x2="{x + w}" y2="{y + hh}" stroke="#e2e8f0" stroke-width="1"/>'
+            img_w, img_h = geo.ep_img_size.get(desig, (w - 20, CONNECTOR_IMG_HEIGHT))
+            _append_node_image_frame(
+                node_layer, x=x, y=y, w=w, hh=hh, img_src=img_src,
+                img_w=img_w, img_h=img_h, frame_h=CONNECTOR_IMG_HEIGHT + 4,
+                scale_mode="height", max_px=CONNECTOR_IMG_HEIGHT,
             )
 
         _append_connector_pin_rows(
@@ -1012,6 +1095,11 @@ def _render_svg_layers(
                 f'<rect x="{x}" y="{y}" width="{w}" height="{hh}" rx="6" fill="#e2e8f0"/>'
                 f'<line x1="{x}" y1="{y + hh}" x2="{x + w}" y2="{y + hh}" stroke="#cbd5e1" stroke-width="1"/>'
                 f'<text x="{x + 9}" y="{y + 22}" font-size="11" font-weight="700" fill="#334155">↳ {_esc(desig)} (cont.)</text>'
+                + (
+                    f'<text x="{x + w - 8}" y="{y + 22}" text-anchor="end" font-size="9" font-family="monospace" fill="#64748b">{len(inp.pins_by_ep[desig])}/{inp.full_pin_count_by_ep.get(desig, len(inp.pins_by_ep[desig]))} pins</text>'
+                    if len(inp.pins_by_ep[desig]) < inp.full_pin_count_by_ep.get(desig, len(inp.pins_by_ep[desig]))
+                    else ""
+                )
             )
             _append_connector_pin_rows(
                 node_layer,
@@ -1055,14 +1143,11 @@ def _render_svg_layers(
             f'<text x="{x + 9}" y="{y + 34}" font-size="10" fill="#475569">{_esc(meta_txt)}</text>'
         )
         if img_src:
-            img_y = y + 48
-            node_layer.append(
-                f'<g class="autoscaled-img" data-max-px="40">'
-                f'<rect x="{x + 8}" y="{img_y}" width="{w - 16}" height="38" rx="4" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.8"/>'
-                f'<image x="{x + 10}" y="{img_y + 2}" width="{w - 20}" height="34" preserveAspectRatio="xMidYMid meet" '
-                f'href="{_esc(img_src)}" xlink:href="{_esc(img_src)}"/>'
-                f'</g>'
-                f'<line x1="{x}" y1="{y + hh}" x2="{x + w}" y2="{y + hh}" stroke="#e2e8f0" stroke-width="1"/>'
+            img_w, img_h = geo.cab_img_size.get(ckey, (min(WIRE_IMG_WIDTH, w - 20), WIRE_IMG_DEFAULT_HEIGHT))
+            _append_node_image_frame(
+                node_layer, x=x, y=y, w=w, hh=hh, img_src=img_src,
+                img_w=img_w, img_h=img_h, frame_h=img_h + 4,
+                scale_mode="width", max_px=WIRE_IMG_WIDTH,
             )
 
         for c_i, c_tok in enumerate(inp.cores_by_cab[ckey]):
@@ -1089,11 +1174,11 @@ def _render_svg_layers(
             node_layer.append(f'<circle cx="{x}" cy="{cy}" r="3" fill="{primary}" stroke="#475569" stroke-width="0.8"/>')
             node_layer.append(f'<circle cx="{x + w}" cy="{cy}" r="3" fill="{primary}" stroke="#475569" stroke-width="0.8"/>')
 
-        if (cab.shield_mode or "").strip():
+        if w_spec and w_spec.has_shield:
             sy = y + hh + len(inp.cores_by_cab[ckey]) * geo.core_row_h + 2
             node_layer.append(
                 f'<rect x="{x + 6}" y="{sy}" width="{w - 12}" height="15" rx="3" fill="#e2e8f0" stroke="#64748b" stroke-dasharray="4 2" stroke-width="0.9"/>'
-                f'<text x="{x + w // 2}" y="{sy + 11}" text-anchor="middle" font-size="9" font-family="monospace" fill="#334155">SHIELD ({_esc(cab.shield_mode)})</text>'
+                f'<text x="{x + w // 2}" y="{sy + 11}" text-anchor="middle" font-size="9" font-family="monospace" fill="#334155">SHLD</text>'
             )
         node_layer.append("</g>")
 
@@ -1108,11 +1193,18 @@ def render_harness_diagram_svg(
     bundle: HarnessBundle,
     connectors_by_id: dict[int, ConnectorSpec] | None = None,
     wires_by_id: dict[int, WireSpec] | None = None,
+    *,
+    hide_unconnected_pins: bool | None = None,
 ) -> str:
     """Render a multi-column topological SVG wiring diagram, auto-folding wide chains for crisp printing."""
     conns_map = connectors_by_id or {}
     wires_map = wires_by_id or {}
-    inp = _build_diagram_inputs(bundle, conns_map, wires_map)
+    eff_hide_nc = (
+        bool(bundle.harness.hide_unconnected_pins)
+        if hide_unconnected_pins is None
+        else bool(hide_unconnected_pins)
+    )
+    inp = _build_diagram_inputs(bundle, conns_map, wires_map, hide_unconnected_pins=eff_hide_nc)
     h = bundle.harness
     if not inp.endpoints and not inp.cables and not inp.all_active:
         return (

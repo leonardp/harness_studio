@@ -13,6 +13,7 @@ from studio.harness import (
     HarnessRepository,
     artifact_bundle_url_for_harness,
     build_image_data_uri,
+    filter_newest_revisions,
     format_drawing_rev_label,
     report_urls_for_harness,
 )
@@ -32,6 +33,8 @@ from studio.state import (
     extract_upload_payload,
     normalize_cat_l1,
     normalize_cat_l2,
+    selected_table_row_id,
+    set_select_options,
 )
 
 
@@ -51,7 +54,7 @@ class HarnessesTab:
         on_open_new_harness: Callable[[], None] | None = None,
         on_open_from_template: Callable[[], None] | None = None,
         on_open_in_builder: Callable[[], None] | None = None,
-        on_select_harness: Callable[[int, bool], None] | None = None,
+        on_select_harness: Callable[[int], None] | None = None,
     ) -> None:
         self.state = state
         self.repo = repo
@@ -294,18 +297,41 @@ class HarnessesTab:
                         ).props("dense outline size=sm color=negative")
 
             with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                self.f_conn_sel = (
+                    ui.select(
+                        dict(self.state.conn_options),
+                        label="Connectors",
+                        value=[],
+                        multiple=True,
+                        with_input=True,
+                        clearable=True,
+                    )
+                    .classes("w-72")
+                    .props("dense outlined use-input use-chips input-debounce=0")
+                    .tooltip("Filter harnesses that include all selected connector(s)")
+                )
                 self.f_dwg_inp = ui.input(label="Drawing / Rev", placeholder="Filter...").classes("w-44").props("dense outlined clearable")
                 self.f_title_inp = ui.input(label="Title", placeholder="Filter...").classes("w-48").props("dense outlined clearable")
                 self.f_cat1_sel = ui.select(
                     {"": "All (Standard / Custom / Template)", "Standard": "Standard", "Custom": "Custom", "Template": "Template"},
                     label="Type",
                     value="",
-                ).classes("w-52").props("dense outlined")
+                ).classes("w-64").props("dense outlined")
                 self.f_cat2_sel = ui.select(
                     {"": "All (Production / Development / Testing)", "Production": "Production", "Development": "Development", "Testing": "Testing"},
                     label="Stage",
                     value="",
-                ).classes("w-52").props("dense outlined")
+                ).classes("w-72").props("dense outlined")
+                self.newest_rev_sw = (
+                    ui.switch("Newest revisions only", value=False)
+                    .props("dense")
+                    .tooltip("Hide older revisions and show only the latest revision of each drawing")
+                )
+                ui.button(
+                    "Clear Filters",
+                    icon="filter_alt_off",
+                    on_click=self.clear_filters,
+                ).props("flat dense size=sm color=slate")
 
             cols = [
                 {"name": "title", "label": "Title", "field": "title", "sortable": True, "align": "left"},
@@ -376,29 +402,20 @@ class HarnessesTab:
                 """,
             )
 
-            for el in (self.f_dwg_inp, self.f_title_inp, self.f_cat1_sel, self.f_cat2_sel):
+            for el in (self.f_dwg_inp, self.f_title_inp, self.f_cat1_sel, self.f_cat2_sel, self.f_conn_sel, self.newest_rev_sw):
                 el.on_value_change(lambda _e=None: self.refresh())
 
             if self._on_select_harness is not None:
-                self.table.on(
-                    "selection",
-                    lambda e: self._on_table_event(e, open_builder=False),
-                )
-                self.table.on(
-                    "row-click",
-                    lambda e: self._on_table_event(e, open_builder=True),
-                )
+                self.table.on("selection", self._on_table_event)
+                self.table.on("row-click", self._on_table_event)
 
-    def _on_table_event(self, e: Any, *, open_builder: bool) -> None:
+    def _on_table_event(self, e: Any) -> None:
         hid = extract_selected_id(e, self.table)
         if hid is not None and self._on_select_harness is not None:
-            self._on_select_harness(hid, open_builder)
+            self._on_select_harness(hid)
 
     def selected_or_active_harness_id(self) -> int | None:
-        t_sel = getattr(self.table, "selected", None) or []
-        if t_sel and isinstance(t_sel[0], dict) and "id" in t_sel[0]:
-            return int(t_sel[0]["id"])
-        return int(self.state.harness_id) if self.state.harness_id is not None else None
+        return selected_table_row_id(self.table, self.state.harness_id)
 
     def clear_filters(self) -> None:
         self._syncing_filters = True
@@ -407,6 +424,8 @@ class HarnessesTab:
             self.f_title_inp.value = ""
             self.f_cat1_sel.value = ""
             self.f_cat2_sel.value = ""
+            self.f_conn_sel.value = []
+            self.newest_rev_sw.value = False
             self._node_graph_links.clear()
             self._node_graph_loops.clear()
             if self.exact_match_sw is not None:
@@ -418,17 +437,44 @@ class HarnessesTab:
             self._syncing_filters = False
         self.refresh()
 
+    def _selected_connector_ids(self) -> set[int]:
+        raw = self.f_conn_sel.value
+        if raw is None or raw == "":
+            return set()
+        items = raw if isinstance(raw, (list, tuple, set)) else [raw]
+        out: set[int] = set()
+        for item in items:
+            try:
+                out.add(int(item))
+            except (TypeError, ValueError):
+                continue
+        return out
+
     def refresh(self) -> None:
         if self._syncing_filters:
             return
+        latest_conn_opts = dict(self.state.conn_options)
+        if getattr(self.f_conn_sel, "options", None) != latest_conn_opts:
+            self._syncing_filters = True
+            try:
+                kept_conns = [cid for cid in self._selected_connector_ids() if cid in latest_conn_opts]
+                set_select_options(self.f_conn_sel, latest_conn_opts, value=kept_conns)
+            finally:
+                self._syncing_filters = False
+
         f_dwg = str(self.f_dwg_inp.value or "").strip().lower()
         f_title = str(self.f_title_inp.value or "").strip().lower()
         f_cat1 = str(self.f_cat1_sel.value or "").strip().lower()
         f_cat2 = str(self.f_cat2_sel.value or "").strip().lower()
+        f_conn_ids = self._selected_connector_ids()
+
+        source_harnesses = self.repo.list_harnesses()
+        if bool(self.newest_rev_sw.value):
+            source_harnesses = filter_newest_revisions(source_harnesses)
 
         filtered = [
             h
-            for h in self.repo.list_harnesses()
+            for h in source_harnesses
             if h.id is not None
             and (
                 not f_dwg
@@ -439,6 +485,10 @@ class HarnessesTab:
             and (not f_cat1 or normalize_cat_l1(h.cat_l1).lower() == f_cat1)
             and (not f_cat2 or normalize_cat_l2(h.cat_l2).lower() == f_cat2)
         ]
+
+        if f_conn_ids and filtered:
+            conn_map = self.repo.connector_ids_by_harness([int(h.id) for h in filtered if h.id is not None])
+            filtered = [h for h in filtered if h.id is not None and f_conn_ids.issubset(conn_map.get(int(h.id), set()))]
 
         if self.node_graph_exp is not None and bool(self.node_graph_exp.value):
             raw_spec_val = str(self.node_pins_inp.value or "").strip() if self.node_pins_inp is not None else ""
@@ -496,7 +546,7 @@ class HarnessesTab:
                     "cat_l1": normalize_cat_l1(h.cat_l1),
                     "cat_l2": normalize_cat_l2(h.cat_l2),
                     "length_m": round(float(h.length_m), 2),
-                    "image_count": int(getattr(h, "image_count", 0) or (1 if getattr(h, "image_blob", None) else 0)),
+                    "image_count": int(h.image_count),
                     "html_url": atr_url,
                     "mfg_url": mfg_url,
                     "artifacts_url": artifact_bundle_url_for_harness(hid, h.dwg_no, h.rev),
@@ -570,10 +620,8 @@ class HarnessesTab:
                         cap = str(img.caption or "").strip()
                         with ui.column().classes("w-full p-2.5 rounded border border-slate-200 bg-slate-50 gap-1.5"):
                             ui.image(data_uri).classes(
-                                "w-full max-h-[60vh] object-contain rounded bg-white border border-slate-100"
-                                if len(images) == 1
-                                else "w-full max-h-[42vh] object-contain rounded bg-white border border-slate-100"
-                            )
+                                "w-full h-80 object-contain rounded bg-white border border-slate-100"
+                            ).props("fit=contain")
                             meta_txt = f"#{idx} · {cap + ' — ' if cap else ''}{fname} ({len(img.image_blob):,} bytes)"
                             ui.label(meta_txt).classes("text-xs font-mono text-slate-600")
             else:
@@ -589,7 +637,7 @@ class HarnessesTab:
         pic_dlg.open()
 
     def open_image_attach_modal(self, harness_id: int | None = None) -> None:
-        """Open a modal allowing editors and admins to attach, caption, reorder, or remove multiple images."""
+        """Open a modal to attach images (editor: add-only; admin: add, caption, reorder, delete)."""
         if not self.state.caps.can_attach_images:
             ui.notify("Viewer mode cannot attach images.", type="warning")
             return
@@ -598,27 +646,33 @@ class HarnessesTab:
             return
         hid, b = resolved
         h = b.harness
+        can_modify_existing = bool(self.state.caps.can_update_catalog)
+        existing_db_imgs = b.effective_images()
         staged_imgs: list[dict[str, Any]] = [
             {
                 "blob": bytes(img.image_blob),
                 "mime": str(img.image_mime or ""),
                 "path": str(img.image_path or ""),
                 "caption": str(img.caption or ""),
+                "is_existing": True,
             }
-            for img in b.effective_images()
+            for img in existing_db_imgs
         ]
 
         att_dlg = self._att_dlg
         att_dlg.clear()
         with att_dlg, ui.card().classes("w-[760px] max-w-[95vw] p-4 gap-3"):
             with ui.row().classes("w-full items-center justify-between"):
-                ui.label(f"Manage Pictures — {format_drawing_rev_label(h.dwg_no, h.rev)}").classes("font-bold text-sm text-slate-800")
+                hdr_title = "Manage Pictures" if can_modify_existing else "Add Pictures"
+                ui.label(f"{hdr_title} — {format_drawing_rev_label(h.dwg_no, h.rev)}").classes("font-bold text-sm text-slate-800")
                 ui.button(icon="close", on_click=att_dlg.close).props("flat round dense color=secondary")
 
             ui.label(f"{h.title} ({normalize_cat_l1(h.cat_l1)} / {normalize_cat_l2(h.cat_l2)})").classes("text-xs text-slate-600")
             preview_box = ui.column().classes("w-full gap-2 p-2 rounded border border-slate-200 bg-slate-50 max-h-[48vh] overflow-y-auto")
 
             def _move_img(idx: int, delta: int) -> None:
+                if not can_modify_existing:
+                    return
                 tgt = idx + delta
                 if 0 <= idx < len(staged_imgs) and 0 <= tgt < len(staged_imgs):
                     staged_imgs[idx], staged_imgs[tgt] = staged_imgs[tgt], staged_imgs[idx]
@@ -626,6 +680,9 @@ class HarnessesTab:
 
             def _remove_img(idx: int) -> None:
                 if 0 <= idx < len(staged_imgs):
+                    if staged_imgs[idx].get("is_existing") and not can_modify_existing:
+                        ui.notify("Only admins can remove existing images.", type="warning")
+                        return
                     staged_imgs.pop(idx)
                     _render_staged_preview()
 
@@ -637,26 +694,34 @@ class HarnessesTab:
                         return
                     for idx, item in enumerate(staged_imgs):
                         cur_blob = item.get("blob") or b""
+                        is_locked = bool(item.get("is_existing")) and not can_modify_existing
                         data_uri = build_image_data_uri(cur_blob, mime_type=str(item.get("mime") or ""))
                         with ui.row().classes("w-full items-center gap-3 p-2 rounded border border-slate-200 bg-white flex-nowrap"):
-                            ui.image(data_uri).classes("w-24 h-20 object-contain rounded border border-slate-100 bg-slate-50 shrink-0")
+                            ui.image(data_uri).classes("w-24 h-20 object-contain rounded border border-slate-100 bg-slate-50 shrink-0").props("fit=contain")
                             with ui.column().classes("flex-1 gap-1 min-w-0"):
                                 badge_txt = f"#{idx + 1} (Primary)" if idx == 0 else f"#{idx + 1}"
+                                if is_locked:
+                                    badge_txt += " · Saved"
                                 ui.label(f"{badge_txt} · {item.get('path') or 'Uploaded image'} ({len(cur_blob):,} B)").classes("text-[11px] font-mono text-slate-600 truncate")
-                                cap_inp = ui.input(
-                                    label="Caption (optional)",
-                                    value=str(item.get("caption") or ""),
-                                    placeholder="e.g. Connector X1 pinout close-up",
-                                ).classes("w-full").props("dense outlined")
-                                cap_inp.on_value_change(
-                                    lambda e, target=item: target.__setitem__("caption", str(getattr(e, "value", "") or ""))
-                                )
+                                if is_locked:
+                                    if item.get("caption"):
+                                        ui.label(f"Caption: {item['caption']}").classes("text-xs text-slate-600")
+                                else:
+                                    cap_inp = ui.input(
+                                        label="Caption (optional)",
+                                        value=str(item.get("caption") or ""),
+                                        placeholder="e.g. Connector X1 pinout close-up",
+                                    ).classes("w-full").props("dense outlined")
+                                    cap_inp.on_value_change(
+                                        lambda e, target=item: target.__setitem__("caption", str(getattr(e, "value", "") or ""))
+                                    )
                             with ui.column().classes("items-center gap-0.5 shrink-0"):
-                                if idx > 0:
+                                if can_modify_existing and idx > 0:
                                     ui.button(icon="arrow_upward", on_click=lambda _e=None, i=idx: _move_img(i, -1)).props("flat dense round size=xs color=slate").tooltip("Move up")
-                                if idx + 1 < len(staged_imgs):
+                                if can_modify_existing and idx + 1 < len(staged_imgs):
                                     ui.button(icon="arrow_downward", on_click=lambda _e=None, i=idx: _move_img(i, 1)).props("flat dense round size=xs color=slate").tooltip("Move down")
-                                ui.button(icon="delete", on_click=lambda _e=None, i=idx: _remove_img(i)).props("flat dense round size=xs color=negative").tooltip("Remove image")
+                                if not is_locked:
+                                    ui.button(icon="delete", on_click=lambda _e=None, i=idx: _remove_img(i)).props("flat dense round size=xs color=negative").tooltip("Remove image")
 
             async def _on_modal_upload(e: Any) -> None:
                 raw_bytes, mtype, fname = await extract_upload_payload(e)
@@ -673,28 +738,43 @@ class HarnessesTab:
                         "mime": mtype or "image/png",
                         "path": fname or f"drawing_{hid}_{len(staged_imgs) + 1}.png",
                         "caption": "",
+                        "is_existing": False,
                     }
                 )
                 _render_staged_preview()
                 ui.notify(f"Added {fname or 'image'} ({len(raw_bytes):,} B). Click Save Images to store.", type="info")
 
             def _on_modal_clear_all() -> None:
+                if not can_modify_existing:
+                    ui.notify("Only admins can remove existing images.", type="warning")
+                    return
                 staged_imgs.clear()
                 _render_staged_preview()
 
+            def _item_to_image(item: dict[str, Any], sort_order: int = 0) -> HarnessImage:
+                return HarnessImage(
+                    harness_id=hid,
+                    image_blob=bytes(item["blob"]),
+                    image_mime=str(item.get("mime") or ""),
+                    image_path=str(item.get("path") or ""),
+                    caption=str(item.get("caption") or "").strip(),
+                    sort_order=sort_order,
+                )
+
             def _on_modal_save() -> None:
-                to_save = [
-                    HarnessImage(
-                        harness_id=hid,
-                        image_blob=bytes(item["blob"]),
-                        image_mime=str(item.get("mime") or ""),
-                        image_path=str(item.get("path") or ""),
-                        caption=str(item.get("caption") or "").strip(),
-                        sort_order=idx,
-                    )
-                    for idx, item in enumerate(staged_imgs, start=1)
-                    if item.get("blob")
-                ]
+                if can_modify_existing:
+                    to_save = [
+                        _item_to_image(item, idx)
+                        for idx, item in enumerate(staged_imgs, start=1)
+                        if item.get("blob")
+                    ]
+                else:
+                    # Editor add-only: always preserve existing DB images intact and only append new uploads
+                    to_save = list(existing_db_imgs) + [
+                        _item_to_image(item)
+                        for item in staged_imgs
+                        if not item.get("is_existing") and item.get("blob")
+                    ]
                 self.repo.replace_harness_images(hid, to_save)
                 logger.info("harness.images.updated id=%s dwg=%s count=%d", hid, format_drawing_rev_label(h.dwg_no, h.rev), len(to_save))
                 clear_report_cache()
@@ -715,7 +795,10 @@ class HarnessesTab:
             ).classes("w-full").props("dense outlined accept=image/*")
 
             with ui.row().classes("w-full items-center justify-between pt-1"):
-                ui.button("Remove All", icon="hide_image", on_click=_on_modal_clear_all).props("flat dense size=sm color=negative")
+                if can_modify_existing:
+                    ui.button("Remove All", icon="hide_image", on_click=_on_modal_clear_all).props("flat dense size=sm color=negative")
+                else:
+                    ui.label("Editor mode: existing pictures are locked; upload to add more.").classes("text-xs text-slate-400 italic")
                 with ui.row().classes("items-center gap-2"):
                     ui.button("Cancel", on_click=att_dlg.close).props("flat dense color=secondary")
                     ui.button("Save Images", icon="save", on_click=_on_modal_save).props("unelevated size=sm color=positive")

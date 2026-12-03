@@ -21,15 +21,21 @@ class AppRole(str, Enum):
 
 @dataclass(frozen=True, slots=True)
 class RoleCapabilities:
-    """Explicit permission matrix derived from the active launch role."""
+    """Explicit permission matrix derived from the active launch role.
+
+    - viewer: read-only Tab 1 (search, view pictures, open reports/ZIPs)
+    - editor: add-only across all 5 tabs (new harnesses/revisions, add images, add catalog/signals; no updates or deletes)
+    - admin:  full add, update, and delete across all 5 tabs
+    """
 
     role: AppRole
     is_viewer: bool
     is_editor: bool
     can_edit_harnesses: bool
     can_attach_images: bool
+    can_add_catalog: bool
+    can_update_catalog: bool
     can_delete_drawings: bool
-    can_admin_catalog: bool
 
     @classmethod
     def for_role(cls, role: str | AppRole) -> RoleCapabilities:
@@ -40,8 +46,9 @@ class RoleCapabilities:
             is_editor=norm == AppRole.EDITOR,
             can_edit_harnesses=norm in {AppRole.EDITOR, AppRole.ADMIN},
             can_attach_images=norm in {AppRole.EDITOR, AppRole.ADMIN},
+            can_add_catalog=norm in {AppRole.EDITOR, AppRole.ADMIN},
+            can_update_catalog=norm == AppRole.ADMIN,
             can_delete_drawings=norm == AppRole.ADMIN,
-            can_admin_catalog=norm == AppRole.ADMIN,
         )
 
 
@@ -60,6 +67,7 @@ class SessionState:
     conn_img_mime: str = ""
     wire_img_blob: bytes = b""
     wire_img_mime: str = ""
+    editing_group_id: int | None = None
     editing_signal_id: int | None = None
     conn_options: dict[int, str] = field(default_factory=dict)
     wire_options: dict[int, str] = field(default_factory=dict)
@@ -78,7 +86,7 @@ def normalize_cat_l1(val: str | None) -> str:
 
 def is_template_cat_or_dwg(cat_l1: str | None, dwg_no: str | None) -> bool:
     up = str(dwg_no or "").strip().upper()
-    return normalize_cat_l1(cat_l1) == "Template" or up.startswith("TPL/") or up.startswith("TPL-")
+    return normalize_cat_l1(cat_l1) == "Template" or up.startswith("TPL/")
 
 
 def normalize_cat_l2(val: str | None) -> str:
@@ -176,8 +184,16 @@ def extract_selected_id(e: Any, table_el: Any = None) -> int | None:
         if "id" in args:
             return int(args["id"])
     if table_el is not None:
-        return _id_from_items(getattr(table_el, "selected", None))
+        return selected_table_row_id(table_el)
     return None
+
+
+def selected_table_row_id(table_el: Any, fallback_id: int | None = None) -> int | None:
+    """Return the selected row id from a NiceGUI ui.table, falling back to fallback_id."""
+    hit = _id_from_items(getattr(table_el, "selected", None))
+    if hit is not None:
+        return hit
+    return int(fallback_id) if fallback_id is not None else None
 
 
 def safe_int(val: Any, default: int) -> int:

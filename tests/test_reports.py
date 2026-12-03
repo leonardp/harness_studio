@@ -65,7 +65,7 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
             self.assertIn("DWG-200", html_txt)
             self.assertIn("Harness Wiring Drawing", html_txt)
             self.assertIn("<svg><rect/></svg>", html_txt)
-            self.assertIn(f"{DEFAULT_MIN_INSULATION_MOHM} M&Omega;", html_txt)
+            self.assertIn("50 M&Omega; @ 50 V", html_txt)
             self.assertNotIn("Active Test Nets", html_txt)
 
     def test_gauge_parsing_and_resistance_threshold(self) -> None:
@@ -84,8 +84,8 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
                 HarnessEndpoint(id=3, harness_id=1, designator="X3", connector_id=1, role=EndpointRole.ENDPOINT, sort_order=3),
             ],
             cables=[
-                HarnessCable(id=1, harness_id=1, cable_key="W1", wire_id=1, length_m=0.25, wirecount=2),
-                HarnessCable(id=2, harness_id=1, cable_key="W2", wire_id=1, length_m=0.25, wirecount=2),
+                HarnessCable(id=1, harness_id=1, cable_key="W1", wire_id=1, length_m=0.25),
+                HarnessCable(id=2, harness_id=1, cable_key="W2", wire_id=1, length_m=0.25),
             ],
             connections=[
                 HarnessConnection(id=1, harness_id=1, seq=1, signal_name="GND", from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="1", to_endpoint="X2", to_pin="1", is_active=True),
@@ -241,7 +241,9 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
 
         # HTML ATR includes Min R column, data-min-r, and two-sided evalRow check
         atr_html = render_continuity_html_form(bundle, {1: c1}, {1: w1})
-        self.assertIn("Min R (&Omega;)", atr_html)
+        self.assertIn("Min R</th>", atr_html)
+        self.assertIn("4.65 kΩ", atr_html)
+        self.assertIn("118.8 Ω", atr_html)
         self.assertIn('data-min-r="118.8000"', atr_html)
         self.assertIn("val >= minR && val <= maxR", atr_html)
 
@@ -299,6 +301,7 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
         csv_txt = render_bom_csv(bundle, {1: c1}, {1: w1})
         parsed = list(csv.DictReader(io.StringIO(csv_txt)))
         self.assertEqual(len(parsed), 4)
+        self.assertEqual(parsed[2]["Qty / Len"], "0.750 m (±0.075 m)")
         self.assertEqual(parsed[3]["Part Number"], "RC0603FR-07120RL")
         self.assertEqual(parsed[3]["Category"], "Resistor (Loop/Term)")
 
@@ -316,6 +319,163 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
         # Draft previews omit the saved-ID server ZIP link
         draft_atr = render_continuity_html_form(bundle, {1: c1}, {1: w1}, diagram_svg=svg, draft_banner_text="DRAFT")
         self.assertNotIn("Download Artifacts (.zip)", draft_atr)
+
+
+    def test_markdown_notes_render_in_manufacturing_overview_and_atr_and_escape_html(self) -> None:
+        from studio.reports import render_markdown_html
+
+        md_notes = (
+            "## Assembly Steps\n\n"
+            "Use **heat-shrink** on `CAN_H` and *twist* CAN_H / CAN_L pairs.\n\n"
+            "- [x] Crimp contacts\n"
+            "- [ ] Verify ~~old spec~~ [datasheet](https://example.com/spec)\n\n"
+            "1. Torque backshell\n"
+            "2. Apply label\n\n"
+            "> Keep away from `<script>alert(1)</script>` hot surfaces.\n\n"
+            "| Pin | Note |\n"
+            "| --- | --- |\n"
+            "| 1 | CAN_H |\n\n"
+            "```\n"
+            "pin1 -> pin7\n"
+            "```"
+        )
+        rendered = render_markdown_html(md_notes)
+        self.assertIn("<h2>Assembly Steps</h2>", rendered)
+        self.assertIn("<strong>heat-shrink</strong>", rendered)
+        self.assertIn("<code>CAN_H</code>", rendered)
+        self.assertIn("<em>twist</em>", rendered)
+        # Underscores inside signal identifiers (CAN_H, CAN_L) must NOT be turned into <em>
+        self.assertIn("CAN_H / CAN_L", rendered)
+        self.assertNotIn("<em>H", rendered)
+        self.assertIn("<del>old spec</del>", rendered)
+        self.assertIn('href="https://example.com/spec"', rendered)
+        self.assertIn('type="checkbox" disabled checked', rendered)
+        self.assertIn("<ol><li>Torque backshell</li><li>Apply label</li></ol>", rendered)
+        self.assertIn("<blockquote>", rendered)
+        self.assertIn("<table><thead><tr><th>Pin</th><th>Note</th></tr></thead><tbody><tr><td>1</td><td>CAN_H</td></tr></tbody></table>", rendered)
+        self.assertIn("<pre><code>pin1 -&gt; pin7</code></pre>", rendered)
+        # XSS safety: raw script tag must stay escaped, and javascript: links must not become <a>
+        self.assertNotIn("<script>", rendered)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", rendered)
+        self.assertNotIn("<a ", render_markdown_html("[bad](javascript:alert(1))"))
+
+        conns_map = {1: ConnectorSpec(id=1, part_number="CONN-2P", name="2-Pin", conn_type="Header", subtype="female", pin_count=2, pins=["1", "2"])}
+        wires_map = {1: WireSpec(id=1, part_number="WIRE-2C", name="2-Core", gauge="0.25 mm2", wire_type="Multi-core", colors=["RD", "BK"])}
+        bundle = HarnessBundle(
+            harness=Harness(dwg_no="STD/PROD-1050", rev="A", title="MD Notes Test", length_m=0.5, tol_m=0.02, notes=md_notes),
+            endpoints=[
+                HarnessEndpoint(id=1, harness_id=1, designator="X1", connector_id=1, role=EndpointRole.SOURCE, sort_order=1),
+                HarnessEndpoint(id=2, harness_id=1, designator="X2", connector_id=1, role=EndpointRole.ENDPOINT, sort_order=2),
+            ],
+            cables=[HarnessCable(id=1, harness_id=1, cable_key="W1", wire_id=1, length_m=0.5, sort_order=1)],
+            connections=[
+                HarnessConnection(harness_id=1, seq=1, signal_name="CAN_H", from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="1", to_endpoint="X2", to_pin="1"),
+            ],
+        )
+
+        mfg_html = render_manufacturing_overview_html(bundle, conns_map, wires_map)
+        self.assertIn('<div class="md-notes">', mfg_html)
+        self.assertIn("<h2>Assembly Steps</h2>", mfg_html)
+        self.assertIn("<strong>heat-shrink</strong>", mfg_html)
+        self.assertNotIn("**heat-shrink**", mfg_html)
+        self.assertNotIn("<script>alert(1)</script>", mfg_html)
+
+        atr_html = render_continuity_html_form(bundle, conns_map, wires_map, include_script=False)
+        self.assertIn('<div class="md-notes">', atr_html)
+        self.assertIn("<h2>Assembly Steps</h2>", atr_html)
+        self.assertIn("<strong>heat-shrink</strong>", atr_html)
+
+
+
+    def test_dmm_resistance_formatting_right_aligned_inputs_and_50mohm_50v_isolation(self) -> None:
+        from studio.reports import (
+            DEFAULT_INSULATION_TEST_VOLTAGE_V,
+            DEFAULT_MIN_INSULATION_MOHM,
+            format_dmm_resistance,
+        )
+
+        self.assertEqual(DEFAULT_MIN_INSULATION_MOHM, 50)
+        self.assertEqual(DEFAULT_INSULATION_TEST_VOLTAGE_V, 50)
+        self.assertEqual(format_dmm_resistance(0.0), "0.00 Ω")
+        self.assertEqual(format_dmm_resistance(0.0684), "0.07 Ω")
+        self.assertEqual(format_dmm_resistance(118.8), "118.8 Ω")
+        self.assertEqual(format_dmm_resistance(47_120.0), "47.12 kΩ")
+        self.assertEqual(format_dmm_resistance(1_050_000.0), "1.05 MΩ")
+
+        c1 = ConnectorSpec(id=1, name="4P", conn_type="Header", subtype="female", pin_count=4, rated_current_a=3.0)
+        w1 = WireSpec(id=1, name="4x0.25", wirecount=4, gauge="0.25 mm2", colors=["BK", "RD", "YE", "BU"])
+        bundle = HarnessBundle(
+            harness=Harness(id=1, dwg_no="STD/PROD-1060", title="DMM Test", rev="A", length_m=0.5),
+            endpoints=[
+                HarnessEndpoint(id=1, harness_id=1, designator="X1", connector_id=1, role=EndpointRole.SOURCE, sort_order=1),
+                HarnessEndpoint(id=2, harness_id=1, designator="X2", connector_id=1, role=EndpointRole.ENDPOINT, sort_order=2),
+            ],
+            cables=[HarnessCable(id=1, harness_id=1, cable_key="W1", wire_id=1, length_m=0.5, sort_order=1)],
+            connections=[
+                HarnessConnection(
+                    id=1, harness_id=1, seq=1, signal_name="SIG_47K",
+                    from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="1", to_endpoint="X2", to_pin="1",
+                    resistor_ohm=47_120.0, resistor_tol_pct=1.0, resistor_power_w=0.25, resistor_pn="RC0603-47K1",
+                ),
+            ],
+        )
+        rows = build_continuity_test_rows(bundle, {1: c1}, {1: w1})
+        self.assertEqual(rows[0]["min_resistance_dmm"], "46.65 kΩ")
+        self.assertEqual(rows[0]["max_resistance_dmm"], "47.59 kΩ")
+        self.assertEqual(rows[0]["dmm_unit"], "kΩ")
+        self.assertEqual(rows[0]["dmm_mult"], "1000")
+
+        atr_html = render_continuity_html_form(bundle, {1: c1}, {1: w1})
+        self.assertIn("46.65 kΩ", atr_html)
+        self.assertIn("47.59 kΩ", atr_html)
+        self.assertIn("50 M&Omega; @ 50 V", atr_html)
+        self.assertIn('<td class="num"><input type="text" inputmode="decimal" name="meas_r_1" class="inp-r"', atr_html)
+        self.assertIn('<td class="num"><input type="number" step="0.1" min="0" name="meas_iso_1" class="inp-iso"', atr_html)
+        self.assertIn("parseDmmResistance", atr_html)
+        self.assertIn("evalIsoRow", atr_html)
+
+
+
+    def test_manufacturing_overview_bom_and_wire_schedule_show_cut_length_and_10pct_tolerance(self) -> None:
+        from studio.reports import build_bom_rows, format_cut_length_with_tol, render_bom_csv
+
+        self.assertEqual(format_cut_length_with_tol(0.5), "0.500 m (±0.050 m)")
+        self.assertEqual(format_cut_length_with_tol(1.25), "1.250 m (±0.125 m)")
+
+        c1 = ConnectorSpec(id=1, part_number="C-2P", name="2-Pin", conn_type="Header", subtype="female", pin_count=2, rated_current_a=3.0)
+        w1 = WireSpec(id=1, part_number="W-2C", name="2-Core", gauge="0.25 mm2", wire_type="Multi-core", colors=["RD", "BK"], rated_current_a=2.5)
+        bundle = HarnessBundle(
+            harness=Harness(id=7, dwg_no="STD/PROD-1070", title="Dual Length Harness", rev="A", length_m=1.25, tol_m=0.125),
+            endpoints=[
+                HarnessEndpoint(id=1, harness_id=7, designator="X1", connector_id=1, role=EndpointRole.SOURCE, sort_order=1),
+                HarnessEndpoint(id=2, harness_id=7, designator="X2", connector_id=1, role=EndpointRole.ENDPOINT, sort_order=2),
+                HarnessEndpoint(id=3, harness_id=7, designator="X3", connector_id=1, role=EndpointRole.ENDPOINT, sort_order=3),
+            ],
+            cables=[
+                HarnessCable(id=1, harness_id=7, cable_key="W1", wire_id=1, length_m=0.50, sort_order=1),
+                HarnessCable(id=2, harness_id=7, cable_key="W2", wire_id=1, length_m=1.25, sort_order=2),
+            ],
+            connections=[
+                HarnessConnection(id=1, harness_id=7, seq=1, signal_name="SIG_A", from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="1", to_endpoint="X2", to_pin="1"),
+                HarnessConnection(id=2, harness_id=7, seq=2, signal_name="SIG_B", from_endpoint="X1", from_pin="2", cable_key="W2", cable_core="2", to_endpoint="X3", to_pin="2"),
+            ],
+        )
+
+        bom_rows = build_bom_rows(bundle, {1: c1}, {1: w1})
+        bom_by_ref = {b["ref"]: b for b in bom_rows}
+        self.assertEqual(bom_by_ref["W1"]["qty"], "0.500 m (±0.050 m)")
+        self.assertEqual(bom_by_ref["W2"]["qty"], "1.250 m (±0.125 m)")
+
+        csv_txt = render_bom_csv(bundle, {1: c1}, {1: w1})
+        self.assertIn("0.500 m (±0.050 m)", csv_txt)
+        self.assertIn("1.250 m (±0.125 m)", csv_txt)
+
+        mfg_html = render_manufacturing_overview_html(bundle, {1: c1}, {1: w1})
+        self.assertIn("Qty / Cut Len (&plusmn;10%)", mfg_html)
+        self.assertIn("Cut Length (&plusmn;10%)", mfg_html)
+        # Appears in both BOM table and Wire & Net Routing Schedule (2 times each)
+        self.assertEqual(mfg_html.count("0.500 m (±0.050 m)"), 2)
+        self.assertEqual(mfg_html.count("1.250 m (±0.125 m)"), 2)
 
 
 if __name__ == "__main__":

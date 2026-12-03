@@ -144,8 +144,8 @@ class TestCurrentFilteringAndPinPropagation(unittest.TestCase):
         self.assertIn("M_PWR_24V", allowed_high)
 
         # Propagate selected signal name to both endpoint pin labels
-        repo.set_pin_label(ep1_id, "1", "CAN_H", sync_connections=False)
-        repo.set_pin_label(ep2_id, "1", "CAN_H", sync_connections=False)
+        repo.set_pin_label(ep1_id, "1", "CAN_H")
+        repo.set_pin_label(ep2_id, "1", "CAN_H")
         loaded = repo.load_bundle(hid)
         self.assertIsNotNone(loaded)
         assert loaded is not None
@@ -318,8 +318,8 @@ class TestCurrentFilteringAndPinPropagation(unittest.TestCase):
                     )
                 ],
             )
-            repo.set_pin_label(ep1_id, "1", joined_sig, sync_connections=False)
-            repo.set_pin_label(ep2_id, "1", joined_sig, sync_connections=False)
+            repo.set_pin_label(ep1_id, "1", joined_sig)
+            repo.set_pin_label(ep2_id, "1", joined_sig)
 
             reloaded = repo.load_bundle(hid)
             self.assertIsNotNone(reloaded)

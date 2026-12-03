@@ -6,7 +6,7 @@ Harness Studio manages reusable connector/wire/signal catalogs, authors 1:1 conn
 
 ## 1. Bootstrapping Sample Data
 
-Before starting the web UI for the first time, optionally create and seed `./harness_studio.db` with the built-in component catalog (DE-9, Molex KK 254, Micro-Fit 3.0, 4 mm Banana, crimp ferrules, tinned leads, hookup/multi-core wires, starter signal groups) and starter templates (`TPL/PROD-0001`, `TPL/PROD-0002`, `TPL/PROD-0003`):
+Before starting the web UI for the first time, optionally create and seed `./harness_studio.db` with the built-in component catalog (DE-9, Molex KK 254, Micro-Fit 3.0, 4 mm Banana, crimp ferrules, tinned leads, hookup/multi-core wires (with paired unshielded and `CASE`/`SHLD` variants for DE-9 connectors and multi-core cables), starter signal groups) and starter templates (`TPL/PROD-0001`, `TPL/PROD-0002`, `TPL/PROD-0003`):
 
 ```bash
 # Creates ./harness_studio.db in SQLite WAL mode (refuses to touch an existing DB file)
@@ -28,10 +28,10 @@ Pass `--db /path/to/harness_studio.db` (or set `HARNESS_DB_PATH`) to target a cu
 # Viewer: Tab 1 (Harnesses) only, read-only, Pin-Pair/Loop Search panel, no top bar
 python app.py --role viewer --port 8081
 
-# Editor: Tabs 1 & 2 (Harnesses + Harness Builder), loops/resistors, attach pictures, no deletion
+# Editor: All 5 tabs, add-only (create drawings/revisions, append pictures, add connectors/wires/groups/signals; no update/delete)
 python app.py --role editor --port 8082
 
-# Admin (default): All 6 tabs, catalog/SSOT management, attach pictures, and delete drawings/templates
+# Admin (default): All 5 tabs with full Add / Update / Delete across drawings, images, catalogs, and signals
 python app.py --role admin --port 8083
 
 # Local development with NiceGUI auto-reload enabled
@@ -49,25 +49,35 @@ curl http://127.0.0.1:8081/healthz
 
 | Capability | Viewer (`--role viewer`) | Editor (`--role editor`) | Admin (`--role admin`, default) |
 | :--- | :---: | :---: | :---: |
-| **Visible Tabs** | Tab 1 (`Harnesses`) only, no top bar | Tabs 1 & 2 (`Harnesses`, `Harness Builder`) | All 6 tabs (`Harnesses` – `Signal SSOT`) |
-| **Table Column Filters (`Drawing / Rev`, `Title`, `Type`, `Stage`)** | Yes | Yes | Yes |
+| **Visible Tabs** | Tab 1 (`Harnesses`) only, no top bar | All 5 tabs (`Harnesses` – `Signals`) | All 5 tabs (`Harnesses` – `Signals`) |
+| **Table Filters (`Connectors`, `Drawing / Rev`, `Title`, `Type`, `Stage`, `Newest revisions only`)** | Yes | Yes | Yes |
 | **UI Pin-Pair / Loop Search Panel (Tab 1)** | Yes | No *(use REST API / CLI)* | No *(use REST API / CLI)* |
 | **Health Probe (`GET /healthz`), Search API (`POST /api/harnesses/search`) & CLI** | Yes | Yes | Yes |
 | **Open ATR, Manufacturing Overview & Download Artifact Bundles (`.zip`)** | Yes | Yes | Yes |
 | **View Attached Drawing Pictures (Gallery)** | Yes | Yes | Yes |
 | **Create / Revise Drawings, Loops & Resistors** | No | Yes | Yes |
-| **Attach / Reorder / Caption / Remove Drawing Pictures** | No | Yes (modal upload) | Yes (modal upload) |
-| **Manage Catalogs & Signal SSOT (Tabs 3–6)** | No | No | Yes |
+| **Drawing Pictures (Attach / Modify / Remove)** | View only | Add new photos only (existing locked) | Add, caption, reorder, remove |
+| **Connectors, Wires & Signals (Tabs 3–5)** | No | Add new items only (no update/delete) | Full Add / Update / Delete |
 | **Delete Drawings & Templates** | No (hidden & blocked) | No (hidden & blocked) | Yes (confirmation modal) |
 
-### Safe Draft-Staged Builder Workflow & Alphabetic Revisions (Tab 2)
+### Signal Groups & Multi-Group Signals Catalog (Tab 5)
 
-All editing in Tab 2 (`Harness Builder`) happens strictly in an in-memory **draft copy**—existing drawings in SQLite are never mutated in place. Opening a saved drawing loads a clean draft copy; click **Preview** / **Preview ATR** to inspect your changes, **Export ZIP** to download an unsaved draft bundle, **Revert** to discard unsaved edits, **Save as New Drawing** to create a new drawing number, or **Save as New Revision** to commit your draft edits into the next revision while keeping the original drawing untouched.
+Tab 5 (`5. Signals`) unifies signal groups and signal labels in one place with two cards:
 
-All Standard, Custom, and Template drawings share a single uppercase alphabetic revision convention: new drawings start at revision `A` (`TYPE/STAGE-NNNN-RA`), and each subsequent revision increments cleanly (`-RB`, `-RC`, …, `-RZ`, `-RAA`).
+* **Signal Groups:** View all groups (`Group Name`, `Max Current (A)`, `Signals`, `Description`) in a sortable table. Click any row to rename, adjust its current limit, or delete it, or click **New Group** to add one.
+* **Signals:** Add or edit canonical signals (`Signal Name`, multi-select `Groups`, `Rated Current (A)`, `Notes`) right above a sortable, searchable table filterable by free-text search and **Filter Group**. A signal can belong to **multiple groups** at once (validated against every assigned group's max current). Editors can add new groups and signals; only admins can update or delete existing ones.
+
+### Safe Draft-Staged Builder Workflow, Wire Lengths, Markdown Notes & Revisions (Tab 2)
+
+Clicking a row in Tab 1 selects that drawing without switching tabs; click **Open in Builder** to jump to Tab 2 (`Harness Builder`). All editing in Tab 2 happens strictly in an in-memory **draft copy**—existing drawings in SQLite are never mutated in place. Opening a saved drawing loads a clean draft copy; click **Preview** / **Preview ATR** to inspect your changes, **Export ZIP** to download an unsaved draft bundle, **Revert** to discard unsaved edits, **Save as New Drawing** to create a new drawing number, or **Save as New Revision** to commit your draft edits into the next revision while keeping the original drawing untouched.
+
+In Tab 2, cut length (`Length (m)`) is an attribute of each wire (`W1`, `W2`, …); **Overall Length (m)** automatically updates to the longest wire in the harness, and **Length Tol (±m)** defaults to **10%** of overall length. Enable **Hide unconnected pins** in Tab 2 to omit unconnected (NC) connector pins from the SVG wiring diagram (connectors with hidden pins show a compact `N/M pins` note in their header; stored per drawing for previews, overviews, ATRs, and ZIP exports). Manufacturing & Assembly Notes support **Markdown** (headings, lists, tables, code blocks, links, task lists) rendered live via the **Markdown Preview** toggle and directly inside Manufacturing Overview and ATR HTML reports. All Standard, Custom, and Template drawings share a single uppercase alphabetic revision convention: new drawings start at revision `A` (`TYPE/STAGE-NNNN-RA`), and each subsequent revision increments cleanly (`-RB`, `-RC`, …, `-RZ`, `-RAA`).
+
+Each connector in Tab 2 carries a **Role** (`source`, `branch`, or `endpoint`) that sets its BOM category label (`Connector (source|branch|endpoint)`), provides the default origin connector for **Auto-Map 1:1**, **Add Net**, **Add Loop**, and **Batch Wire**, and acts as a topological tie-breaker (left-to-right: `source` → `branch` → `endpoint`) in the SVG layout engine.
 
 ### Connector Loops & Wire Resistors (Tab 2 — Pin-Mapping & Netlist)
 
+* **Connector `CASE` & Wire `SHLD` Toggles (Tabs 3 & 4):** Connectors and Wires each have a toggleable **CASE / SHLD** checkbox. Enabling it on a connector adds a `CASE` shell terminal to its pin choices, validation, SVG diagram, and BOM (`+ CASE`); enabling it on a wire adds a `SHLD` shield core (replacing the old hardcoded `s` core), renders a `SHLD` shield bar on the diagram, adds `+ SHLD` to the BOM, and enables `ALL_OTHER_NETS+SHIELD` in ATR isolation checks.
 * **1-to-N Quick-Add:** Entering comma-separated or range target pins (e.g. `2,4` or `2..4`) in the Quick-Add `To Pin` box inserts one connection row per target pin (advancing cable cores automatically when a cable is selected).
 * **1:1 Connector Loops (`Add Loop`):** Click **Add Loop** in the **Pin-Mapping & Netlist** toolbar (or select the same connector for `From` and `To` with `Cable = Direct / Loop` in Quick-Add) to add an intra-connector jumper (e.g., `X1:4 ↔ X1:6`). Loop rows are highlighted in amber, rendered as outer-gutter arcs on the SVG diagram, checked as `LOOP CONTINUITY` in the ATR (`0.05 Ω` default ceiling), and collapsed via Union-Find in isolation checks.
 * **Inline & Terminating Resistors (`+ R`):** Click **+ R** (or the resistor chip) on any wire row or 1:1 loop row to open the resistor dialog:

@@ -10,6 +10,7 @@ from typing import Any
 
 from studio.catalog import (
     DEFAULT_DB_PATH,
+    REPORTS_DIR,
     catalog_connection,
     ensure_catalog_tables,
     upsert_connector,
@@ -24,61 +25,46 @@ from studio.harness import (
     HarnessEndpoint,
     HarnessRepository,
 )
+from studio.report_service import purge_report_files
 
-_STARTER_CONNECTORS: dict[str, tuple[str, str, str, list[str], float]] = {
-    "CONN-DE9-M": ("D-Sub DE-9 Male (Plug)", "D-Sub", "male", [str(i) for i in range(1, 10)], 3.0),
-    "CONN-DE9-F": ("D-Sub DE-9 Female (Receptacle)", "D-Sub", "female", [str(i) for i in range(1, 10)], 3.0),
-    "TERM-FERRULE-0.25": ("Crimp Ferrule 0.25 mm2 (24 AWG)", "Crimp Ferrule", "ferrule", ["1"], 3.0),
-    "TERM-FERRULE-0.50": ("Crimp Ferrule 0.50 mm2 (20 AWG)", "Crimp Ferrule", "ferrule", ["1"], 3.0),
-    "TERM-FERRULE-0.75": ("Crimp Ferrule 0.75 mm2 (18 AWG)", "Crimp Ferrule", "ferrule", ["1"], 3.0),
-    "TERM-FERRULE-1.00": ("Crimp Ferrule 1.00 mm2 (17 AWG)", "Crimp Ferrule", "ferrule", ["1"], 3.0),
-    "TERM-FERRULE-1.50": ("Crimp Ferrule 1.50 mm2 (16 AWG)", "Crimp Ferrule", "ferrule", ["1"], 3.0),
-    "TERM-TINNED-1P": ("Tinned Lead (Single Conductor)", "Tinned Lead", "tinned", ["1"], 3.0),
-    "TERM-TINNED-2P": ("Tinned Leads (2-Conductor)", "Tinned Lead", "tinned", ["1", "2"], 3.0),
-    "TERM-TINNED-4P": ("Tinned Leads (4-Conductor)", "Tinned Lead", "tinned", ["1", "2", "3", "4"], 3.0),
-    "CONN-KK254-3F": ("Molex KK 254 3-Pin Female", "Molex KK 254", "female", ["1", "2", "3"], 3.0),
-    "CONN-KK254-4F": ("Molex KK 254 4-Pin Female", "Molex KK 254", "female", ["1", "2", "3", "4"], 3.0),
-    "CONN-MICROFIT-4F": ("Molex Micro-Fit 3.0 4-Pin Female", "Molex Micro-Fit 3.0", "female", ["1", "2", "3", "4"], 3.0),
-    "CONN-BANANA-4MM-RD": ("4 mm Banana Plug (Red)", "Banana 4mm", "male", ["1"], 32.0),
-    "CONN-BANANA-4MM-BK": ("4 mm Banana Plug (Black)", "Banana 4mm", "male", ["1"], 32.0),
+_STARTER_CONNECTORS: dict[str, tuple[str, str, str, list[str], float, bool]] = {
+    "CONN-DE9-M": ("D-Sub DE-9 Male (Plug)", "D-Sub", "male", [str(i) for i in range(1, 10)], 3.0, False),
+    "CONN-DE9-F": ("D-Sub DE-9 Female (Receptacle)", "D-Sub", "female", [str(i) for i in range(1, 10)], 3.0, False),
+    "CONN-DE9-M-SHLD": ("D-Sub DE-9 Male (Plug, CASE/SHLD)", "D-Sub", "male", [str(i) for i in range(1, 10)], 3.0, True),
+    "CONN-DE9-F-SHLD": ("D-Sub DE-9 Female (Receptacle, CASE/SHLD)", "D-Sub", "female", [str(i) for i in range(1, 10)], 3.0, True),
+    "TERM-FERRULE-0.25": ("Crimp Ferrule 0.25 mm2 (24 AWG)", "Crimp Ferrule", "ferrule", ["1"], 3.0, False),
+    "TERM-FERRULE-0.50": ("Crimp Ferrule 0.50 mm2 (20 AWG)", "Crimp Ferrule", "ferrule", ["1"], 3.0, False),
+    "TERM-FERRULE-0.75": ("Crimp Ferrule 0.75 mm2 (18 AWG)", "Crimp Ferrule", "ferrule", ["1"], 3.0, False),
+    "TERM-FERRULE-1.00": ("Crimp Ferrule 1.00 mm2 (17 AWG)", "Crimp Ferrule", "ferrule", ["1"], 3.0, False),
+    "TERM-FERRULE-1.50": ("Crimp Ferrule 1.50 mm2 (16 AWG)", "Crimp Ferrule", "ferrule", ["1"], 3.0, False),
+    "TERM-TINNED-1P": ("Tinned Lead (Single Conductor)", "Tinned Lead", "tinned", ["1"], 3.0, False),
+    "TERM-TINNED-2P": ("Tinned Leads (2-Conductor)", "Tinned Lead", "tinned", ["1", "2"], 3.0, False),
+    "TERM-TINNED-4P": ("Tinned Leads (4-Conductor)", "Tinned Lead", "tinned", ["1", "2", "3", "4"], 3.0, False),
+    "CONN-KK254-3F": ("Molex KK 254 3-Pin Female", "Molex KK 254", "female", ["1", "2", "3"], 3.0, False),
+    "CONN-KK254-4F": ("Molex KK 254 4-Pin Female", "Molex KK 254", "female", ["1", "2", "3", "4"], 3.0, False),
+    "CONN-MICROFIT-4F": ("Molex Micro-Fit 3.0 4-Pin Female", "Molex Micro-Fit 3.0", "female", ["1", "2", "3", "4"], 3.0, False),
+    "CONN-BANANA-4MM-RD": ("4 mm Banana Plug (Red)", "Banana 4mm", "male", ["1"], 32.0, False),
+    "CONN-BANANA-4MM-BK": ("4 mm Banana Plug (Black)", "Banana 4mm", "male", ["1"], 32.0, False),
 }
 
-_STARTER_WIRES: dict[str, tuple[str, str, str, list[str]]] = {
-    "WIRE-1C-0.50": ("Single Hookup Wire 0.50 mm2 (BK)", "0.50 mm2", "Single", ["BK"]),
-    "WIRE-1C-0.50-RD": ("Single Hookup Wire 0.50 mm2 (RD)", "0.50 mm2", "Single", ["RD"]),
-    "WIRE-3C-0.25": ("3-Core Control Cable 0.25 mm2", "0.25 mm2", "Multi-core", ["BN", "BU", "BK"]),
-    "WIRE-4C-0.25": ("4-Core Sensor Cable 0.25 mm2", "0.25 mm2", "Multi-core", ["BN", "WH", "BU", "BK"]),
-    "WIRE-9C-0.25": ("9-Core Serial/RS-232 Cable 0.25 mm2", "0.25 mm2", "Multi-core", ["BK", "BN", "RD", "OG", "YE", "GN", "BU", "VT", "GY"]),
+_STARTER_WIRES: dict[str, tuple[str, str, str, list[str], bool]] = {
+    "WIRE-1C-0.50": ("Single Hookup Wire 0.50 mm2 (BK)", "0.50 mm2", "Single", ["BK"], False),
+    "WIRE-1C-0.50-RD": ("Single Hookup Wire 0.50 mm2 (RD)", "0.50 mm2", "Single", ["RD"], False),
+    "WIRE-3C-0.25": ("3-Core Control Cable 0.25 mm2", "0.25 mm2", "Multi-core", ["BN", "BU", "BK"], False),
+    "WIRE-3C-0.25-SHLD": ("3-Core Control Cable 0.25 mm2 (Shielded)", "0.25 mm2", "Shielded", ["BN", "BU", "BK"], True),
+    "WIRE-4C-0.25": ("4-Core Sensor Cable 0.25 mm2", "0.25 mm2", "Multi-core", ["BN", "WH", "BU", "BK"], False),
+    "WIRE-4C-0.25-SHLD": ("4-Core Sensor Cable 0.25 mm2 (Shielded)", "0.25 mm2", "Shielded", ["BN", "WH", "BU", "BK"], True),
+    "WIRE-9C-0.25": ("9-Core Serial/RS-232 Cable 0.25 mm2", "0.25 mm2", "Multi-core", ["BK", "BN", "RD", "OG", "YE", "GN", "BU", "VT", "GY"], False),
+    "WIRE-9C-0.25-SHLD": ("9-Core Serial/RS-232 Cable 0.25 mm2 (Shielded)", "0.25 mm2", "Shielded", ["BK", "BN", "RD", "OG", "YE", "GN", "BU", "VT", "GY"], True),
 }
 
-_TEMPLATE_EXTRA_WIRES: dict[str, tuple[str, str, str, list[str]]] = {
-    "W-DAISY-4C-025": ("4-Core Harness Cable 0.25 mm2 (BK/RD/YE/BU)", "0.25 mm2", "Multi-core", ["BK", "RD", "YE", "BU"]),
-    "CAB-BUNDLE-4C": ("4-Wire Harness Bundle (RD/BK/YE/BU)", "0.25 mm2", "Bundle", ["RD", "BK", "YE", "BU"]),
+_TEMPLATE_EXTRA_WIRES: dict[str, tuple[str, str, str, list[str], bool]] = {
+    "W-DAISY-4C-025": ("4-Core Harness Cable 0.25 mm2 (BK/RD/YE/BU)", "0.25 mm2", "Multi-core", ["BK", "RD", "YE", "BU"], False),
+    "CAB-BUNDLE-4C": ("4-Wire Harness Bundle (RD/BK/YE/BU)", "0.25 mm2", "Bundle", ["RD", "BK", "YE", "BU"], False),
 }
 
 
-_STARTER_ROLE_SIGNAL_GROUPS: list[dict[str, Any]] = [
-    {
-        "name": "Power Rails",
-        "max_current_a": 5.0,
-        "description": "Logic/actuator rails and medium-current power feeds",
-        "signals": ["+24V", "+12V", "+3.3V", "GND", "V+"],
-    },
-    {
-        "name": "Low Power Signal",
-        "max_current_a": 1.0,
-        "description": "Digital buses, encoders, analog sense, and low-current control signals",
-        "signals": ["PWM", "RS485_A", "CAN_H", "FB", "RS485_B", "CAN_L", "ENC_A", "ENC_B", "ENC_Z", "I_SENSE", "V_SENSE", "LIM_SW"],
-    },
-    {
-        "name": "Generic / Multi-Role",
-        "max_current_a": 50.0,
-        "description": "Chassis/case connection",
-        "signals": ["CASE"],
-    },
-]
-
-_STARTER_BUILDER_SIGNAL_GROUPS: list[dict[str, Any]] = [
+_STARTER_SIGNAL_GROUPS: list[dict[str, Any]] = [
     {
         "name": "Power Rails",
         "max_current_a": 50.0,
@@ -104,6 +90,12 @@ _STARTER_BUILDER_SIGNAL_GROUPS: list[dict[str, Any]] = [
         "signals": ["FB", "RS485_B", "CAN_L"],
     },
     {
+        "name": "Sensors & I/O",
+        "max_current_a": 1.0,
+        "description": "Encoders, analog sense, and limit switch lines",
+        "signals": ["ENC_A", "ENC_B", "ENC_Z", "I_SENSE", "V_SENSE", "LIM_SW"],
+    },
+    {
         "name": "Generic",
         "max_current_a": 50.0,
         "description": "Chassis, shield, and general-purpose connections",
@@ -113,14 +105,16 @@ _STARTER_BUILDER_SIGNAL_GROUPS: list[dict[str, Any]] = [
 
 
 def _upsert_starter_connector(conn: sqlite3.Connection, part_number: str) -> int:
-    name, conn_type, subtype, pins, rated_a = _STARTER_CONNECTORS[part_number]
-    return upsert_connector(conn, part_number, name, conn_type, subtype, pins, rated_current_a=rated_a)
+    name, conn_type, subtype, pins, rated_a, has_case = _STARTER_CONNECTORS[part_number]
+    return upsert_connector(
+        conn, part_number, name, conn_type, subtype, pins, rated_current_a=rated_a, has_case=has_case
+    )
 
 
 def _upsert_starter_wire(conn: sqlite3.Connection, part_number: str) -> int:
     spec = _STARTER_WIRES.get(part_number) or _TEMPLATE_EXTRA_WIRES[part_number]
-    name, gauge, wire_type, colors = spec
-    return upsert_wire(conn, part_number, name, gauge, wire_type, colors)
+    name, gauge, wire_type, colors, has_shield = spec
+    return upsert_wire(conn, part_number, name, gauge, wire_type, colors, has_shield=has_shield)
 
 
 def bootstrap_component_library(db_path: Path = DEFAULT_DB_PATH) -> dict[str, list[str]]:
@@ -136,35 +130,21 @@ def bootstrap_component_library(db_path: Path = DEFAULT_DB_PATH) -> dict[str, li
             _upsert_starter_wire(conn, pn)
         conn.commit()
 
-    created_role_groups: list[str] = []
-    for r_grp in _STARTER_ROLE_SIGNAL_GROUPS:
+    created_signal_groups: list[str] = []
+    for s_grp in _STARTER_SIGNAL_GROUPS:
         upsert_signal_group(
             db_path,
-            name=str(r_grp["name"]),
-            max_current_a=float(r_grp["max_current_a"]),
-            description=str(r_grp.get("description", "")),
-            signals=[str(s) for s in r_grp.get("signals", [])],
-            kind="role",
+            name=str(s_grp["name"]),
+            max_current_a=float(s_grp["max_current_a"]),
+            description=str(s_grp.get("description", "")),
+            signals=[str(s) for s in s_grp.get("signals", [])],
         )
-        created_role_groups.append(str(r_grp["name"]))
-
-    created_builder_groups: list[str] = []
-    for b_grp in _STARTER_BUILDER_SIGNAL_GROUPS:
-        upsert_signal_group(
-            db_path,
-            name=str(b_grp["name"]),
-            max_current_a=float(b_grp["max_current_a"]),
-            description=str(b_grp.get("description", "")),
-            signals=[str(s) for s in b_grp.get("signals", [])],
-            kind="builder",
-        )
-        created_builder_groups.append(str(b_grp["name"]))
+        created_signal_groups.append(str(s_grp["name"]))
 
     return {
         "connectors": created_connectors,
         "wires": created_wires,
-        "role_groups": created_role_groups,
-        "builder_groups": created_builder_groups,
+        "signal_groups": created_signal_groups,
     }
 
 
@@ -196,7 +176,7 @@ def populate_template_harnesses(db_path: Path = DEFAULT_DB_PATH) -> dict[str, in
             cat_l1="Template",
             cat_l2="Prod",
             length_m=0.20,
-            tol_m=0.01,
+            tol_m=0.02,
             notes="X1..X6 Molex KK 254 female [GND, +5V, TX, RX] daisy-chained via W1..W5 (0.25 mm2, 0.2 m, [BK, RD, YE, BU])",
         )
     )
@@ -211,7 +191,7 @@ def populate_template_harnesses(db_path: Path = DEFAULT_DB_PATH) -> dict[str, in
             HarnessEndpoint(harness_id=h1_id, designator=des, connector_id=kk254_4f, role=role, sort_order=idx),
             pin_nums=["1", "2", "3", "4"],
         )
-        repo.set_pin_labels(h1_id, des, {"1": "GND", "2": "+5V", "3": "TX", "4": "RX"}, sync_connections=False)
+        repo.set_pin_labels(h1_id, des, {"1": "GND", "2": "+5V", "3": "TX", "4": "RX"})
     daisy_cables = [f"W{i}" for i in range(1, len(daisy_designators))]
     for seg_idx, cab_key in enumerate(daisy_cables, start=1):
         repo.upsert_cable(
@@ -220,7 +200,6 @@ def populate_template_harnesses(db_path: Path = DEFAULT_DB_PATH) -> dict[str, in
                 cable_key=cab_key,
                 wire_id=w_daisy,
                 length_m=0.20,
-                wirecount=4,
                 sort_order=seg_idx,
             )
         )
@@ -256,7 +235,7 @@ def populate_template_harnesses(db_path: Path = DEFAULT_DB_PATH) -> dict[str, in
             cat_l1="Template",
             cat_l2="Prod",
             length_m=0.50,
-            tol_m=0.02,
+            tol_m=0.05,
             notes="Straight 1:1 D-Sub DE-9 male (X1) to female (X2) extension cable, 0.5 m",
         )
     )
@@ -275,7 +254,6 @@ def populate_template_harnesses(db_path: Path = DEFAULT_DB_PATH) -> dict[str, in
             cable_key="W1",
             wire_id=w_dsub9,
             length_m=0.50,
-            wirecount=9,
             sort_order=1,
         )
     )
@@ -293,7 +271,7 @@ def populate_template_harnesses(db_path: Path = DEFAULT_DB_PATH) -> dict[str, in
             cat_l1="Template",
             cat_l2="Prod",
             length_m=0.50,
-            tol_m=0.02,
+            tol_m=0.05,
             notes="Single DE-9 on left (X1: 1=CAN_H, 2=CAN_L, 6=12V, 7=GND) -> 4-wire bundle (W1) -> Red Banana (X2: 12V), Black Banana (X3: GND), DE-9 F (X4: 7=CAN_H, 2=CAN_L)",
         )
     )
@@ -313,10 +291,10 @@ def populate_template_harnesses(db_path: Path = DEFAULT_DB_PATH) -> dict[str, in
         HarnessEndpoint(harness_id=h3_id, designator="X4", connector_id=de9_f, role=EndpointRole.ENDPOINT, sort_order=4),
         pin_nums=de9_pins,
     )
-    repo.set_pin_labels(h3_id, "X1", {"1": "CAN_H", "2": "CAN_L", "6": "12V", "7": "GND"}, sync_connections=False)
-    repo.set_pin_labels(h3_id, "X2", {"1": "12V"}, sync_connections=False)
-    repo.set_pin_labels(h3_id, "X3", {"1": "GND"}, sync_connections=False)
-    repo.set_pin_labels(h3_id, "X4", {"2": "CAN_L", "7": "CAN_H"}, sync_connections=False)
+    repo.set_pin_labels(h3_id, "X1", {"1": "CAN_H", "2": "CAN_L", "6": "12V", "7": "GND"})
+    repo.set_pin_labels(h3_id, "X2", {"1": "12V"})
+    repo.set_pin_labels(h3_id, "X3", {"1": "GND"})
+    repo.set_pin_labels(h3_id, "X4", {"2": "CAN_L", "7": "CAN_H"})
 
     repo.upsert_cable(
         HarnessCable(
@@ -324,8 +302,6 @@ def populate_template_harnesses(db_path: Path = DEFAULT_DB_PATH) -> dict[str, in
             cable_key="W1",
             wire_id=w_split_bundle,
             length_m=0.50,
-            wirecount=4,
-            cable_type="Bundle",
             sort_order=1,
         )
     )
@@ -400,6 +376,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         summary = bootstrap_all(args.db, reset=bool(args.reset))
+        if args.reset:
+            purge_report_files(REPORTS_DIR)
     except FileExistsError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -407,7 +385,7 @@ def main(argv: list[str] | None = None) -> int:
     tpls = summary["templates"]
     print(
         f"Bootstrapped {len(cat['connectors'])} connectors, {len(cat['wires'])} wires, "
-        f"{len(cat['role_groups'])} signal groups, and {len(tpls)} templates ({', '.join(tpls.keys())}) into {args.db}"
+        f"{len(cat['signal_groups'])} signal groups, and {len(tpls)} templates ({', '.join(tpls.keys())}) into {args.db}"
     )
     return 0
 

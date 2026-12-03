@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from studio.harness import (
+    SHIELD_CORE_LABEL,
     EndpointRole,
     Harness,
     HarnessBundle,
@@ -14,6 +15,7 @@ from studio.harness import (
     HarnessEndpoint,
     HarnessPinLabel,
     HarnessRepository,
+    default_length_tolerance_m,
     format_type_stage_drawing_number,
     normalize_alpha_revision,
     normalize_signal_label,
@@ -136,6 +138,45 @@ def draft_propagate_signal(
         pin_labels.setdefault(te, {})[str(tp).strip()] = joined
 
 
+def draft_sync_pin_labels(
+    draft: dict[str, Any],
+    pins: list[tuple[str, str]],
+) -> None:
+    """Recompute or clear draft['pin_labels'] for the specified (endpoint, pin) pairs from active connections."""
+    pin_labels = draft.get("pin_labels")
+    if not isinstance(pin_labels, dict):
+        return
+    conns = draft.get("connections") or []
+    seen: set[tuple[str, str]] = set()
+    for raw_ep, raw_pin in pins:
+        ep = str(raw_ep or "").strip()
+        pin = str(raw_pin or "").strip()
+        if not ep or not pin or (ep, pin) in seen:
+            continue
+        seen.add((ep, pin))
+        derived_sig = ""
+        for cn in conns:
+            if not cn.get("is_active", True):
+                continue
+            fe = str(cn.get("from_endpoint") or "").strip()
+            fp = str(cn.get("from_pin") or "").strip()
+            te = str(cn.get("to_endpoint") or "").strip()
+            tp = str(cn.get("to_pin") or "").strip()
+            if (fe == ep and fp == pin) or (te == ep and tp == pin):
+                sig_val = normalize_signal_label(cn.get("signal_name"))
+                if sig_val:
+                    derived_sig = sig_val
+                    break
+        if derived_sig:
+            pin_labels.setdefault(ep, {})[pin] = derived_sig
+        else:
+            ep_map = pin_labels.get(ep)
+            if isinstance(ep_map, dict):
+                ep_map.pop(pin, None)
+                if not ep_map:
+                    pin_labels.pop(ep, None)
+
+
 def _extract_bundle_pin_labels(bundle: HarnessBundle) -> dict[str, dict[str, str]]:
     out: dict[str, dict[str, str]] = {}
     ep_id_to_desig = {ep.id: ep.designator for ep in bundle.endpoints if ep.id is not None}
@@ -167,6 +208,7 @@ def bundle_to_draft(bundle: HarnessBundle) -> dict[str, Any]:
         "length_m": float(h.length_m),
         "tol_m": float(h.tol_m),
         "notes": str(h.notes or ""),
+        "hide_unconnected_pins": bool(h.hide_unconnected_pins),
         "endpoints": [
             {
                 "designator": ep.designator,
@@ -182,9 +224,6 @@ def bundle_to_draft(bundle: HarnessBundle) -> dict[str, Any]:
                 "cable_key": c.cable_key,
                 "wire_id": c.wire_id,
                 "length_m": c.length_m,
-                "shield_mode": c.shield_mode,
-                "wirecount": c.wirecount,
-                "cable_type": c.cable_type,
                 "sort_order": c.sort_order,
             }
             for c in sorted(bundle.cables, key=lambda w: (w.sort_order, w.id or 0))
@@ -238,6 +277,22 @@ def draft_connection_to_model(
     )
 
 
+def longest_cable_length_m(
+    cables: list[dict[str, Any]] | None,
+    *,
+    fallback: float = 0.50,
+) -> float:
+    """Return the longest positive cable length in meters, or fallback when no cables are present."""
+    lengths = [
+        float(c["length_m"])
+        for c in (cables or [])
+        if c.get("length_m") is not None and float(c["length_m"]) > 0
+    ]
+    if lengths:
+        return round(max(lengths), 4)
+    return round(float(fallback if fallback and float(fallback) > 0 else 0.50), 4)
+
+
 def draft_to_bundle(draft: dict[str, Any], repo: HarnessRepository) -> HarnessBundle:
     src_hid = draft.get("source_harness_id")
     h_obj = Harness(
@@ -247,9 +302,15 @@ def draft_to_bundle(draft: dict[str, Any], repo: HarnessRepository) -> HarnessBu
         rev=str(draft.get("rev") or DEFAULT_REV),
         cat_l1=normalize_cat_l1(str(draft.get("cat_l1") or "Standard")),
         cat_l2=normalize_cat_l2(str(draft.get("cat_l2") or "Production")),
-        length_m=float(draft.get("length_m") if draft.get("length_m") is not None else 0.50),
-        tol_m=float(draft.get("tol_m") if draft.get("tol_m") is not None else 0.02),
+        length_m=(
+            _eff_len := longest_cable_length_m(
+                draft.get("cables"),
+                fallback=float(draft.get("length_m") if draft.get("length_m") is not None else 0.50),
+            )
+        ),
+        tol_m=float(draft["tol_m"]) if draft.get("tol_m") is not None else default_length_tolerance_m(_eff_len),
         notes=str(draft.get("notes") or "").strip(),
+        hide_unconnected_pins=bool(draft.get("hide_unconnected_pins", False)),
     )
     eps = [
         HarnessEndpoint(
@@ -280,9 +341,6 @@ def draft_to_bundle(draft: dict[str, Any], repo: HarnessRepository) -> HarnessBu
             cable_key=str(c.get("cable_key") or f"W{idx + 1}"),
             wire_id=int(c["wire_id"]),
             length_m=float(c.get("length_m") if c.get("length_m") is not None else h_obj.length_m),
-            shield_mode=str(c.get("shield_mode") or ""),
-            wirecount=int(c["wirecount"]) if c.get("wirecount") is not None else None,
-            cable_type=str(c.get("cable_type") or ""),
             sort_order=int(c.get("sort_order") or (idx + 1)),
         )
         for idx, c in enumerate(draft.get("cables") or [])
@@ -382,11 +440,11 @@ def max_path_current_a(
     te_ep = ep_map.get(str(te_desig or ""))
     cab_obj = cab_map.get(str(ckey or ""))
     if fe_ep and fe_ep.connector_id in conns_by_id:
-        avail_currents.append(float(getattr(conns_by_id[fe_ep.connector_id], "rated_current_a", 3.0)))
+        avail_currents.append(float(conns_by_id[fe_ep.connector_id].rated_current_a))
     if te_ep and te_ep.connector_id in conns_by_id:
-        avail_currents.append(float(getattr(conns_by_id[te_ep.connector_id], "rated_current_a", 3.0)))
+        avail_currents.append(float(conns_by_id[te_ep.connector_id].rated_current_a))
     if cab_obj and cab_obj.wire_id in wires_by_id:
-        avail_currents.append(float(getattr(wires_by_id[cab_obj.wire_id], "rated_current_a", 3.0)))
+        avail_currents.append(float(wires_by_id[cab_obj.wire_id].rated_current_a))
     return min(avail_currents) if avail_currents else 50.0
 
 
@@ -403,6 +461,8 @@ def compatible_signal_choices(
         g for g in groups_now if (chosen_grp == "All" or str(g["name"]) == chosen_grp)
     ]
     choices: dict[str, str] = {}
+    sig_groups_seen: dict[str, list[str]] = {}
+    sig_current: dict[str, float] = {}
     for g in compatible_groups:
         gname_s = str(g["name"])
         gmax_s = float(g.get("max_current_a", 50.0))
@@ -413,7 +473,12 @@ def compatible_signal_choices(
             styp_s = float(s_item.get("typical_current_a", 0.1))
             if chosen_grp == "All" and styp_s > max_allowed_a + 1e-6:
                 continue
-            choices[sname_s] = f"{sname_s} ({gname_s}, {styp_s:g}A)"
+            g_list = sig_groups_seen.setdefault(sname_s, [])
+            if gname_s not in g_list:
+                g_list.append(gname_s)
+            sig_current[sname_s] = styp_s
+    for sname_s, g_list in sig_groups_seen.items():
+        choices[sname_s] = f"{sname_s} ({', '.join(g_list)}, {sig_current[sname_s]:g}A)"
     val_clean = normalize_signal_label(current_value)
     if val_clean and val_clean not in choices:
         choices[val_clean] = val_clean
@@ -427,13 +492,13 @@ def pins_for_endpoint(bundle: HarnessBundle, desig: str, conns_by_id: dict[int, 
     spec = conns_by_id.get(ep.connector_id)
     if spec is None:
         return ["1", "2", "3", "4"]
-    return [str(p) for p in (spec.pins or [str(i) for i in range(1, max(1, int(spec.pin_count)) + 1)])]
+    return spec.effective_pins()
 
 
 def cores_for_cable(bundle: HarnessBundle, cable_key: str, wires_by_id: dict[int, Any]) -> list[str]:
     cab = next((c for c in bundle.cables if c.cable_key == cable_key), None)
     if cab is None:
-        return ["1", "2", "3", "4", "s"]
+        return ["1", "2", "3", "4"]
     wspec = wires_by_id.get(cab.wire_id)
     cores: list[str] = []
     if wspec and wspec.colors:
@@ -443,10 +508,11 @@ def cores_for_cable(bundle: HarnessBundle, cable_key: str, wires_by_id: dict[int
             if tok and tok not in cores:
                 cores.append(tok)
     else:
-        wc = cab.wirecount or (wspec.wirecount if wspec else None) or 4
-        cores.extend([str(i) for i in range(1, max(1, int(wc)) + 1)])
-    if "s" not in cores:
-        cores.append("s")
+        wc = wspec.core_count if wspec is not None else 4
+        cores.extend([str(i) for i in range(1, wc + 1)])
+    has_shield = bool(wspec and wspec.has_shield)
+    if has_shield and SHIELD_CORE_LABEL not in cores:
+        cores.append(SHIELD_CORE_LABEL)
     return cores
 
 

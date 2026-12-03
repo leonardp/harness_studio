@@ -87,7 +87,7 @@ def build_overview_html(
             fallback_atr, fallback_mfg = report_urls_for_harness(hid, dwg, rev)
             fallback_zip = artifact_bundle_url_for_harness(hid, dwg, rev)
 
-            atr_raw = str(m.get("html_url") or m.get("atr_url") or fallback_atr)
+            atr_raw = str(m.get("html_url") or fallback_atr)
             mfg_raw = str(m.get("mfg_url") or fallback_mfg)
             zip_raw = str(m.get("artifacts_url") or fallback_zip)
             atr_href = html.escape(_resolve_report_url(base_url, atr_raw))

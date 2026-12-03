@@ -9,6 +9,8 @@ from nicegui import ui
 
 from studio.catalog import load_catalog_maps, load_signal_groups
 from studio.harness import (
+    CASE_PIN_LABEL,
+    SHIELD_CORE_LABEL,
     EndpointRole,
     HarnessBundle,
     HarnessConnection,
@@ -23,6 +25,7 @@ from studio.views.builder_draft import (
     compatible_signal_choices,
     cores_for_cable,
     draft_propagate_signal,
+    draft_sync_pin_labels,
     format_multi_signal_tokens,
     make_draft_connection,
     max_path_current_a,
@@ -61,8 +64,8 @@ def build_pin_table_section(
     """Build the Pin-Mapping & Netlist card; all edits stay strictly in the active draft."""
     db_path = state.db_path
 
-    def _builder_groups() -> list[dict[str, Any]]:
-        return load_signal_groups(db_path, kind="builder")
+    def _signal_groups() -> list[dict[str, Any]]:
+        return load_signal_groups(db_path)
 
     with ui.card().classes("w-full p-3 gap-2"):
         with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
@@ -77,7 +80,7 @@ def build_pin_table_section(
                 ui.button("Add Stub", icon="call_split", on_click=lambda: _add_connection_row(stub=True)).props("dense outline size=sm")
 
         with ui.row().classes("w-full items-center gap-1.5 p-2 rounded border border-blue-200 bg-blue-50/60 flex-wrap"):
-            builder_groups_init = _builder_groups()
+            builder_groups_init = _signal_groups()
             group_names_all = ["All"] + [str(g["name"]) for g in builder_groups_init]
             sig_group_sel = ui.select(group_names_all, label="Group", value="All").classes("w-40").props("dense outlined bg-white")
             sig_preset_sel = ui.select(
@@ -106,7 +109,7 @@ def build_pin_table_section(
                     return
                 _syncing_qa = True
                 try:
-                    builder_groups = _builder_groups()
+                    builder_groups = _signal_groups()
                     valid_names = ["All"] + [str(g["name"]) for g in builder_groups]
                     next_grp = sig_group_sel.value if sig_group_sel.value in valid_names else "All"
                     set_select_options(sig_group_sel, valid_names, value=next_grp)
@@ -130,7 +133,6 @@ def build_pin_table_section(
                         max_allowed_a=max_allowed,
                         current_value="",
                         group_filter=str(next_grp or "All"),
-                        include_groups=False,
                     )
                     kept_vals = [v for v in (sig_preset_sel.value or []) if v in preset_map]
                     set_select_options(sig_preset_sel, preset_map, value=kept_vals)
@@ -245,7 +247,7 @@ def build_pin_table_section(
                 wires_by_id,
             )
             preset_opts = compatible_signal_choices(
-                _builder_groups(),
+                _signal_groups(),
                 max_allowed_a=max_allowed,
                 current_value="",
                 group_filter=str(sig_group_sel.value or "All"),
@@ -341,13 +343,22 @@ def build_pin_table_section(
             return
         sync_draft_meta()
         d = get_draft_dict()
-        d["connections"] = [
-            cn
-            for idx_c, cn in enumerate(d.get("connections") or [])
-            if int(cn.get("id") if cn.get("id") is not None else -(idx_c + 1)) != int(conn_id)
-            and (seq_fallback is None or int(cn.get("seq") or (idx_c + 1)) != int(seq_fallback))
-        ]
+        kept: list[dict[str, Any]] = []
+        removed_pins: list[tuple[str, str]] = []
+        for idx_c, cn in enumerate(d.get("connections") or []):
+            is_match = (
+                int(cn.get("id") if cn.get("id") is not None else -(idx_c + 1)) == int(conn_id)
+                or (seq_fallback is not None and int(cn.get("seq") or (idx_c + 1)) == int(seq_fallback))
+            )
+            if is_match:
+                removed_pins.append((str(cn.get("from_endpoint") or ""), str(cn.get("from_pin") or "")))
+                removed_pins.append((str(cn.get("to_endpoint") or ""), str(cn.get("to_pin") or "")))
+            else:
+                kept.append(cn)
+        d["connections"] = kept
         reindex_draft_connections(d)
+        if removed_pins:
+            draft_sync_pin_labels(d, removed_pins)
         mark_draft_dirty()
         on_refresh_all(False)
 
@@ -660,7 +671,11 @@ def build_pin_table_section(
                                 to_pin=str(t_p),
                             )
                         )
-                d["connections"] = new_rows if replace_chk.value else (list(d.get("connections") or []) + new_rows)
+                if replace_chk.value:
+                    d["connections"] = new_rows
+                    d["pin_labels"] = {}
+                else:
+                    d["connections"] = list(d.get("connections") or []) + new_rows
                 reindex_draft_connections(d)
                 mark_draft_dirty()
                 batch_dlg.close()
@@ -682,15 +697,22 @@ def build_pin_table_section(
         other_eps = [e for e in ordered_eps if e.designator != src_ep.designator]
         dst_ep = other_eps[0] if other_eps else None
 
-        src_pins = pins_for_endpoint(bundle, src_ep.designator, conns_by_id)
-        dst_pins = pins_for_endpoint(bundle, dst_ep.designator, conns_by_id) if dst_ep else []
+        all_src_pins = pins_for_endpoint(bundle, src_ep.designator, conns_by_id)
+        all_dst_pins = pins_for_endpoint(bundle, dst_ep.designator, conns_by_id) if dst_ep else []
+        src_has_case = CASE_PIN_LABEL in all_src_pins
+        dst_has_case = CASE_PIN_LABEL in all_dst_pins
+        src_pins = [p for p in all_src_pins if p != CASE_PIN_LABEL]
+        dst_pins = [p for p in all_dst_pins if p != CASE_PIN_LABEL]
         n_pins = min(len(src_pins), len(dst_pins)) if dst_ep else len(src_pins)
         ckey = bundle.cables[0].cable_key if bundle.cables else ""
-        cores = cores_for_cable(bundle, ckey, wires_by_id) if ckey else []
+        all_cores = cores_for_cable(bundle, ckey, wires_by_id) if ckey else []
+        cab_has_shield = SHIELD_CORE_LABEL in all_cores
+        cores = [c for c in all_cores if c != SHIELD_CORE_LABEL]
 
         sync_draft_meta()
         d = get_draft_dict()
-        d["connections"] = [
+        d["pin_labels"] = {}
+        mapped_rows = [
             make_draft_connection(
                 seq=idx + 1,
                 from_endpoint=src_ep.designator,
@@ -702,6 +724,20 @@ def build_pin_table_section(
             )
             for idx in range(n_pins)
         ]
+        if src_has_case and ((dst_ep and dst_has_case) or cab_has_shield) and (not ckey or cab_has_shield):
+            mapped_rows.append(
+                make_draft_connection(
+                    seq=len(mapped_rows) + 1,
+                    signal_name=CASE_PIN_LABEL,
+                    from_endpoint=src_ep.designator,
+                    from_pin=CASE_PIN_LABEL,
+                    cable_key=ckey,
+                    cable_core=SHIELD_CORE_LABEL if ckey else "",
+                    to_endpoint=dst_ep.designator if (dst_ep and dst_has_case) else "",
+                    to_pin=CASE_PIN_LABEL if (dst_ep and dst_has_case) else "",
+                )
+            )
+        d["connections"] = mapped_rows
         reindex_draft_connections(d)
         mark_draft_dirty()
         on_refresh_all(False)
@@ -744,7 +780,7 @@ def build_pin_table_section(
                         bundle, row.from_endpoint, row.cable_key, row.to_endpoint, conns_by_id, wires_by_id
                     )
                     row_sig_opts = compatible_signal_choices(
-                        _builder_groups(), max_allowed_a=row_max_a, current_value=row.signal_name, group_filter="All"
+                        _signal_groups(), max_allowed_a=row_max_a, current_value=row.signal_name, group_filter="All"
                     )
                     raw_tokens = [
                         normalize_signal_label(tok)
@@ -839,38 +875,23 @@ def build_pin_table_section(
                             new_ck = str(raw_ck if raw_ck is not None else "").strip()
                             new_te = str((ev_val if field_hint == "te" and ev_val is not None else s_te.value) or "").strip()
 
+                            def _sync_token_sel(sel_el: Any, opts: list[str], *, enabled: bool = True) -> None:
+                                if not enabled:
+                                    set_select_options(sel_el, [""], value="")
+                                    return
+                                cur_tok = str(sel_el.value or "").strip()
+                                eff_opts = [cur_tok] + opts if (cur_tok and cur_tok not in opts) else list(opts)
+                                set_select_options(sel_el, eff_opts, value=cur_tok or (eff_opts[0] if eff_opts else "1"))
+
                             if structural:
-                                new_fp_opts = list(pins_for_endpoint(cur_b, new_fe, c_by_id))
-                                cur_fp = str(s_fp.value or "").strip()
-                                if cur_fp and cur_fp not in new_fp_opts:
-                                    new_fp_opts = [cur_fp] + new_fp_opts
-                                next_fp = cur_fp or (new_fp_opts[0] if new_fp_opts else "1")
-                                set_select_options(s_fp, new_fp_opts, value=next_fp)
-
-                                if new_ck:
-                                    new_cc_opts = list(cores_for_cable(cur_b, new_ck, w_by_id))
-                                    cur_cc = str(s_cc.value or "").strip()
-                                    if cur_cc and cur_cc not in new_cc_opts:
-                                        new_cc_opts = [cur_cc] + new_cc_opts
-                                    next_cc = cur_cc or (new_cc_opts[0] if new_cc_opts else "1")
-                                    set_select_options(s_cc, new_cc_opts, value=next_cc)
-                                else:
-                                    set_select_options(s_cc, [""], value="")
-
-                                if new_te:
-                                    new_tp_opts = list(pins_for_endpoint(cur_b, new_te, c_by_id))
-                                    cur_tp = str(s_tp.value or "").strip()
-                                    if cur_tp and cur_tp not in new_tp_opts:
-                                        new_tp_opts = [cur_tp] + new_tp_opts
-                                    next_tp = cur_tp or (new_tp_opts[0] if new_tp_opts else "1")
-                                    set_select_options(s_tp, new_tp_opts, value=next_tp)
-                                else:
-                                    set_select_options(s_tp, [""], value="")
+                                _sync_token_sel(s_fp, pins_for_endpoint(cur_b, new_fe, c_by_id))
+                                _sync_token_sel(s_cc, cores_for_cable(cur_b, new_ck, w_by_id) if new_ck else [], enabled=bool(new_ck))
+                                _sync_token_sel(s_tp, pins_for_endpoint(cur_b, new_te, c_by_id) if new_te else [], enabled=bool(new_te))
 
                                 new_max_a = max_path_current_a(cur_b, new_fe, new_ck, new_te, c_by_id, w_by_id)
                                 cur_sig_str = format_multi_signal_tokens(s_sig.value)
                                 updated_sig_opts = compatible_signal_choices(
-                                    _builder_groups(), max_allowed_a=new_max_a, current_value=cur_sig_str, group_filter="All"
+                                    _signal_groups(), max_allowed_a=new_max_a, current_value=cur_sig_str, group_filter="All"
                                 )
                                 for tok in cur_sig_str.split("/"):
                                     tok_s = tok.strip()
@@ -878,8 +899,9 @@ def build_pin_table_section(
                                         updated_sig_opts.setdefault(tok_s, tok_s)
                                 set_select_options(s_sig, updated_sig_opts)
 
+                            raw_sig_val = ev_val if (field_hint == "sig" and e is not None) else s_sig.value
                             cur_state = {
-                                "sig": format_multi_signal_tokens(ev_val if field_hint == "sig" and ev_val is not None else s_sig.value),
+                                "sig": format_multi_signal_tokens(raw_sig_val),
                                 "fe": new_fe,
                                 "fp": str((ev_val if field_hint == "fp" and ev_val is not None else s_fp.value) or "").strip(),
                                 "ck": new_ck,
@@ -889,6 +911,10 @@ def build_pin_table_section(
                             }
                             if cur_state == snap and not structural:
                                 return
+                            prev_pins = [
+                                (str(snap.get("fe") or ""), str(snap.get("fp") or "")),
+                                (str(snap.get("te") or ""), str(snap.get("tp") or "")),
+                            ]
                             snap.update(cur_state)
 
                             sync_draft_meta()
@@ -908,8 +934,17 @@ def build_pin_table_section(
                                         }
                                     )
                                     break
+                            cur_pins = [
+                                (cur_state["fe"], cur_state["fp"]),
+                                (cur_state["te"], cur_state["tp"]),
+                            ]
                             if cur_state["sig"]:
                                 draft_propagate_signal(d, cur_state["sig"], cur_state["fe"], cur_state["fp"], cur_state["te"], cur_state["tp"])
+                                moved_pins = [p for p in prev_pins if p not in cur_pins]
+                                if moved_pins:
+                                    draft_sync_pin_labels(d, moved_pins)
+                            else:
+                                draft_sync_pin_labels(d, prev_pins + cur_pins)
                             mark_draft_dirty()
 
                             fresh_b = get_current_bundle()

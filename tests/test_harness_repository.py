@@ -70,7 +70,8 @@ class TestHarnessRepository(unittest.TestCase):
 
             issues = validate_harness_bundle(bundle, conns_map, wires_map)
             self.assertEqual(issues, [])
-            self.assertEqual(bundle.connections[0].signal_name, "VCC_24V")
+            ep1 = next(e for e in bundle.endpoints if e.designator == "X1")
+            self.assertEqual(bundle.pin_labels[ep1.id][0].signal_name, "VCC_24V")
             self.assertEqual(harness_slug("STD/PROD-1001", "A"), "STD_PROD-1001_A")
 
     def test_duplicate_pin_assignments_are_allowed(self):

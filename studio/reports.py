@@ -13,6 +13,7 @@ from studio.harness import (
     artifact_bundle_url_for_harness,
     build_electrical_nets,
     build_image_data_uri,
+    default_length_tolerance_m,
     format_resistance_ohm,
     format_resistor_summary,
     harness_slug,
@@ -39,23 +40,45 @@ DEFAULT_MAX_RESISTANCE_OHM = 0.10
 DEFAULT_LOOP_MAX_RESISTANCE_OHM = 0.05
 DEFAULT_LOOP_LENGTH_M = 0.05
 CONTACT_RESISTANCE_ALLOWANCE_OHM = 0.025
-DEFAULT_MIN_INSULATION_MOHM = 100
+DEFAULT_MIN_INSULATION_MOHM = 50
+DEFAULT_INSULATION_TEST_VOLTAGE_V = 50
 DEFAULT_RESISTOR_TOL_PCT = 1.0
 
 _BASE_REPORT_CSS = """    body { font-family: system-ui, -apple-system, sans-serif; margin: 20px; color: #0f172a; background: #f8fafc; }
     .sheet { max-width: 1240px; margin: 0 auto; background: #ffffff; padding: 24px; border: 1px solid #cbd5e1; border-radius: 8px; }
     .drawing-box { border: 1px solid #cbd5e1; border-radius: 6px; padding: 12px; background: #ffffff; overflow-x: auto; text-align: center; margin: 10px 0 16px 0; }
     .drawing-box svg { display: block; width: 100%; max-width: 100%; height: auto; margin: 0 auto; }
-    .drawing-box img, .sheet img { max-width: 100%; max-height: 200px; width: auto; height: auto; object-fit: contain; }
+    .drawing-box img, .sheet img { width: 100%; height: 280px; max-width: 100%; max-height: 280px; object-fit: contain; display: block; margin: 0 auto; }
     .photo-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 10px 0 16px 0; }
+    .photo-grid-single { display: grid; grid-template-columns: minmax(0, 560px); justify-content: center; gap: 12px; margin: 10px 0 16px 0; }
     .photo-card { border: 1px solid #cbd5e1; border-radius: 6px; padding: 10px; background: #ffffff; text-align: center; break-inside: avoid; page-break-inside: avoid; }
-    .photo-card img { max-width: 100%; max-height: 280px; width: auto; height: auto; object-fit: contain; display: block; margin: 0 auto; }
+    .photo-card img { width: 100%; height: 280px; max-width: 100%; max-height: 280px; object-fit: contain; display: block; margin: 0 auto; }
     .photo-caption { font-size: 11px; color: #475569; margin-top: 6px; word-break: break-word; }
     h1 { margin: 0 0 6px 0; font-size: 20px; }
     h2 { margin: 18px 0 8px 0; font-size: 13px; text-transform: uppercase; letter-spacing: 0.04em; color: #334155; }
     .meta-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 14px 0; }
     .meta-card { border: 1px solid #e2e8f0; border-radius: 6px; padding: 8px 10px; background: #f8fafc; }
     .meta-card label { display: block; font-size: 11px; color: #64748b; margin-bottom: 2px; }
+    .md-notes { font-size: 13px; font-weight: 400; line-height: 1.5; color: #1e293b; }
+    .md-notes > *:first-child { margin-top: 0; }
+    .md-notes > *:last-child { margin-bottom: 0; }
+    .md-notes h1, .md-notes h2, .md-notes h3, .md-notes h4, .md-notes h5, .md-notes h6 {
+      text-transform: none; letter-spacing: normal; color: #0f172a; font-weight: 700; margin: 10px 0 4px 0;
+    }
+    .md-notes h1 { font-size: 16px; }
+    .md-notes h2 { font-size: 15px; }
+    .md-notes h3 { font-size: 14px; }
+    .md-notes h4, .md-notes h5, .md-notes h6 { font-size: 13px; }
+    .md-notes p { margin: 0 0 6px 0; }
+    .md-notes ul, .md-notes ol { margin: 4px 0 8px 0; padding-left: 20px; }
+    .md-notes li { margin: 2px 0; }
+    .md-notes code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; background: #e2e8f0; padding: 1px 4px; border-radius: 3px; }
+    .md-notes pre { background: #0f172a; color: #f8fafc; padding: 8px 10px; border-radius: 5px; overflow-x: auto; margin: 6px 0; }
+    .md-notes pre code { background: transparent; color: inherit; padding: 0; }
+    .md-notes blockquote { margin: 6px 0; padding: 4px 10px; border-left: 3px solid #94a3b8; color: #475569; background: #f1f5f9; border-radius: 0 4px 4px 0; }
+    .md-notes hr { border: 0; border-top: 1px solid #cbd5e1; margin: 10px 0; }
+    .md-notes a { color: #1d4ed8; text-decoration: underline; }
+    .md-notes table { width: auto; min-width: 40%; margin: 6px 0; }
     table { width: 100%; border-collapse: collapse; font-size: 12px; }
     th, td { border: 1px solid #cbd5e1; padding: 5px 6px; vertical-align: middle; }
     th { background: #e2e8f0; text-align: left; font-weight: 700; }
@@ -78,6 +101,206 @@ _BASE_REPORT_CSS = """    body { font-family: system-ui, -apple-system, sans-ser
     }"""
 
 
+
+
+_MD_SAFE_URL_RE = re.compile(r"^(?:https?://|mailto:|/|#)", re.IGNORECASE)
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
+_MD_UL_RE = re.compile(r"^\s*[-*+]\s+(.*)$")
+_MD_OL_RE = re.compile(r"^\s*\d+[.)]\s+(.*)$")
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+_MD_HR_RE = re.compile(r"^\s*(?:---+|\*\*\*+|___+)\s*$")
+
+
+def _render_markdown_inline(raw_text: str) -> str:
+    """Render inline Markdown safely (HTML-escaped first; preserves snake_case identifiers like CAN_H)."""
+    code_spans: list[str] = []
+
+    def _stash_code(m: re.Match[str]) -> str:
+        idx = len(code_spans)
+        code_spans.append(f"<code>{m.group(1)}</code>")
+        return f"\x00CODE{idx}\x00"
+
+    escaped = html_lib.escape(raw_text)
+    escaped = re.sub(r"`([^`]+)`", _stash_code, escaped)
+
+    link_spans: list[str] = []
+
+    def _stash_link(m: re.Match[str]) -> str:
+        lbl = m.group(1)
+        url_unesc = html_lib.unescape(m.group(2)).strip()
+        if not _MD_SAFE_URL_RE.match(url_unesc):
+            return f"{lbl} ({m.group(2)})"
+        idx = len(link_spans)
+        link_spans.append(
+            f'<a href="{html_lib.escape(url_unesc, quote=True)}" target="_blank" rel="noopener noreferrer">{lbl}</a>'
+        )
+        return f"\x00LINK{idx}\x00"
+
+    escaped = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", _stash_link, escaped)
+    escaped = re.sub(r"\*\*\*(.+?)\*\*\*", r"<strong><em>\1</em></strong>", escaped)
+    escaped = re.sub(r"(?<!\w)___(.+?)___(?!\w)", r"<strong><em>\1</em></strong>", escaped)
+    escaped = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escaped)
+    escaped = re.sub(r"(?<!\w)__(.+?)__(?!\w)", r"<strong>\1</strong>", escaped)
+    escaped = re.sub(r"~~(.+?)~~", r"<del>\1</del>", escaped)
+    escaped = re.sub(r"(?<!\*)\*([^\s*](?:.*?[^\s*])?)\*(?!\*)", r"<em>\1</em>", escaped)
+    escaped = re.sub(r"(?<!\w)_([^\s_](?:.*?[^\s_])?)_(?!\w)", r"<em>\1</em>", escaped)
+
+    for idx, link_html in enumerate(link_spans):
+        escaped = escaped.replace(f"\x00LINK{idx}\x00", link_html)
+    for idx, code_html in enumerate(code_spans):
+        escaped = escaped.replace(f"\x00CODE{idx}\x00", code_html)
+    return escaped
+
+
+def _split_md_table_row(line: str) -> list[str]:
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return [cell.strip() for cell in stripped.split("|")]
+
+
+def render_markdown_html(text: str | None) -> str:
+    """Convert Markdown text into safe HTML (uses NiceGUI's markdown2 when installed, else stdlib fallback)."""
+    src = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not src:
+        return ""
+    try:
+        import markdown2  # type: ignore[import-not-found]
+    except ImportError:
+        markdown2 = None
+    if markdown2 is not None:
+        rendered = str(
+            markdown2.markdown(
+                src,
+                safe_mode="escape",
+                extras=["fenced-code-blocks", "tables", "strike", "task_list", "code-friendly", "break-on-newline"],
+            )
+        ).strip()
+        rendered = re.sub(r'href\s*=\s*"\s*(?:javascript|vbscript|data):[^"]*"', 'href="#"', rendered, flags=re.IGNORECASE)
+        return rendered
+
+    lines = src.split("\n")
+    blocks: list[str] = []
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped:
+            i += 1
+            continue
+
+        # Fenced code block
+        if stripped.startswith("```"):
+            code_lines: list[str] = []
+            i += 1
+            while i < n and not lines[i].strip().startswith("```"):
+                code_lines.append(lines[i])
+                i += 1
+            if i < n:
+                i += 1
+            blocks.append(f"<pre><code>{html_lib.escape(chr(10).join(code_lines))}</code></pre>")
+            continue
+
+        # Horizontal rule
+        if _MD_HR_RE.match(line):
+            blocks.append("<hr />")
+            i += 1
+            continue
+
+        # Heading
+        m_h = _MD_HEADING_RE.match(stripped)
+        if m_h:
+            lvl = len(m_h.group(1))
+            blocks.append(f"<h{lvl}>{_render_markdown_inline(m_h.group(2))}</h{lvl}>")
+            i += 1
+            continue
+
+        # Blockquote
+        if stripped.startswith(">"):
+            quote_lines: list[str] = []
+            while i < n and lines[i].strip().startswith(">"):
+                quote_lines.append(re.sub(r"^\s*>\s?", "", lines[i]))
+                i += 1
+            inner = "<br />".join(_render_markdown_inline(ql) for ql in quote_lines)
+            blocks.append(f"<blockquote>{inner}</blockquote>")
+            continue
+
+        # GFM pipe table
+        if "|" in line and i + 1 < n and _MD_TABLE_SEP_RE.match(lines[i + 1]):
+            headers = _split_md_table_row(line)
+            i += 2
+            body_rows: list[list[str]] = []
+            while i < n and lines[i].strip() and "|" in lines[i]:
+                body_rows.append(_split_md_table_row(lines[i]))
+                i += 1
+            ths = "".join(f"<th>{_render_markdown_inline(c)}</th>" for c in headers)
+            trs = "".join(
+                "<tr>" + "".join(f"<td>{_render_markdown_inline(c)}</td>" for c in r) + "</tr>"
+                for r in body_rows
+            )
+            blocks.append(f"<table><thead><tr>{ths}</tr></thead><tbody>{trs}</tbody></table>")
+            continue
+
+        # Unordered list (including [ ] / [x] task items)
+        if _MD_UL_RE.match(line):
+            items: list[str] = []
+            while i < n:
+                m_u = _MD_UL_RE.match(lines[i])
+                if not m_u:
+                    break
+                body = m_u.group(1)
+                m_chk = re.match(r"^\[([ xX])\]\s+(.*)$", body)
+                if m_chk:
+                    checked = " checked" if m_chk.group(1).lower() == "x" else ""
+                    items.append(
+                        f'<li style="list-style:none;margin-left:-16px;">'
+                        f'<input type="checkbox" disabled{checked} style="margin-right:5px;" />'
+                        f'{_render_markdown_inline(m_chk.group(2))}</li>'
+                    )
+                else:
+                    items.append(f"<li>{_render_markdown_inline(body)}</li>")
+                i += 1
+            blocks.append(f"<ul>{''.join(items)}</ul>")
+            continue
+
+        # Ordered list
+        if _MD_OL_RE.match(line):
+            items = []
+            while i < n:
+                m_o = _MD_OL_RE.match(lines[i])
+                if not m_o:
+                    break
+                items.append(f"<li>{_render_markdown_inline(m_o.group(1))}</li>")
+                i += 1
+            blocks.append(f"<ol>{''.join(items)}</ol>")
+            continue
+
+        # Paragraph (collect consecutive plain lines)
+        para_lines: list[str] = []
+        while i < n:
+            cur = lines[i]
+            cur_s = cur.strip()
+            if (
+                not cur_s
+                or cur_s.startswith("```")
+                or cur_s.startswith(">")
+                or _MD_HR_RE.match(cur)
+                or _MD_HEADING_RE.match(cur_s)
+                or _MD_UL_RE.match(cur)
+                or _MD_OL_RE.match(cur)
+                or ("|" in cur and i + 1 < n and _MD_TABLE_SEP_RE.match(lines[i + 1]))
+            ):
+                break
+            para_lines.append(_render_markdown_inline(cur_s))
+            i += 1
+        if para_lines:
+            blocks.append(f"<p>{'<br />'.join(para_lines)}</p>")
+
+    return "\n".join(blocks)
 
 
 def _parse_gauge_area_mm2(gauge: str) -> float | None:
@@ -152,6 +375,24 @@ def _isolation_check_label(total_nets: int, has_shield: bool) -> str:
     return "ALL_OTHER_NETS+SHIELD" if has_shield else "ALL_OTHER_NETS"
 
 
+def _bundle_has_shield(bundle: HarnessBundle, wires_map: dict[int, WireSpec]) -> bool:
+    return any(
+        (w_spec := wires_map.get(c.wire_id)) is not None and w_spec.has_shield
+        for c in bundle.cables
+    )
+
+
+def _resolve_validation_issues(
+    bundle: HarnessBundle,
+    conns_map: dict[int, ConnectorSpec],
+    wires_map: dict[int, WireSpec],
+    issues: Sequence[ValidationIssue] | None,
+) -> list[ValidationIssue]:
+    if issues is not None:
+        return list(issues)
+    return validate_harness_bundle(bundle, conns_map, wires_map) if conns_map else []
+
+
 def _loop_signal_label(
     ep_desig: str,
     pin_a: str,
@@ -202,6 +443,28 @@ def _resolve_connection_wire_meta(
     return w_spec, gauge_str, eff_len
 
 
+def format_dmm_resistance(ohm: float) -> str:
+    """Format a resistance in ohms to realistic handheld/bench DMM display resolution (e.g. 0.10 Ω, 118.8 Ω, 47.12 kΩ)."""
+    val = max(0.0, float(ohm))
+    if val >= 1_000_000.0:
+        return f"{val / 1_000_000.0:.2f} MΩ"
+    if val >= 1_000.0:
+        return f"{val / 1_000.0:.2f} kΩ"
+    if val >= 100.0:
+        return f"{val:.1f} Ω"
+    return f"{val:.2f} Ω"
+
+
+def _dmm_range_unit_and_mult(max_ohm: float) -> tuple[str, int]:
+    """Return (display_unit, ohm_multiplier) for the DMM range covering max_ohm."""
+    val = max(0.0, float(max_ohm))
+    if val >= 1_000_000.0:
+        return "MΩ", 1_000_000
+    if val >= 1_000.0:
+        return "kΩ", 1_000
+    return "Ω", 1
+
+
 def build_continuity_test_rows(
     bundle: HarnessBundle,
     connectors_by_id: dict[int, ConnectorSpec] | None = None,
@@ -214,7 +477,7 @@ def build_continuity_test_rows(
     error_seqs = _validation_error_seqs(bundle, conns_map, wires_map)
 
     cable_lookup = {c.cable_key: c for c in bundle.cables}
-    has_shield = any(bool((c.shield_mode or "").strip()) for c in bundle.cables)
+    has_shield = _bundle_has_shield(bundle, wires_map)
     active_rows = [
         r for r in sorted(bundle.connections, key=lambda x: (x.seq, x.id or 0)) if r.is_active
     ]
@@ -274,6 +537,10 @@ def build_continuity_test_rows(
                 "length_m": f"{eff_len:.3f}",
                 "min_resistance_ohm": f"{min_r_ohm:.4f}",
                 "max_resistance_ohm": f"{max_r_ohm:.4f}",
+                "min_resistance_dmm": format_dmm_resistance(min_r_ohm),
+                "max_resistance_dmm": format_dmm_resistance(max_r_ohm),
+                "dmm_unit": _dmm_range_unit_and_mult(max_r_ohm)[0],
+                "dmm_mult": str(_dmm_range_unit_and_mult(max_r_ohm)[1]),
                 "isolation_check": isolation_str,
                 "verdict": "FAIL (CHECK VALIDATION)" if row.seq in error_seqs else "PENDING / PASS",
             }
@@ -290,7 +557,7 @@ def build_collapsed_isolation_rows(
     conns_map = connectors_by_id or {}
     wires_map = wires_by_id or {}
     error_seqs = _validation_error_seqs(bundle, conns_map, wires_map)
-    has_shield = any(bool((c.shield_mode or "").strip()) for c in bundle.cables)
+    has_shield = _bundle_has_shield(bundle, wires_map)
     nets = build_electrical_nets(bundle)
     if not nets:
         return []
@@ -339,13 +606,13 @@ def _build_signal_group_reference(
     cable_rating_map: dict[str, float] = {}
     for cab in bundle.cables:
         w = wires_map.get(cab.wire_id)
-        if w is not None and getattr(w, "rated_current_a", None) is not None:
+        if w is not None:
             cable_rating_map[cab.cable_key] = float(w.rated_current_a)
 
     ep_rating_map: dict[str, float] = {}
     for ep in bundle.endpoints:
         c = conns_map.get(ep.connector_id)
-        if c is not None and getattr(c, "rated_current_a", None) is not None:
+        if c is not None:
             ep_rating_map[ep.designator] = float(c.rated_current_a)
 
     rows: list[dict[str, str]] = []
@@ -426,11 +693,7 @@ def render_continuity_html_form(
     """Render an interactive/printable HTML acceptance test form using 1-to-all-others isolation."""
     conns_map = connectors_by_id or {}
     wires_map = wires_by_id or {}
-    found_issues = (
-        list(issues)
-        if issues is not None
-        else (validate_harness_bundle(bundle, conns_map, wires_map) if conns_map else [])
-    )
+    found_issues = _resolve_validation_issues(bundle, conns_map, wires_map, issues)
     test_rows = build_continuity_test_rows(
         bundle,
         conns_map,
@@ -443,6 +706,7 @@ def render_continuity_html_form(
     issues_html = _build_findings_section_html(found_issues, "Validation Findings", section_cls="panel alert-panel")
 
     on_inp_attr = ' oninput="evalRow(this)"' if include_script else ""
+    on_iso_attr = ' oninput="evalIsoRow(this)"' if include_script else ""
     cont_row_trs: list[str] = []
     iso_row_trs: list[str] = []
     for r in test_rows:
@@ -453,7 +717,7 @@ def render_continuity_html_form(
         row_cls = ' class="row-fail"' if is_fail else ""
         cont_row_trs.append(
             f"""
-            <tr{row_cls} data-min-r="{esc(r['min_resistance_ohm'])}" data-max-r="{esc(r['max_resistance_ohm'])}">
+            <tr{row_cls} data-min-r="{esc(r['min_resistance_ohm'])}" data-max-r="{esc(r['max_resistance_ohm'])}" data-default-mult="{esc(r['dmm_mult'])}">
               <td class="num">{esc(r['seq'])}</td>
               <td><strong>{esc(r['signal'])}</strong></td>
               <td>{esc(r['test_type'])}</td>
@@ -462,9 +726,9 @@ def render_continuity_html_form(
               <td class="mono">{esc(r['to_pin'])}</td>
               <td>{esc(r['gauge'] or '-')}</td>
               <td class="num">{esc(r['length_m'])}</td>
-              <td class="num">{esc(r['min_resistance_ohm'])}</td>
-              <td class="num">{esc(r['max_resistance_ohm'])}</td>
-              <td><input type="number" step="0.001" min="0" name="meas_r_{esc(r['seq'])}" class="inp-r" placeholder="Ω"{on_inp_attr} /></td>
+              <td class="num mono">{esc(r['min_resistance_dmm'])}</td>
+              <td class="num mono">{esc(r['max_resistance_dmm'])}</td>
+              <td class="num"><input type="text" inputmode="decimal" name="meas_r_{esc(r['seq'])}" class="inp-r" placeholder="{esc(r['dmm_unit'])}"{on_inp_attr} /></td>
               <td>
                 <select name="verdict_{esc(r['seq'])}" class="sel-verdict">
                   <option value="PASS"{pass_sel}>PASS</option>
@@ -483,13 +747,13 @@ def render_continuity_html_form(
         i_fail_sel = " selected" if i_is_fail else ""
         iso_row_trs.append(
             f"""
-            <tr{i_row_cls}>
+            <tr{i_row_cls} data-min-iso="{DEFAULT_MIN_INSULATION_MOHM}">
               <td class="num">{esc(ir['seq'])}</td>
               <td><strong>{esc(ir['signal'])}</strong></td>
               <td class="mono"><strong>{esc(ir['probe_pin'])}</strong> <span style="color:#64748b">({esc(ir['net_nodes'])})</span></td>
               <td class="mono">{esc(ir['isolation_check'])}</td>
-              <td class="num">{DEFAULT_MIN_INSULATION_MOHM} M&Omega;</td>
-              <td><input type="number" step="0.1" min="0" name="meas_iso_{esc(ir['seq'])}" class="inp-iso" placeholder="M&Omega;" /></td>
+              <td class="num mono">{DEFAULT_MIN_INSULATION_MOHM} M&Omega; @ {DEFAULT_INSULATION_TEST_VOLTAGE_V} V</td>
+              <td class="num"><input type="number" step="0.1" min="0" name="meas_iso_{esc(ir['seq'])}" class="inp-iso" placeholder="M&Omega;"{on_iso_attr} /></td>
               <td>
                 <select name="iso_verdict_{esc(ir['seq'])}" class="sel-verdict">
                   <option value="PASS"{i_pass_sel}>PASS</option>
@@ -505,14 +769,46 @@ def render_continuity_html_form(
     iso_rows_joined = "\n".join(iso_row_trs)
     script_tag = (
         """  <script>
+    function parseDmmResistance(raw, defaultMult) {
+      const s = String(raw || '').trim().replace(',', '.');
+      if (!s) return NaN;
+      const infix = s.match(/^(\d+)\s*([rRkKmM])\s*(\d+)$/);
+      if (infix) {
+        const base = parseFloat(infix[1] + '.' + infix[3]);
+        const u = infix[2].toLowerCase();
+        return base * (u === 'k' ? 1e3 : (u === 'm' ? 1e6 : 1));
+      }
+      const m = s.match(/^(\d+(?:\.\d+)?)\s*([kKmMrRΩω]|mΩ|kΩ|MΩ|ohm|ohms)?$/i);
+      if (!m) return NaN;
+      const num = parseFloat(m[1]);
+      const unit = (m[2] || '').trim();
+      if (!unit) return num * (defaultMult || 1);
+      if (unit === 'mΩ') return num * 1e-3;
+      const ch = unit[0].toLowerCase();
+      if (ch === 'k') return num * 1e3;
+      if (ch === 'm') return num * 1e6;
+      return num;
+    }
     function evalRow(inp) {
       const tr = inp.closest('tr');
       const minR = parseFloat(tr.dataset.minR || '0');
       const maxR = parseFloat(tr.dataset.maxR || '0.1');
-      const val = parseFloat(inp.value);
+      const mult = parseFloat(tr.dataset.defaultMult || '1');
+      const val = parseDmmResistance(inp.value, mult);
       const sel = tr.querySelector('.sel-verdict');
       if (!isNaN(val) && sel) {
         const ok = val >= minR && val <= maxR;
+        sel.value = ok ? 'PASS' : 'FAIL';
+        tr.classList.toggle('row-fail', !ok);
+      }
+    }
+    function evalIsoRow(inp) {
+      const tr = inp.closest('tr');
+      const minIso = parseFloat(tr.dataset.minIso || '50');
+      const val = parseFloat(inp.value);
+      const sel = tr.querySelector('.sel-verdict');
+      if (!isNaN(val) && sel) {
+        const ok = val >= minIso;
         sel.value = ok ? 'PASS' : 'FAIL';
         tr.classList.toggle('row-fail', !ok);
       }
@@ -551,8 +847,8 @@ def render_continuity_html_form(
     .meta-card input {{ padding: 4px 6px; border: 1px solid #cbd5e1; border-radius: 4px; background: #fff; font-weight: 500; }}
     .alert-panel {{ border: 1px solid #fca5a5; background: #fef2f2; color: #991b1b; padding: 10px 14px; border-radius: 6px; margin-bottom: 14px; }}
     tr.row-fail {{ background: #fef2f2; }}
-    .inp-r {{ width: 68px; padding: 3px 4px; border: 1px solid #94a3b8; border-radius: 4px; text-align: right; }}
-    .inp-iso {{ width: 76px; padding: 3px 4px; border: 1px solid #94a3b8; border-radius: 4px; }}
+    .inp-r {{ width: 84px; padding: 3px 5px; border: 1px solid #94a3b8; border-radius: 4px; text-align: right; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }}
+    .inp-iso {{ width: 84px; padding: 3px 5px; border: 1px solid #94a3b8; border-radius: 4px; text-align: right; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }}
     .sel-verdict {{ padding: 3px 4px; border: 1px solid #94a3b8; border-radius: 4px; background: #fff; }}
     .signoff-grid {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 18px; }}
     .signoff-box {{ border: 1px solid #cbd5e1; border-radius: 6px; padding: 10px; background: #f8fafc; }}
@@ -573,6 +869,8 @@ def render_continuity_html_form(
       <div class="meta-card"><label>Insulation Tester / Megohmmeter ID</label><input type="text" name="insulation_meter_id" placeholder="e.g. Megohmmeter / Hipot" /></div>
     </div>
 
+    {(f'<div class="meta-card" style="margin-bottom:14px;"><label>Manufacturing &amp; Assembly Notes</label><div class="md-notes">{render_markdown_html(h.notes)}</div></div>' if (h.notes or "").strip() else "")}
+
     {issues_html}
 
     <h2>Harness Wiring Drawing</h2>
@@ -592,9 +890,9 @@ def render_continuity_html_form(
           <th>To</th>
           <th>Gauge</th>
           <th class="num">Len (m)</th>
-          <th class="num">Min R (&Omega;)</th>
-          <th class="num">Max R (&Omega;)</th>
-          <th class="num">Meas R (&Omega;)</th>
+          <th class="num">Min R</th>
+          <th class="num">Max R</th>
+          <th class="num">Meas R (DMM)</th>
           <th>Result</th>
         </tr>
       </thead>
@@ -659,9 +957,11 @@ def _build_harness_photo_section_html(bundle: HarnessBundle) -> str:
         data_uri, label = rendered[0]
         return (
             '<h2>Attached Drawing Picture / Reference Photo</h2>'
-            '<div class="drawing-box">'
-            f'<img src="{html_lib.escape(data_uri)}" alt="{html_lib.escape(label)}" style="max-height:360px;max-width:100%;object-fit:contain;" />'
+            '<div class="photo-grid-single">'
+            '<div class="photo-card">'
+            f'<img src="{html_lib.escape(data_uri)}" alt="{html_lib.escape(label)}" />'
             f'<div class="photo-caption">{html_lib.escape(label)}</div>'
+            '</div>'
             '</div>'
         )
     cards = "".join(
@@ -677,6 +977,13 @@ def _build_harness_photo_section_html(bundle: HarnessBundle) -> str:
     )
 
 
+def format_cut_length_with_tol(length_m: float) -> str:
+    """Format a wire cut length with its 10% length tolerance (e.g. '0.750 m (±0.075 m)')."""
+    val = max(0.0, float(length_m))
+    tol = default_length_tolerance_m(val)
+    return f"{val:.3f} m (±{tol:.3f} m)"
+
+
 def build_bom_rows(
     bundle: HarnessBundle,
     connectors_by_id: dict[int, ConnectorSpec] | None = None,
@@ -688,7 +995,7 @@ def build_bom_rows(
     h = bundle.harness
     eps = sorted(bundle.endpoints, key=lambda e: (e.sort_order, e.id or 0))
     cables = sorted(bundle.cables, key=lambda c: (c.sort_order, c.id or 0))
-    conns = [c for c in bundle.connections if getattr(c, "is_active", True)]
+    conns = [c for c in bundle.connections if c.is_active]
 
     bom_items: list[dict[str, str]] = []
     for ep in eps:
@@ -696,7 +1003,7 @@ def build_bom_rows(
         pn = cspec.part_number if cspec else f"CONN-ID-{ep.connector_id or 'TBD'}"
         alt_pns = ", ".join(cspec.alt_part_numbers) if (cspec and cspec.alt_part_numbers) else "-"
         desc = cspec.name if cspec else "Connector Endpoint"
-        role_val = ep.role.value if hasattr(ep.role, "value") else str(ep.role)
+        role_val = ep.role.value
         pin_cnt = str(cspec.pin_count) if cspec else "-"
         cur_txt = f"{float(cspec.rated_current_a):g} A" if (cspec and cspec.rated_current_a is not None) else "-"
         bom_items.append(
@@ -707,7 +1014,7 @@ def build_bom_rows(
                 "part_number": pn,
                 "alt_pns": alt_pns,
                 "description": desc,
-                "spec": f"{pin_cnt} pins",
+                "spec": f"{pin_cnt} pins + CASE" if (cspec and cspec.has_case) else f"{pin_cnt} pins",
                 "rated_current": cur_txt,
                 "qty": "1",
             }
@@ -721,7 +1028,8 @@ def build_bom_rows(
         gauge = wspec.gauge if (wspec and wspec.gauge) else "-"
         wtype = wspec.wire_type if (wspec and wspec.wire_type) else "-"
         cur_txt = f"{float(wspec.rated_current_a):g} A" if (wspec and wspec.rated_current_a is not None) else "-"
-        qty_m = f"{cb.length_m:.3f} m" if cb.length_m is not None else f"{h.length_m:.3f} m"
+        eff_cab_len = float(cb.length_m if cb.length_m is not None else h.length_m)
+        qty_m = format_cut_length_with_tol(eff_cab_len)
         bom_items.append(
             {
                 "item": str(len(bom_items) + 1),
@@ -730,7 +1038,10 @@ def build_bom_rows(
                 "part_number": pn,
                 "alt_pns": alt_pns,
                 "description": desc,
-                "spec": f"{gauge}, {cb.wirecount or (wspec.wirecount if wspec else 1)} cores",
+                "spec": (
+                    f"{gauge}, {wspec.core_count if wspec is not None else 1} cores"
+                    + (" + SHLD" if (wspec and wspec.has_shield) else "")
+                ),
                 "rated_current": cur_txt,
                 "qty": qty_m,
             }
@@ -809,18 +1120,14 @@ def render_manufacturing_overview_html(
     """Render a standalone HTML manufacturing overview with parameters, current ratings, drawing, and BOM."""
     conns_map = connectors_by_id or {}
     wires_map = wires_by_id or {}
-    found_issues = (
-        list(issues)
-        if issues is not None
-        else (validate_harness_bundle(bundle, conns_map, wires_map) if conns_map else [])
-    )
+    found_issues = _resolve_validation_issues(bundle, conns_map, wires_map, issues)
     h = bundle.harness
     esc = html_lib.escape
 
     eps = sorted(bundle.endpoints, key=lambda e: (e.sort_order, e.id or 0))
     cables = sorted(bundle.cables, key=lambda c: (c.sort_order, c.id or 0))
     cables_by_key = {cb.cable_key: cb for cb in cables}
-    conns = [c for c in bundle.connections if getattr(c, "is_active", True)]
+    conns = [c for c in bundle.connections if c.is_active]
 
     conn_ratings: list[float] = []
     for ep in eps:
@@ -876,7 +1183,7 @@ def render_manufacturing_overview_html(
           <td class="mono">{esc(_format_connection_via(c, include_resistor=True))}</td>
           <td class="mono">{esc(f"{c.to_endpoint}:{c.to_pin}" if c.to_endpoint else "NC/Stub")}</td>
           <td>{esc(gauge_s or "-")}</td>
-          <td class="num mono">{eff_len:.3f}</td>
+          <td class="num mono">{esc(format_cut_length_with_tol(eff_len))}</td>
           <td class="num mono">{esc(rated_s)}</td>
         </tr>
         """
@@ -885,8 +1192,8 @@ def render_manufacturing_overview_html(
 
     issues_html = _build_findings_section_html(found_issues, "Design &amp; Manufacturing Notes / Findings", section_cls="alert-panel")
 
-    cat_l1 = h.cat_l1.value if hasattr(h.cat_l1, "value") else str(h.cat_l1)
-    cat_l2 = h.cat_l2.value if hasattr(h.cat_l2, "value") else str(h.cat_l2)
+    cat_l1 = str(h.cat_l1)
+    cat_l2 = str(h.cat_l2)
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -913,7 +1220,7 @@ def render_manufacturing_overview_html(
       <div class="meta-card"><label>Endpoints / Cables / Nets / Loops</label><span>{len(eps)} / {len(cables)} / {len(conns) - loop_count} / {loop_count}</span></div>
     </div>
 
-    <div class="meta-card" style="margin-bottom:14px;"><label>Manufacturing &amp; Assembly Notes</label><div style="font-size:13px;font-weight:500;white-space:pre-line;">{esc(h.notes or "Standard harness fabrication and continuity check.")}</div></div>
+    <div class="meta-card" style="margin-bottom:14px;"><label>Manufacturing &amp; Assembly Notes</label><div class="md-notes">{render_markdown_html(h.notes or "Standard harness fabrication and continuity check.")}</div></div>
 
     {issues_html}
 
@@ -936,7 +1243,7 @@ def render_manufacturing_overview_html(
           <th>Description</th>
           <th>Specification</th>
           <th class="num">Rated Current</th>
-          <th class="num">Qty / Len</th>
+          <th class="num">Qty / Cut Len (&plusmn;10%)</th>
         </tr>
       </thead>
       <tbody>
@@ -954,7 +1261,7 @@ def render_manufacturing_overview_html(
           <th>Cable : Core</th>
           <th>To</th>
           <th>Gauge</th>
-          <th class="num">Length (m)</th>
+          <th class="num">Cut Length (&plusmn;10%)</th>
           <th class="num">Cable Rating</th>
         </tr>
       </thead>

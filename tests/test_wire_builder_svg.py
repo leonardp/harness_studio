@@ -77,7 +77,7 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
     def test_wire_builder_card_is_inside_component_builder_tab(self) -> None:
         views_dir = Path(__file__).resolve().parent.parent / "studio" / "views"
         cat_src = (views_dir / "admin_catalog_tabs.py").read_text(encoding="utf-8")
-        sig_src = (views_dir / "admin_signal_tabs.py").read_text(encoding="utf-8")
+        sig_src = (views_dir / "admin_signals_tab.py").read_text(encoding="utf-8")
         conn_builder_pos = cat_src.index('Connector Builder Card')
         conn_table_pos = cat_src.index('ui.label("Connectors & Terminations")')
         tab4_pos = cat_src.index('TAB 4: WIRES & CABLES')
@@ -87,7 +87,7 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
         self.assertLess(conn_table_pos, tab4_pos)
         self.assertLess(tab4_pos, wire_builder_pos)
         self.assertLess(wire_builder_pos, wire_table_pos)
-        self.assertIn('TAB 5: SIGNAL GROUPS', sig_src)
+        self.assertIn('TAB 5: SIGNALS & GROUPS', sig_src)
 
 
 
@@ -291,6 +291,93 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
             self.assertEqual(len(bus_xs), len(set(bus_xs)))
             # Verify no old out-of-bounds text stubs remain
             self.assertNotIn("→ X6:", svg)
+
+
+
+    def test_hide_unconnected_pins_omits_nc_pins_preserves_loops_stubs_and_persists(self) -> None:
+        import xml.etree.ElementTree as ET
+        from studio.catalog import load_catalog_maps
+        from studio.diagram import render_harness_diagram_svg
+        from studio.report_service import clear_report_cache, render_harness_reports_html
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = Path(tmp) / "hide_nc.db"
+            ensure_catalog_tables(db_file)
+            with sqlite3.connect(str(db_file)) as conn:
+                c9 = upsert_connector(conn, "C-DE9", "DE-9", "D-Sub", "male", [str(i) for i in range(1, 10)], has_case=True)
+                w2 = upsert_wire(conn, "W-2C", "2-Core", "0.25 mm2", "Multi-core", ["RD", "BK"])
+                conn.commit()
+
+            repo = HarnessRepository(db_file)
+            hid = repo.upsert_harness(
+                Harness(dwg_no="STD/PROD-1200", title="Sparse DE-9", rev="A", hide_unconnected_pins=False)
+            )
+            repo.upsert_endpoint(HarnessEndpoint(harness_id=hid, designator="X1", connector_id=c9, role=EndpointRole.SOURCE, sort_order=1))
+            repo.upsert_endpoint(HarnessEndpoint(harness_id=hid, designator="X2", connector_id=c9, role=EndpointRole.ENDPOINT, sort_order=2))
+            repo.upsert_endpoint(HarnessEndpoint(harness_id=hid, designator="X3", connector_id=c9, role=EndpointRole.ENDPOINT, sort_order=3))
+            repo.upsert_cable(HarnessCable(harness_id=hid, cable_key="W1", wire_id=w2, length_m=0.5, sort_order=1))
+            repo.replace_connections(
+                hid,
+                [
+                    HarnessConnection(harness_id=hid, seq=1, signal_name="CAN_H", from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="1", to_endpoint="X2", to_pin="7"),
+                    # Stub on X1:2
+                    HarnessConnection(harness_id=hid, seq=2, signal_name="STUB_SIG", from_endpoint="X1", from_pin="2", cable_key="W1", cable_core="2", to_endpoint="", to_pin=""),
+                    # Loop on X2:4 <-> X2:6
+                    HarnessConnection(harness_id=hid, seq=3, signal_name="LOOP", from_endpoint="X2", from_pin="4", cable_key="", cable_core="", to_endpoint="X2", to_pin="6"),
+                ],
+            )
+            conns_map, wires_map = load_catalog_maps(db_file)
+            bundle = repo.load_bundle(hid)
+            assert bundle is not None
+            self.assertFalse(bundle.harness.hide_unconnected_pins)
+
+            def _pin_texts_by_designator(svg_str: str) -> dict[str, list[str]]:
+                root = ET.fromstring(svg_str)
+                ns = {"s": "http://www.w3.org/2000/svg"}
+                out: dict[str, list[str]] = {}
+                for g in root.findall(".//s:g[@class='connector-node']", ns):
+                    des = g.attrib["data-designator"]
+                    # Pin tokens are monospace font-weight="700" texts inside the connector node
+                    pins = [
+                        (t.text or "").strip()
+                        for t in g.findall("s:text", ns)
+                        if t.attrib.get("font-family") == "monospace" and t.attrib.get("font-weight") == "700"
+                    ]
+                    out[des] = pins
+                return out
+
+            # Default (hide_unconnected_pins=False): all 9 pins + CASE rendered on every connector, no hidden-pin note
+            svg_all = render_harness_diagram_svg(bundle, conns_map, wires_map)
+            pins_all = _pin_texts_by_designator(svg_all)
+            self.assertEqual(pins_all["X1"], [str(i) for i in range(1, 10)] + ["CASE"])
+            self.assertEqual(pins_all["X2"], [str(i) for i in range(1, 10)] + ["CASE"])
+            self.assertNotIn("/10 pins", svg_all)
+
+            # Persist hide_unconnected_pins=True and reload
+            bundle.harness.hide_unconnected_pins = True
+            repo.upsert_harness(bundle.harness)
+            reloaded = repo.load_bundle(hid)
+            assert reloaded is not None
+            self.assertTrue(reloaded.harness.hide_unconnected_pins)
+
+            svg_compact = render_harness_diagram_svg(reloaded, conns_map, wires_map)
+            pins_compact = _pin_texts_by_designator(svg_compact)
+            # X1 has pin 1 (wire) and pin 2 (stub) only -> header shows '2/10 pins'
+            self.assertEqual(pins_compact["X1"], ["1", "2"])
+            self.assertIn(">2/10 pins<", svg_compact)
+            # X2 has pins 4, 6 (loop) and 7 (wire) in natural order -> header shows '3/10 pins'
+            self.assertEqual(pins_compact["X2"], ["4", "6", "7"])
+            self.assertIn(">3/10 pins<", svg_compact)
+            # X3 has zero active connections -> falls back safely to full connector pins (no '10/10 pins' clutter)
+            self.assertEqual(pins_compact["X3"], [str(i) for i in range(1, 10)] + ["CASE"])
+            self.assertNotIn(">10/10 pins<", svg_compact)
+
+            # Report cache invalidates when hide_unconnected_pins toggles
+            clear_report_cache()
+            _atr1, mfg1 = render_harness_reports_html(reloaded, conns_map, wires_map, write_files=False)
+            reloaded.harness.hide_unconnected_pins = False
+            _atr2, mfg2 = render_harness_reports_html(reloaded, conns_map, wires_map, write_files=False)
+            self.assertNotEqual(mfg1, mfg2)
 
 
 if __name__ == "__main__":

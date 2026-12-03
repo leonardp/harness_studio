@@ -18,16 +18,33 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             summary = bootstrap_component_library(db_file)
             self.assertIn("CONN-DE9-M", summary["connectors"])
             self.assertIn("CONN-DE9-F", summary["connectors"])
+            self.assertIn("CONN-DE9-M-SHLD", summary["connectors"])
+            self.assertIn("CONN-DE9-F-SHLD", summary["connectors"])
             self.assertIn("TERM-FERRULE-0.50", summary["connectors"])
             self.assertIn("TERM-TINNED-1P", summary["connectors"])
             self.assertNotIn("CONN-TRS-35MM", summary["connectors"])
 
             conns_map, wires_map = load_catalog_maps(db_file)
+            conn_by_pn = {c.part_number: c for c in conns_map.values()}
+            wire_by_pn = {w.part_number: w for w in wires_map.values()}
             conn_types = {c.conn_type for c in conns_map.values()}
             self.assertIn("D-Sub", conn_types)
             self.assertIn("Crimp Ferrule", conn_types)
             self.assertIn("Tinned Lead", conn_types)
-            self.assertGreaterEqual(len(wires_map), 4)
+            self.assertGreaterEqual(len(wires_map), 8)
+
+            # Verify paired unshielded vs CASE/SHLD variants for D-Sub DE-9 connectors
+            self.assertFalse(conn_by_pn["CONN-DE9-M"].has_case)
+            self.assertFalse(conn_by_pn["CONN-DE9-F"].has_case)
+            self.assertTrue(conn_by_pn["CONN-DE9-M-SHLD"].has_case)
+            self.assertTrue(conn_by_pn["CONN-DE9-F-SHLD"].has_case)
+
+            # Verify paired unshielded vs shielded variants for multi-core starter cables
+            for base_pn in ("WIRE-3C-0.25", "WIRE-4C-0.25", "WIRE-9C-0.25"):
+                self.assertIn(base_pn, wire_by_pn)
+                self.assertIn(f"{base_pn}-SHLD", wire_by_pn)
+                self.assertFalse(wire_by_pn[base_pn].has_shield)
+                self.assertTrue(wire_by_pn[f"{base_pn}-SHLD"].has_shield)
 
     def test_catalog_part_number_and_alt_part_numbers_edit(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -124,7 +141,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             self.assertEqual(conns_map[b2.endpoints[1].connector_id].conn_type, "D-Sub")
             self.assertEqual(conns_map[b2.endpoints[1].connector_id].subtype, "female")
             self.assertEqual(b2.cables[0].length_m, 0.5)
-            self.assertEqual(b2.cables[0].wirecount, 9)
+            self.assertEqual(wires_map[b2.cables[0].wire_id].core_count, 9)
             svg2 = render_harness_diagram_svg(b2, conns_map, wires_map)
             self.assertIn('data-designator="X1" data-col="0"', svg2)
             self.assertIn('data-cable="W1" data-col="1"', svg2)
@@ -150,18 +167,18 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             self.assertIn('data-designator="X4" data-col="2"', svg3)
 
 
-    def test_bootstrap_ssot_preserved_and_builder_groups_filter_harness_builder(self):
-        from studio.catalog import add_signal_to_group, load_signal_groups, upsert_signal_group
+    def test_bootstrap_unified_signal_groups_and_clean_schema(self):
+        from studio.catalog import (
+            catalog_connection,
+            load_signal_groups,
+            update_signal_definition,
+            upsert_signal_group,
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
-            db_file = Path(tmp) / "ssot_builder.db"
+            db_file = Path(tmp) / "unified_sigs.db"
             bootstrap_component_library(db_file)
 
-            ssot_groups = load_signal_groups(db_file, kind="role")
-            self.assertEqual(
-                [g["name"] for g in ssot_groups],
-                ["Power Rails", "Low Power Signal", "Generic / Multi-Role"],
-            )
             conns_boot, wires_boot = load_catalog_maps(db_file)
             boot_pns = {c.part_number for c in conns_boot.values()}
             boot_wpns = {w.part_number for w in wires_boot.values()}
@@ -171,56 +188,46 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             self.assertNotIn("BANANA-4MM-BK", boot_pns)
             self.assertIn("WIRE-1C-0.50-RD", boot_wpns)
 
-            builder_groups_boot = load_signal_groups(db_file, kind="builder")
+            groups_boot = load_signal_groups(db_file)
             self.assertEqual(
-                [g["name"] for g in builder_groups_boot],
-                ["Power Rails", "Power Returns", "Signal A", "Signal B", "Generic"],
+                [g["name"] for g in groups_boot],
+                ["Power Rails", "Power Returns", "Signal A", "Signal B", "Sensors & I/O", "Generic"],
             )
-            by_bname = {g["name"]: [s["signal_name"] for s in g.get("signals", [])] for g in builder_groups_boot}
-            self.assertEqual(by_bname["Power Rails"], ["+24V", "+12V", "+3.3V", "V+"])
-            self.assertEqual(by_bname["Power Returns"], ["GND"])
-            self.assertEqual(by_bname["Signal A"], ["PWM", "RS485_A", "CAN_H"])
-            self.assertEqual(by_bname["Signal B"], ["FB", "RS485_B", "CAN_L"])
-            self.assertEqual(by_bname["Generic"], ["CASE"])
+            by_name = {g["name"]: [s["signal_name"] for s in g.get("signals", [])] for g in groups_boot}
+            self.assertEqual(by_name["Power Rails"], ["+24V", "+12V", "+3.3V", "V+"])
+            self.assertEqual(by_name["Power Returns"], ["GND"])
+            self.assertEqual(by_name["Signal A"], ["PWM", "RS485_A", "CAN_H"])
+            self.assertEqual(by_name["Signal B"], ["FB", "RS485_B", "CAN_L"])
+            self.assertEqual(by_name["Sensors & I/O"], ["ENC_A", "ENC_B", "ENC_Z", "I_SENSE", "V_SENSE", "LIM_SW"])
+            self.assertEqual(by_name["Generic"], ["CASE"])
 
-            role_by_name = {g["name"]: g for g in ssot_groups}
-            add_signal_to_group(db_file, group_id=int(role_by_name["Low Power Signal"]["id"]), signal_name="CAN_Z", typical_current_a=0.1)
-            all_builder_sigs = [
-                s["signal_name"]
-                for g in load_signal_groups(db_file, kind="builder")
-                for s in g.get("signals", [])
-            ]
-            self.assertNotIn("CAN_Z", all_builder_sigs)
-
-            # Add a builder group and assign CAN_H to it (leaving CAN_L unassigned in builder)
-            b_gid = upsert_signal_group(
+            # Create a custom group, move CAN_H into it, and rename the group cleanly
+            can_gid = upsert_signal_group(db_file, name="CAN Active Bus", max_current_a=5.0, description="CAN lines")
+            sig_a_grp = next(g for g in groups_boot if g["name"] == "Signal A")
+            can_h = next(s for s in sig_a_grp["signals"] if s["signal_name"] == "CAN_H")
+            update_signal_definition(
                 db_file,
-                name="CAN Active Bus",
-                max_current_a=5.0,
-                description="Active builder group",
-                kind="builder",
-            )
-            role_by_name = {g["name"]: g for g in ssot_groups}
-            can_h = next(s for s in role_by_name["Low Power Signal"]["signals"] if s["signal_name"] == "CAN_H")
-            add_signal_to_group(
-                db_file,
-                group_id=int(role_by_name["Low Power Signal"]["id"]),
+                signal_id=int(can_h["id"]),
                 signal_name="CAN_H",
-                typical_current_a=float(can_h["typical_current_a"]),
-                notes=str(can_h["notes"]),
-                builder_group_id=b_gid,
+                typical_current_a=0.5,
+                notes="Moved to CAN bus",
+                group_id=can_gid,
             )
+            upsert_signal_group(db_file, name="CAN Bus", max_current_a=5.0, description="Renamed", group_id=can_gid)
+            reloaded = load_signal_groups(db_file)
+            can_grp = next(g for g in reloaded if g["id"] == can_gid)
+            self.assertEqual(can_grp["name"], "CAN Bus")
+            self.assertEqual([s["signal_name"] for s in can_grp["signals"]], ["CAN_H"])
 
-            builder_groups = load_signal_groups(db_file, kind="builder")
-            can_bus_grp = next(g for g in builder_groups if g["name"] == "CAN Active Bus")
-            self.assertEqual([s["signal_name"] for s in can_bus_grp["signals"]], ["CAN_H"])
-            # Unassigned signals like CAN_Z must not leak into Harness Builder groups
-            all_builder_sigs = [
-                s["signal_name"]
-                for g in load_signal_groups(db_file, kind="builder")
-                for s in g.get("signals", [])
-            ]
-            self.assertNotIn("CAN_Z", all_builder_sigs)
+            # Clean-slate signal schema uses signal_group_members without legacy kind/group_id/builder_group_id
+            with catalog_connection(db_file) as conn:
+                sg_cols = {r[1] for r in conn.execute("PRAGMA table_info(signal_groups)").fetchall()}
+                sd_cols = {r[1] for r in conn.execute("PRAGMA table_info(signal_definitions)").fetchall()}
+                sm_cols = {r[1] for r in conn.execute("PRAGMA table_info(signal_group_members)").fetchall()}
+            self.assertNotIn("kind", sg_cols)
+            self.assertNotIn("group_id", sd_cols)
+            self.assertNotIn("builder_group_id", sd_cols)
+            self.assertEqual(sm_cols, {"signal_id", "group_id"})
 
 
     def test_template_harness_type_numbering_and_create_from_template_workflow(self):
@@ -264,7 +271,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
                 cat_l2="Prod",
             )
             tpl_draft["title"] = "Bench RS-232 Extension"
-            tpl_draft["length_m"] = 1.25
+            tpl_draft["cables"][0]["length_m"] = 1.25
             cloned_bundle = draft_to_bundle(tpl_draft, repo)
             self.assertEqual(cloned_bundle.harness.dwg_no, "STD/PROD-1000")
             self.assertEqual(cloned_bundle.harness.cat_l1, "Standard")
@@ -431,7 +438,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
                     HarnessEndpoint(harness_id=1, designator="X1", connector_id=cid_path, role=EndpointRole.SOURCE, sort_order=1),
                     HarnessEndpoint(harness_id=1, designator="X2", connector_id=cid_path, role=EndpointRole.ENDPOINT, sort_order=2),
                 ],
-                cables=[HarnessCable(harness_id=1, cable_key="W1", wire_id=wid_path, length_m=0.5, wirecount=2, sort_order=1)],
+                cables=[HarnessCable(harness_id=1, cable_key="W1", wire_id=wid_path, length_m=0.5, sort_order=1)],
                 connections=[
                     HarnessConnection(harness_id=1, seq=1, from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="1", to_endpoint="X2", to_pin="1"),
                 ],
@@ -446,7 +453,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
                     HarnessEndpoint(harness_id=1, designator="X1", connector_id=cid_blob, role=EndpointRole.SOURCE, sort_order=1),
                     HarnessEndpoint(harness_id=1, designator="X2", connector_id=cid_blob, role=EndpointRole.ENDPOINT, sort_order=2),
                 ],
-                cables=[HarnessCable(harness_id=1, cable_key="W1", wire_id=wid_blob, length_m=0.5, wirecount=2, sort_order=1)],
+                cables=[HarnessCable(harness_id=1, cable_key="W1", wire_id=wid_blob, length_m=0.5, sort_order=1)],
                 connections=[
                     HarnessConnection(harness_id=1, seq=1, from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="1", to_endpoint="X2", to_pin="1"),
                 ],
@@ -480,23 +487,29 @@ class TestBootstrapAndTemplates(unittest.TestCase):
                 conn_cols = {r[1] for r in conn.execute("PRAGMA table_info(connectors)").fetchall()}
                 wire_cols = {r[1] for r in conn.execute("PRAGMA table_info(wires)").fetchall()}
                 h_cols = {r[1] for r in conn.execute("PRAGMA table_info(harnesses)").fetchall()}
+                hi_cols = {r[1] for r in conn.execute("PRAGMA table_info(harness_images)").fetchall()}
+                hc_cols = {r[1] for r in conn.execute("PRAGMA table_info(harness_cables)").fetchall()}
                 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
 
             for img_col in ("image_path", "image_blob", "image_mime"):
                 self.assertIn(img_col, conn_cols)
                 self.assertIn(img_col, wire_cols)
-                self.assertIn(img_col, h_cols)
+                self.assertIn(img_col, hi_cols)
+                self.assertNotIn(img_col, h_cols)
+            for dead_cab_col in ("shield_mode", "wirecount", "cable_type"):
+                self.assertNotIn(dead_cab_col, hc_cols)
+            self.assertIn("has_case", conn_cols)
+            self.assertIn("has_shield", wire_cols)
             self.assertNotIn("harness_endpoint_loops", tables)
 
             # ensure_catalog_tables() does not implicitly seed starter data
-            self.assertEqual(load_signal_groups(db_file, kind="role"), [])
-            self.assertEqual(load_signal_groups(db_file, kind="builder"), [])
+            self.assertEqual(load_signal_groups(db_file), [])
 
-            gid = upsert_signal_group(db_file, name="Custom Role", max_current_a=10.0, kind="role")
+            gid = upsert_signal_group(db_file, name="Custom Group", max_current_a=10.0)
             add_signal_to_group(db_file, group_id=gid, signal_name="CUSTOM_AUX_1", typical_current_a=0.5)
 
             ensure_catalog_tables(db_file)
-            groups_after = load_signal_groups(db_file, kind="role")
+            groups_after = load_signal_groups(db_file)
             self.assertEqual(len(groups_after), 1)
             self.assertEqual([s["signal_name"] for s in groups_after[0]["signals"]], ["CUSTOM_AUX_1"])
 
@@ -828,25 +841,13 @@ class TestBootstrapAndTemplates(unittest.TestCase):
                     self.assertEqual(ctrl.state.dwg_no, "TPL/PROD-0002")
                     self.assertEqual(ctrl.state.rev, "A")
 
-                    # 5. Admin Signal Groups: deleting Builder "Power Rails" must NOT delete SSOT Role "Power Rails"
-                    kind_sel = next(s for s in created_selects if getattr(s, "label", "") == "Group Type")
-                    existing_sel = next(s for s in created_selects if getattr(s, "label", "") == "Active Group")
-                    kind_sel.value = "builder"
-                    existing_sel.value = "Power Rails"
-                    del_grp_btn = next(b for b in created_buttons if b.text == "Delete Group")
-                    del_grp_btn.click()
-
-                    role_names = [g["name"] for g in load_signal_groups(db_file, kind="role")]
-                    builder_names = [g["name"] for g in load_signal_groups(db_file, kind="builder")]
-                    self.assertIn("Power Rails", role_names)
-                    self.assertNotIn("Power Rails", builder_names)
-
-                    # Saving a new builder group keeps it selected in existing_sel
+                    # 5. Admin Signals tab: creating a new group adds it cleanly and selects it for editing
                     grp_name_inp = next(i for i in created_inputs if getattr(i, "label", "") == "Group Name")
                     grp_name_inp.value = "High Voltage"
-                    save_grp_btn = next(b for b in created_buttons if b.text == "Save Group")
+                    save_grp_btn = next(b for b in created_buttons if b.text == "Create Group")
                     save_grp_btn.click()
-                    self.assertEqual(existing_sel.value, "High Voltage")
+                    self.assertIn("High Voltage", [g["name"] for g in load_signal_groups(db_file)])
+                    self.assertIsNotNone(ctrl.state.editing_group_id)
 
                     # 6. HarnessesTab clear_filters clears graph links/loops and refreshes cleanly once
                     ctrl.harnesses_tab._node_graph_links.append(("1", "2"))
@@ -1002,8 +1003,8 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             assert b1 is not None
             self.assertEqual((b1.harness.dwg_no, b1.harness.rev), ("TPL/PROD-0001", "A"))
 
-            # Legacy DB compatibility: TPL-0009 (rev A) and TPL/PROD-0008-RT0 (rev T0) both step cleanly to B
-            repo.upsert_harness(Harness(dwg_no="TPL-0009", title="Legacy Template", rev="A", cat_l1="Template", cat_l2="Prod"))
+            # Canonical template revisions step cleanly from A -> B (and non-alpha rev T0 normalizes to A -> B)
+            repo.upsert_harness(Harness(dwg_no="TPL/PROD-0009", title="Canonical Template", rev="A", cat_l1="Template", cat_l2="Prod"))
             self.assertEqual(repo.next_revision_for_base("TPL/PROD-0009", "A"), "B")
             repo.upsert_harness(Harness(dwg_no="TPL/PROD-0008-RT0", title="Legacy T0", rev="T0", cat_l1="Template", cat_l2="Prod"))
             self.assertEqual(repo.next_revision_for_base("TPL/PROD-0008", "T0"), "B")
@@ -1034,6 +1035,632 @@ class TestBootstrapAndTemplates(unittest.TestCase):
                 rev_c = repo.load_bundle(int(rev_c_id))
                 assert rev_c is not None
                 self.assertEqual((rev_c.harness.dwg_no, rev_c.harness.rev), ("TPL/PROD-0004-RC", "C"))
+
+
+
+    def test_harnesses_tab_filter_by_single_and_multiple_connectors(self):
+        from unittest import mock
+        from nicegui_stubs import install_nicegui_stubs
+
+        install_nicegui_stubs()
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = Path(tmp) / "conn_filter.db"
+            res = bootstrap_all(db_file)
+            repo = HarnessRepository(db_file)
+            conns_map, _wires = load_catalog_maps(db_file)
+            cid_by_pn = {c.part_number: cid for cid, c in conns_map.items()}
+
+            de9_m = cid_by_pn["CONN-DE9-M"]
+            de9_f = cid_by_pn["CONN-DE9-F"]
+            banana_rd = cid_by_pn["CONN-BANANA-4MM-RD"]
+            kk254_f = cid_by_pn["CONN-KK254-4F"]
+
+            # Repository single-query connector_ids_by_harness check
+            by_h = repo.connector_ids_by_harness()
+            self.assertEqual(by_h[int(res["templates"]["TPL/PROD-0001"])], {kk254_f})
+            self.assertEqual(by_h[int(res["templates"]["TPL/PROD-0002"])], {de9_m, de9_f})
+            self.assertIn(banana_rd, by_h[int(res["templates"]["TPL/PROD-0003"])])
+
+            import app as app_mod
+
+            with mock.patch.object(app_mod, "DEFAULT_DB_PATH", db_file):
+                ctrl = app_mod.main_page()
+                ht = ctrl.harnesses_tab
+                self.assertEqual({r["dwg_no"] for r in ht.table.rows}, {"TPL/PROD-0001", "TPL/PROD-0002", "TPL/PROD-0003"})
+
+                # Single connector filter: DE-9 Male matches TPL/PROD-0002 and TPL/PROD-0003
+                ht.f_conn_sel.value = [de9_m]
+                ht.refresh()
+                self.assertEqual({r["dwg_no"] for r in ht.table.rows}, {"TPL/PROD-0002", "TPL/PROD-0003"})
+
+                # Multi-connector filter (AND): DE-9 Male + Red Banana narrows to TPL/PROD-0003 only
+                ht.f_conn_sel.value = [de9_m, banana_rd]
+                ht.refresh()
+                self.assertEqual([r["dwg_no"] for r in ht.table.rows], ["TPL/PROD-0003"])
+
+                # Disjoint connectors return no rows
+                ht.f_conn_sel.value = [de9_m, kk254_f]
+                ht.refresh()
+                self.assertEqual(ht.table.rows, [])
+
+                # clear_filters resets f_conn_sel and restores all rows
+                ht.clear_filters()
+                self.assertEqual(ht.f_conn_sel.value, [])
+                self.assertEqual(len(ht.table.rows), 3)
+
+            # Verify Connectors filter is placed FIRST in Tab 1 filter bar
+            ht_src = (Path(__file__).resolve().parent.parent / "studio" / "views" / "harnesses_tab.py").read_text(encoding="utf-8")
+            self.assertLess(ht_src.index('label="Connectors"'), ht_src.index('label="Drawing / Rev"'))
+
+
+
+    def test_newest_revisions_toggle_no_auto_switch_on_row_click_and_catalog_column_order(self):
+        import sys
+        import types
+        from unittest import mock
+        from nicegui_stubs import install_nicegui_stubs
+        from studio.harness import Harness, filter_newest_revisions
+
+        # Unit check for filter_newest_revisions (including TPL/PROD-0001 vs -RB and Z vs AA)
+        h_list = [
+            Harness(id=5, dwg_no="STD/PROD-1000-RAA", title="AA", rev="AA"),
+            Harness(id=4, dwg_no="STD/PROD-1000-RZ", title="Z", rev="Z"),
+            Harness(id=3, dwg_no="TPL/PROD-0001-RB", title="TPL B", rev="B"),
+            Harness(id=2, dwg_no="TPL/PROD-0001", title="TPL A", rev="A"),
+            Harness(id=1, dwg_no="STD/PROD-1001", title="Solo", rev="A"),
+        ]
+        newest = filter_newest_revisions(h_list)
+        self.assertEqual([h.dwg_no for h in newest], ["STD/PROD-1000-RAA", "TPL/PROD-0001-RB", "STD/PROD-1001"])
+
+        install_nicegui_stubs()
+        ui_mod = sys.modules["nicegui"].ui
+        created_tables = []
+        created_tabs = []
+        orig_table = ui_mod.table
+        orig_tabs = ui_mod.tabs
+
+        def _cap_table(*a, **kw):
+            el = orig_table(*a, **kw)
+            el._events = {}
+            orig_on = el.on
+
+            def _rec_on(ev_name, handler, *_oa, **_okw):
+                el._events[ev_name] = handler
+                return orig_on(ev_name, handler, *_oa, **_okw)
+
+            el.on = _rec_on
+            created_tables.append(el)
+            return el
+
+        def _cap_tabs(*a, **kw):
+            el = orig_tabs(*a, **kw)
+            created_tabs.append(el)
+            return el
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = Path(tmp) / "v178_ui.db"
+            res = bootstrap_all(db_file)
+            repo = HarnessRepository(db_file)
+            tpl1_id = int(res["templates"]["TPL/PROD-0001"])
+            tpl2_id = int(res["templates"]["TPL/PROD-0002"])
+
+            # Create Rev B and Rev C of TPL/PROD-0001
+            repo.upsert_harness(Harness(dwg_no="TPL/PROD-0001-RB", title="Daisy Rev B", rev="B", cat_l1="Template", cat_l2="Prod"))
+            repo.upsert_harness(Harness(dwg_no="TPL/PROD-0001-RC", title="Daisy Rev C", rev="C", cat_l1="Template", cat_l2="Prod"))
+
+            import app as app_mod
+
+            ui_mod.table = _cap_table
+            ui_mod.tabs = _cap_tabs
+            try:
+                with mock.patch.object(app_mod, "DEFAULT_DB_PATH", db_file):
+                    ctrl = app_mod.main_page()
+                    ht = ctrl.harnesses_tab
+                    top_tabs_el = created_tabs[0]
+                    initial_tab = top_tabs_el.value
+
+                    # By default, all 5 rows (including Rev A, B, C of TPL/PROD-0001) are shown
+                    self.assertEqual(len(ht.table.rows), 5)
+
+                    # Toggle "Newest revisions only" ON -> only Rev C for TPL/PROD-0001 plus TPL/PROD-0002 & 0003
+                    ht.newest_rev_sw.value = True
+                    ht.refresh()
+                    shown_dwgs = {r["dwg_no"] for r in ht.table.rows}
+                    self.assertEqual(shown_dwgs, {"TPL/PROD-0001-RC", "TPL/PROD-0002", "TPL/PROD-0003"})
+
+                    # clear_filters resets the toggle and shows all 5 rows again
+                    ht.clear_filters()
+                    self.assertFalse(ht.newest_rev_sw.value)
+                    self.assertEqual(len(ht.table.rows), 5)
+
+                    # Clicking a row in Tab 1 selects that harness but does NOT switch to Builder tab
+                    row_click_cb = ht.table._events.get("row-click")
+                    self.assertIsNotNone(row_click_cb)
+                    row_click_cb(types.SimpleNamespace(args={"row": {"id": tpl2_id}}))
+                    self.assertEqual(ctrl.state.harness_id, tpl2_id)
+                    self.assertEqual(top_tabs_el.value, initial_tab)
+
+                    # Tab 3 (Connectors) and Tab 4 (Wires) tables put Name first and PN/Alt PN last
+                    conn_tbl = next(t for t in created_tables if any(c["name"] == "conn_type" for c in t.columns))
+                    wire_tbl = next(t for t in created_tables if any(c["name"] == "gauge" for c in t.columns))
+                    conn_col_names = [c["name"] for c in conn_tbl.columns]
+                    wire_col_names = [c["name"] for c in wire_tbl.columns]
+                    self.assertEqual(conn_col_names[0], "name")
+                    self.assertEqual(conn_col_names[-2:], ["part_number", "alt_part_numbers_str"])
+                    self.assertEqual(wire_col_names[0], "name")
+                    self.assertEqual(wire_col_names[-2:], ["part_number", "alt_part_numbers_str"])
+                    self.assertNotEqual(tpl1_id, tpl2_id)
+            finally:
+                ui_mod.table = orig_table
+                ui_mod.tabs = orig_tabs
+
+
+
+    def test_clearing_signal_on_template_clears_pin_labels_in_preview_and_saved_drawing(self):
+        import sys
+        import types
+        from unittest import mock
+        from nicegui_stubs import install_nicegui_stubs
+        from studio.diagram import render_harness_diagram_svg
+        from studio.report_service import render_draft_report_file
+        from studio.views.builder_draft import draft_to_bundle
+
+        install_nicegui_stubs()
+        ui_mod = sys.modules["nicegui"].ui
+        created_selects = []
+        orig_select = ui_mod.select
+
+        def _cap_select(*a, **kw):
+            el = orig_select(*a, **kw)
+            created_selects.append(el)
+            return el
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = Path(tmp) / "clear_sig_tpl.db"
+            reports_dir = Path(tmp) / "reports"
+            res = bootstrap_all(db_file)
+            repo = HarnessRepository(db_file)
+            conns_map, wires_map = load_catalog_maps(db_file)
+            tpl3_id = int(res["templates"]["TPL/PROD-0003"])
+            tpl1_id = int(res["templates"]["TPL/PROD-0001"])
+
+            import app as app_mod
+
+            ui_mod.select = _cap_select
+            try:
+                with mock.patch.object(app_mod, "DEFAULT_DB_PATH", db_file):
+                    ctrl = app_mod.main_page()
+                    # Create a new harness from TPL/PROD-0003 (which has pin_labels X1:1=CAN_H, X4:7=CAN_H, etc.)
+                    created_selects.clear()
+                    self.assertTrue(ctrl.builder_tab.create_new_harness(template_id=tpl3_id))
+                    self.assertEqual(ctrl.state.draft_harness["pin_labels"]["X1"]["1"], "CAN_H")
+                    self.assertEqual(ctrl.state.draft_harness["pin_labels"]["X4"]["7"], "CAN_H")
+
+                    # Locate the row Signal select currently holding ["CAN_H"] and clear it (Quasar clearable emits None)
+                    sig_sel_can_h = next(
+                        s for s in created_selects
+                        if getattr(s, "label", "") == "Signal" and s.value == ["CAN_H"]
+                    )
+                    sig_sel_can_h.value = None
+                    for cb in sig_sel_can_h._change_cbs:
+                        cb(types.SimpleNamespace(value=None))
+
+                    # Both connection signal_name and stale template pin_labels on X1:1 & X4:7 must be cleared
+                    row1 = ctrl.state.draft_harness["connections"][0]
+                    self.assertEqual(row1["signal_name"], "")
+                    self.assertNotIn("1", ctrl.state.draft_harness["pin_labels"].get("X1", {}))
+                    self.assertNotIn("7", ctrl.state.draft_harness["pin_labels"].get("X4", {}))
+                    # Other template signals remain intact
+                    self.assertEqual(ctrl.state.draft_harness["pin_labels"]["X1"]["2"], "CAN_L")
+
+                    # Draft SVG & HTML Preview must NOT show the cleared "CAN_H" label anywhere
+                    preview_bundle = draft_to_bundle(ctrl.state.draft_harness, repo)
+                    svg_out = render_harness_diagram_svg(preview_bundle, conns_map, wires_map)
+                    self.assertNotIn("CAN_H", svg_out)
+                    self.assertIn("CAN_L", svg_out)
+
+                    out_html = render_draft_report_file(
+                        preview_bundle,
+                        conns_map,
+                        wires_map,
+                        kind="mfg",
+                        preview_fname="draft_preview_mfg.html",
+                        banner_text="DRAFT",
+                        reports_dir=reports_dir,
+                    )
+                    html_txt = out_html.read_text(encoding="utf-8")
+                    self.assertNotIn(">CAN_H<", html_txt)
+                    self.assertIn(">CAN_L<", html_txt)
+
+                    # Saving as new drawing must also NOT carry stale CAN_H pin labels into SQLite
+                    new_hid = ctrl.builder_tab.save_builder_as_new_drawing()
+                    assert new_hid is not None
+                    saved_b = repo.load_bundle(int(new_hid))
+                    assert saved_b is not None
+                    saved_svg = render_harness_diagram_svg(saved_b, conns_map, wires_map)
+                    self.assertNotIn("CAN_H", saved_svg)
+                    self.assertIn("CAN_L", saved_svg)
+
+                    # On daisy-chain TPL/PROD-0001, clearing GND on X1:1->X2:1 clears X1:1 but keeps X2:1 (used by X2:1->X3:1)
+                    created_selects.clear()
+                    self.assertTrue(ctrl.builder_tab.create_new_harness(template_id=tpl1_id))
+                    sig_sel_gnd_1 = next(
+                        s for s in created_selects
+                        if getattr(s, "label", "") == "Signal" and s.value == ["GND"]
+                    )
+                    sig_sel_gnd_1.value = []
+                    for cb in sig_sel_gnd_1._change_cbs:
+                        cb(types.SimpleNamespace(value=[]))
+                    self.assertNotIn("1", ctrl.state.draft_harness["pin_labels"].get("X1", {}))
+                    self.assertEqual(ctrl.state.draft_harness["pin_labels"]["X2"]["1"], "GND")
+            finally:
+                ui_mod.select = orig_select
+
+
+
+    def test_wire_length_attribute_auto_overall_length_and_10pct_default_tolerance(self):
+        import sys
+        import types
+        from unittest import mock
+        from nicegui_stubs import install_nicegui_stubs
+        from studio.harness import default_length_tolerance_m
+
+        self.assertAlmostEqual(default_length_tolerance_m(0.50), 0.05)
+        self.assertAlmostEqual(default_length_tolerance_m(1.20), 0.12)
+
+        install_nicegui_stubs()
+        ui_mod = sys.modules["nicegui"].ui
+        created_numbers = []
+        orig_number = ui_mod.number
+
+        def _cap_number(*a, **kw):
+            el = orig_number(*a, **kw)
+            created_numbers.append(el)
+            return el
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = Path(tmp) / "wire_lengths.db"
+            res = bootstrap_all(db_file)
+            repo = HarnessRepository(db_file)
+            tpl2_id = int(res["templates"]["TPL/PROD-0002"])
+
+            # Bootstrapped templates use 10% length tolerance
+            b2 = repo.load_bundle(tpl2_id)
+            assert b2 is not None
+            self.assertAlmostEqual(b2.harness.length_m, 0.50)
+            self.assertAlmostEqual(b2.harness.tol_m, 0.05)
+
+            import app as app_mod
+
+            ui_mod.number = _cap_number
+            try:
+                with mock.patch.object(app_mod, "DEFAULT_DB_PATH", db_file):
+                    ctrl = app_mod.main_page()
+                    created_numbers.clear()
+                    self.assertTrue(ctrl.builder_tab.create_new_harness(template_id=tpl2_id))
+                    # Add a second cable W2 and set its length to 1.80 m
+                    ctrl.builder_tab.add_cable()
+                    wire_len_inputs = [n for n in created_numbers if getattr(n, "label", "") == "Length (m)" and not n.deleted]
+                    self.assertGreaterEqual(len(wire_len_inputs), 2)
+                    w2_len_inp = wire_len_inputs[-1]
+                    w2_len_inp.value = 1.80
+                    for cb in w2_len_inp._change_cbs:
+                        cb(types.SimpleNamespace(value=1.80))
+
+                    # Overall length auto-fills to 1.80 m and default 10% tolerance auto-updates to 0.18 m
+                    self.assertAlmostEqual(ctrl.state.draft_harness["length_m"], 1.80)
+                    self.assertAlmostEqual(ctrl.state.draft_harness["tol_m"], 0.18)
+
+                    # Save as new drawing persists per-wire lengths, overall longest length, and 10% tolerance
+                    new_hid = ctrl.builder_tab.save_builder_as_new_drawing()
+                    assert new_hid is not None
+                    saved = repo.load_bundle(int(new_hid))
+                    assert saved is not None
+                    self.assertAlmostEqual(saved.harness.length_m, 1.80)
+                    self.assertAlmostEqual(saved.harness.tol_m, 0.18)
+                    cab_lens = {c.cable_key: c.length_m for c in saved.cables}
+                    self.assertAlmostEqual(cab_lens["W1"], 0.50)
+                    self.assertAlmostEqual(cab_lens["W2"], 1.80)
+            finally:
+                ui_mod.number = orig_number
+
+
+
+    def test_uniform_image_scaling_connectors_by_height_wires_by_width(self):
+        import struct
+        import xml.etree.ElementTree as ET
+        from studio.diagram import CONNECTOR_IMG_HEIGHT, WIRE_IMG_WIDTH, render_harness_diagram_svg
+        from studio.harness import (
+            ConnectorSpec,
+            EndpointRole,
+            Harness,
+            HarnessBundle,
+            HarnessCable,
+            HarnessConnection,
+            HarnessEndpoint,
+            HarnessImage,
+            WireSpec,
+            probe_image_dimensions,
+        )
+        from studio.reports import render_manufacturing_overview_html
+
+        def _fake_png(w: int, h: int) -> bytes:
+            return b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + struct.pack(">II", w, h) + b"\x08\x02\x00\x00\x00"
+
+        # Test dimension probing across PNG, GIF, and SVG
+        self.assertEqual(probe_image_dimensions(_fake_png(200, 100)), (200.0, 100.0))
+        self.assertEqual(probe_image_dimensions(b"GIF89a" + struct.pack("<HH", 80, 120)), (80.0, 120.0))
+        self.assertEqual(probe_image_dimensions(b'<svg viewBox="0 0 300 100"></svg>'), (300.0, 100.0))
+
+        # Two connectors with very different aspect ratios (1:2 portrait vs 2:1 landscape) -> BOTH restrained to CONNECTOR_IMG_HEIGHT
+        c_tall = ConnectorSpec(id=1, part_number="C-TALL", name="Tall Conn", conn_type="Header", subtype="male", pin_count=2, pins=["1", "2"], image_blob=_fake_png(100, 200), image_mime="image/png")
+        c_wide = ConnectorSpec(id=2, part_number="C-WIDE", name="Wide Conn", conn_type="D-Sub", subtype="female", pin_count=2, pins=["1", "2"], image_blob=_fake_png(200, 100), image_mime="image/png")
+
+        # Two wires with different aspect ratios (4:1 strip vs 2:1 cable) -> BOTH restrained to WIRE_IMG_WIDTH
+        w_strip = WireSpec(id=1, part_number="W-STRIP", name="Strip Wire", gauge="0.25 mm2", wire_type="Multi-core", colors=["RD", "BK"], image_blob=_fake_png(400, 100), image_mime="image/png")
+        w_med = WireSpec(id=2, part_number="W-MED", name="Med Wire", gauge="0.50 mm2", wire_type="Multi-core", colors=["BU", "BN"], image_blob=_fake_png(200, 100), image_mime="image/png")
+
+        bundle = HarnessBundle(
+            harness=Harness(id=1, dwg_no="STD/PROD-1080", title="Uniform Image Scale", rev="A", length_m=0.5),
+            endpoints=[
+                HarnessEndpoint(id=1, harness_id=1, designator="X1", connector_id=1, role=EndpointRole.SOURCE, sort_order=1),
+                HarnessEndpoint(id=2, harness_id=1, designator="X2", connector_id=2, role=EndpointRole.ENDPOINT, sort_order=2),
+            ],
+            cables=[
+                HarnessCable(id=1, harness_id=1, cable_key="W1", wire_id=1, length_m=0.5, sort_order=1),
+                HarnessCable(id=2, harness_id=1, cable_key="W2", wire_id=2, length_m=0.5, sort_order=2),
+            ],
+            connections=[
+                HarnessConnection(harness_id=1, seq=1, signal_name="SIG1", from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="1", to_endpoint="X2", to_pin="1"),
+                HarnessConnection(harness_id=1, seq=2, signal_name="SIG2", from_endpoint="X1", from_pin="2", cable_key="W2", cable_core="1", to_endpoint="X2", to_pin="2"),
+            ],
+            images=[
+                HarnessImage(harness_id=1, image_blob=_fake_png(800, 400), image_mime="image/png", image_path="photo1.png"),
+            ],
+        )
+
+        svg = render_harness_diagram_svg(bundle, {1: c_tall, 2: c_wide}, {1: w_strip, 2: w_med})
+        root = ET.fromstring(svg)
+        ns = {"svg": "http://www.w3.org/2000/svg"}
+
+        conn_imgs = []
+        wire_imgs = []
+        for g in root.findall(".//svg:g[@class='autoscaled-img']", ns):
+            mode = g.attrib.get("data-scale-mode")
+            img_el = g.find("svg:image", ns)
+            self.assertIsNotNone(img_el)
+            assert img_el is not None
+            w_val = int(img_el.attrib["width"])
+            h_val = int(img_el.attrib["height"])
+            if mode == "height":
+                conn_imgs.append((w_val, h_val))
+            elif mode == "width":
+                wire_imgs.append((w_val, h_val))
+
+        # Connectors: restrained by height == CONNECTOR_IMG_HEIGHT (60); widths scale by aspect ratio (30 & 120)
+        self.assertEqual(conn_imgs, [(30, CONNECTOR_IMG_HEIGHT), (120, CONNECTOR_IMG_HEIGHT)])
+        # Wires: restrained by width == WIRE_IMG_WIDTH (140); heights scale by aspect ratio (35 & 70)
+        self.assertEqual(wire_imgs, [(WIRE_IMG_WIDTH, 35), (WIRE_IMG_WIDTH, 70)])
+
+        # Attached reference photo in Manufacturing Overview uses uniform .photo-card (280px height)
+        mfg_html = render_manufacturing_overview_html(bundle, {1: c_tall, 2: c_wide}, {1: w_strip, 2: w_med}, diagram_svg=svg)
+        self.assertIn('class="photo-grid-single"', mfg_html)
+        self.assertIn('class="photo-card"', mfg_html)
+        self.assertIn("height: 280px;", mfg_html)
+
+
+
+    def test_connector_and_wire_case_shld_toggle_replaces_hardcoded_s(self):
+        import sys
+        from unittest import mock
+        from nicegui_stubs import install_nicegui_stubs
+        from studio.catalog import catalog_connection, ensure_catalog_tables, load_catalog_maps, upsert_connector, upsert_wire
+        from studio.diagram import render_harness_diagram_svg
+        from studio.harness import (
+            CASE_PIN_LABEL,
+            SHIELD_CORE_LABEL,
+            EndpointRole,
+            Harness,
+            HarnessBundle,
+            HarnessCable,
+            HarnessConnection,
+            HarnessEndpoint,
+            ValidationCode,
+            validate_harness_bundle,
+        )
+        from studio.reports import build_bom_rows, build_collapsed_isolation_rows
+        from studio.views.builder_draft import cores_for_cable, pins_for_endpoint
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 2. Unshielded vs CASE/SHLD-enabled connectors & wires
+            db_file = Path(tmp) / "case_shld.db"
+            ensure_catalog_tables(db_file)
+            with catalog_connection(db_file) as conn:
+                c_plain = upsert_connector(conn, "C-PLAIN", "Plain 2P", "Header", "male", ["1", "2"], has_case=False)
+                c_case = upsert_connector(conn, "C-CASE", "Shielded 2P", "D-Sub", "male", ["1", "2"], has_case=True)
+                w_plain = upsert_wire(conn, "W-PLAIN", "Plain 2C", "0.25 mm2", "Multi-core", ["RD", "BK"], has_shield=False)
+                w_shld = upsert_wire(conn, "W-SHLD", "Shielded 2C", "0.25 mm2", "Shielded", ["RD", "BK"], has_shield=True)
+
+            conns_map, wires_map = load_catalog_maps(db_file)
+            self.assertFalse(conns_map[c_plain].has_case)
+            self.assertTrue(conns_map[c_case].has_case)
+            self.assertFalse(wires_map[w_plain].has_shield)
+            self.assertTrue(wires_map[w_shld].has_shield)
+
+            # Plain bundle: NO hardcoded 's', NO 'SHLD', NO 'CASE'
+            b_plain = HarnessBundle(
+                harness=Harness(id=1, dwg_no="STD/PROD-1100", title="Plain", rev="A"),
+                endpoints=[
+                    HarnessEndpoint(id=1, harness_id=1, designator="X1", connector_id=c_plain, role=EndpointRole.SOURCE, sort_order=1),
+                    HarnessEndpoint(id=2, harness_id=1, designator="X2", connector_id=c_plain, role=EndpointRole.ENDPOINT, sort_order=2),
+                ],
+                cables=[HarnessCable(id=1, harness_id=1, cable_key="W1", wire_id=w_plain, length_m=0.5, sort_order=1)],
+                connections=[
+                    HarnessConnection(harness_id=1, seq=1, signal_name="SIG1", from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="1", to_endpoint="X2", to_pin="1"),
+                ],
+            )
+            self.assertEqual(pins_for_endpoint(b_plain, "X1", conns_map), ["1", "2"])
+            plain_cores = cores_for_cable(b_plain, "W1", wires_map)
+            self.assertEqual(plain_cores, ["1", "2", "RD", "BK"])
+            self.assertNotIn("s", plain_cores)
+            self.assertNotIn(SHIELD_CORE_LABEL, plain_cores)
+
+            # Using CASE on a connector without has_case fails validation
+            b_bad_case = HarnessBundle(
+                harness=b_plain.harness,
+                endpoints=b_plain.endpoints,
+                cables=b_plain.cables,
+                connections=[
+                    HarnessConnection(harness_id=1, seq=1, signal_name="CASE", from_endpoint="X1", from_pin=CASE_PIN_LABEL, cable_key="W1", cable_core="1", to_endpoint="X2", to_pin="1"),
+                ],
+            )
+            bad_issues = validate_harness_bundle(b_bad_case, conns_map, wires_map)
+            self.assertTrue(any(i.code == ValidationCode.PIN_OUT_OF_RANGE for i in bad_issues))
+
+            # Shielded bundle: exposes CASE on connectors & SHLD on wire, validates cleanly, renders in SVG/BOM/ATR
+            b_shld = HarnessBundle(
+                harness=Harness(id=2, dwg_no="STD/PROD-1101", title="Shielded", rev="A"),
+                endpoints=[
+                    HarnessEndpoint(id=1, harness_id=2, designator="X1", connector_id=c_case, role=EndpointRole.SOURCE, sort_order=1),
+                    HarnessEndpoint(id=2, harness_id=2, designator="X2", connector_id=c_case, role=EndpointRole.ENDPOINT, sort_order=2),
+                ],
+                cables=[HarnessCable(id=1, harness_id=2, cable_key="W1", wire_id=w_shld, length_m=0.5, sort_order=1)],
+                connections=[
+                    HarnessConnection(harness_id=2, seq=1, signal_name="SIG1", from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="1", to_endpoint="X2", to_pin="1"),
+                    HarnessConnection(harness_id=2, seq=2, signal_name="CASE", from_endpoint="X1", from_pin=CASE_PIN_LABEL, cable_key="W1", cable_core=SHIELD_CORE_LABEL, to_endpoint="X2", to_pin=CASE_PIN_LABEL),
+                ],
+            )
+            self.assertEqual(pins_for_endpoint(b_shld, "X1", conns_map), ["1", "2", CASE_PIN_LABEL])
+            shld_cores = cores_for_cable(b_shld, "W1", wires_map)
+            self.assertIn(SHIELD_CORE_LABEL, shld_cores)
+            self.assertNotIn("s", shld_cores)
+            self.assertEqual(validate_harness_bundle(b_shld, conns_map, wires_map), [])
+
+            svg_shld = render_harness_diagram_svg(b_shld, conns_map, wires_map)
+            self.assertIn(">CASE<", svg_shld)
+            self.assertIn(">SHLD<", svg_shld)
+
+            bom_shld = {b["ref"]: b for b in build_bom_rows(b_shld, conns_map, wires_map)}
+            self.assertIn("+ CASE", bom_shld["X1"]["spec"])
+            self.assertIn("+ SHLD", bom_shld["W1"]["spec"])
+
+            iso_shld = build_collapsed_isolation_rows(b_shld, conns_map, wires_map)
+            self.assertEqual(iso_shld[0]["isolation_check"], "ALL_OTHER_NETS+SHIELD")
+
+            # 3. Admin Catalog UI checkboxes in Tabs 3 & 4 create connectors/wires with has_case / has_shield
+            install_nicegui_stubs()
+            ui_mod = sys.modules["nicegui"].ui
+            created_inputs = []
+            created_checkboxes = []
+            orig_input = ui_mod.input
+            orig_checkbox = ui_mod.checkbox
+
+            def _cap_input(*a, **kw):
+                el = orig_input(*a, **kw)
+                created_inputs.append(el)
+                return el
+
+            def _cap_checkbox(*a, **kw):
+                el = orig_checkbox(*a, **kw)
+                created_checkboxes.append(el)
+                return el
+
+            import app as app_mod
+
+            ui_mod.input = _cap_input
+            ui_mod.checkbox = _cap_checkbox
+            try:
+                with mock.patch.object(app_mod, "DEFAULT_DB_PATH", db_file):
+                    ctrl = app_mod.main_page()
+                    case_chks = [c for c in created_checkboxes if getattr(c, "text", "") == "CASE / SHLD"]
+                    self.assertEqual(len(case_chks), 2)
+                    conn_case_chk, wire_shld_chk = case_chks[0], case_chks[1]
+
+                    # Create a new connector with CASE / SHLD checked
+                    ctrl.admin_tabs.start_new_connector()
+                    pn_inps = [i for i in created_inputs if getattr(i, "label", "") == "Part Number"]
+                    name_inps = [i for i in created_inputs if getattr(i, "label", "") == "Name"]
+                    pn_inps[0].value = "C-UI-CASE"
+                    name_inps[0].value = "UI Shielded Conn"
+                    conn_case_chk.value = True
+                    ctrl.admin_tabs.save_connector(as_new=True)
+
+                    # Create a new wire with CASE / SHLD checked
+                    ctrl.admin_tabs.start_new_wire()
+                    pn_inps[2].value = "W-UI-SHLD"
+                    name_inps[2].value = "UI Shielded Wire"
+                    wire_shld_chk.value = True
+                    ctrl.admin_tabs.save_wire(as_new=True)
+
+                    c_map2, w_map2 = load_catalog_maps(db_file)
+                    c_ui = next(c for c in c_map2.values() if c.part_number == "C-UI-CASE")
+                    w_ui = next(w for w in w_map2.values() if w.part_number == "W-UI-SHLD")
+                    self.assertTrue(c_ui.has_case)
+                    self.assertTrue(w_ui.has_shield)
+            finally:
+                ui_mod.input = orig_input
+                ui_mod.checkbox = orig_checkbox
+
+
+
+    def test_builder_hide_unconnected_pins_toggle_updates_draft_preview_and_saved_revision(self):
+        import sys
+        import types
+        from unittest import mock
+        from nicegui_stubs import install_nicegui_stubs
+
+        install_nicegui_stubs()
+        ui_mod = sys.modules["nicegui"].ui
+        created_switches = []
+        orig_switch = ui_mod.switch
+
+        def _cap_switch(*a, **kw):
+            el = orig_switch(*a, **kw)
+            created_switches.append(el)
+            return el
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = Path(tmp) / "builder_hide_nc.db"
+            res = bootstrap_all(db_file)
+            repo = HarnessRepository(db_file)
+            tpl3_id = int(res["templates"]["TPL/PROD-0003"])
+
+            import app as app_mod
+
+            ui_mod.switch = _cap_switch
+            try:
+                with mock.patch.object(app_mod, "DEFAULT_DB_PATH", db_file):
+                    ctrl = app_mod.main_page()
+                    hide_sw = next(s for s in created_switches if getattr(s, "text", "") == "Hide unconnected pins")
+                    self.assertFalse(hide_sw.value)
+
+                    self.assertTrue(ctrl.builder_tab.create_new_harness(template_id=tpl3_id))
+                    self.assertFalse(ctrl.state.draft_harness["hide_unconnected_pins"])
+
+                    # Toggle switch ON -> marks draft dirty and sets draft flag
+                    hide_sw.value = True
+                    for cb in hide_sw._change_cbs:
+                        cb(types.SimpleNamespace(value=True))
+                    self.assertTrue(ctrl.state.draft_harness["hide_unconnected_pins"])
+                    self.assertTrue(ctrl.state.draft_harness["dirty"])
+
+                    # Save as new drawing -> persists flag in SQLite
+                    new_hid = ctrl.builder_tab.save_builder_as_new_drawing()
+                    assert new_hid is not None
+                    saved = repo.load_bundle(int(new_hid))
+                    assert saved is not None
+                    self.assertTrue(saved.harness.hide_unconnected_pins)
+
+                    # Re-loading the saved drawing restores switch state and carries into next revision
+                    self.assertTrue(ctrl.builder_tab.load_harness_as_draft(int(new_hid)))
+                    self.assertTrue(hide_sw.value)
+                    rev_b_id = ctrl.builder_tab.commit_new_revision()
+                    assert rev_b_id is not None
+                    rev_b = repo.load_bundle(int(rev_b_id))
+                    assert rev_b is not None
+                    self.assertTrue(rev_b.harness.hide_unconnected_pins)
+            finally:
+                ui_mod.switch = orig_switch
 
 
 if __name__ == "__main__":

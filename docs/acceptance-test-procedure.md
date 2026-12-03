@@ -9,7 +9,7 @@ This procedure defines the bench verification steps for measuring conductor cont
 * **De-energize & isolate**: Ensure the harness assembly is disconnected from all power supplies, active controllers, CAN/serial transceivers, and equipment under test (EUT).
 * **Environmental baseline**: Perform measurements at ambient shop temperature (~20 °C) and record ambient temperature if temperature drift is significant (copper resistance increases by ~0.393%/°C above 20 °C).
 * **Test equipment**:
-  * **4-wire (Kelvin) low-resistance ohmmeter / DMM** with `≤ 0.1 mΩ` resolution for continuity resistance (`Meas R (Ω)`) and a calibrated low-voltage DMM range for inline/terminating resistor verification.
+  * **4-wire (Kelvin) low-resistance ohmmeter / DMM** with standard DMM resolution (`0.01 Ω` on continuity, `kΩ`/`MΩ` on resistor ranges) for continuity resistance (`Meas R (Ω)`) and a calibrated low-voltage DMM range for inline/terminating resistor verification.
   * **Insulation resistance tester (megohmmeter)** or high-impedance isolation meter (`Meas R_iso (MΩ)`) for collapsed-net 1-to-all-others isolation checks.
 * **Zero / lead compensation**: Short the 4-wire Kelvin test leads together at the probe tips and zero/null lead resistance before taking continuity readings.
 
@@ -33,15 +33,15 @@ For each active connection row in the acceptance form (`Seq`, `From`, `Cable Cor
 Multi-segment wires, daisy-chains, 1:1 connector loops, and DC-coupled resistive paths are collapsed via shared Union-Find (`build_electrical_nets` / `build_collapsed_isolation_rows`) into distinct electrical nets:
 
 * Loops that bridge wired conductors collapse into their parent net (preventing false short failures), while standalone connector loops form independent nets.
-* Nets joined by an intentional inline or terminating resistor (e.g., `CAN_H` and `CAN_L` bridged by a `120 Ω` terminator) are collapsed into a single isolation group annotated **`[DC-coupled via resistor]`**. **Never apply high-voltage insulation test probes across pins belonging to the same DC-coupled resistive net**, as doing so will both fail the `≥ 100 MΩ` check and risk damaging low-power resistors.
+* Nets joined by an intentional inline or terminating resistor (e.g., `CAN_H` and `CAN_L` bridged by a `120 Ω` terminator) are collapsed into a single isolation group annotated **`[DC-coupled via resistor]`**. **Never apply high-voltage insulation test probes across pins belonging to the same DC-coupled resistive net**, as doing so will both fail the `≥ 50 MΩ @ 50 V` check and risk damaging low-power resistors.
 
 Procedure:
 
 1. **Common bus setup**: Temporarily tie one representative contact from every collapsed electrical net (plus any cable shield/drain wire when `ALL_OTHER_NETS+SHIELD` is specified) together onto a common test bus.
 2. **Step through collapsed nets $k = 1 \dots N$**:
    * Disconnect only the probe contact for collapsed net $k$ (e.g., `X1:1` representing `X1:1, X2:1, X3:1`) from the common bus.
-   * Apply the isolation test voltage between the probe contact of net $k$ and the common bus holding all other nets. For low-voltage signal/control harnesses (e.g., 5 V–48 V DC / logic / CAN / serial), use a safe low-voltage/low-current setting (e.g., 50 V–100 V DC megohmmeter or DMM high-resistance range) so rated insulation and resistors are not stressed.
-   * Hold for ~1 s, record the reading in `Meas R_iso (MΩ)` against the `≥ 100 MΩ` threshold, then reconnect net $k$ to the common bus before testing $k + 1$.
+   * Apply the isolation test voltage between the probe contact of net $k$ and the common bus holding all other nets. For low-voltage signal/control harnesses (e.g., 5 V–48 V DC / logic / CAN / serial), use a safe low-voltage/low-current setting (default 50 V DC megohmmeter or DMM high-resistance range) so rated insulation and resistors are not stressed.
+   * Hold for ~1 s, record the reading in `Meas R_iso (MΩ)` against the `≥ 50 MΩ @ 50 V` threshold, then reconnect net $k$ to the common bus before testing $k + 1$.
 3. **Fault localization (only on failure)**: If a collapsed net fails the 1-to-all-others check, split the common bus in half (binary search) or probe individual neighbor pins to isolate the shorted conductor pair.
 
 ---

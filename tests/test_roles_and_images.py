@@ -73,9 +73,10 @@ class TestRolesAndHarnessImages(unittest.TestCase):
         )
         bundle = self.repo.load_bundle(self.hid_dwg)
         self.assertIsNotNone(bundle)
-        self.assertEqual(bundle.harness.image_blob, png_bytes)
-        self.assertEqual(bundle.harness.image_mime, "image/png")
-        self.assertEqual(bundle.harness.image_path, "bench_photo.png")
+        self.assertEqual(bundle.harness.image_count, 1)
+        self.assertEqual(bundle.images[0].image_blob, png_bytes)
+        self.assertEqual(bundle.images[0].image_mime, "image/png")
+        self.assertEqual(bundle.images[0].image_path, "bench_photo.png")
 
         # Committing a new revision through the Builder carries the reference photo forward
         e_ctrl, _tabs, _btns, _inps = self._render_page_for_role("editor")
@@ -85,7 +86,7 @@ class TestRolesAndHarnessImages(unittest.TestCase):
         self.assertIsNotNone(rev_b_id)
         rev_b_bundle = self.repo.load_bundle(int(rev_b_id))
         self.assertIsNotNone(rev_b_bundle)
-        self.assertEqual(rev_b_bundle.harness.image_blob, png_bytes)
+        self.assertEqual(rev_b_bundle.images[0].image_blob, png_bytes)
 
         conns, wires = load_catalog_maps(self.db_path)
         mfg_html = render_manufacturing_overview_html(bundle, conns, wires)
@@ -154,19 +155,28 @@ class TestRolesAndHarnessImages(unittest.TestCase):
         self.assertIsNotNone(self.repo.load_bundle(self.hid_dwg))
 
         e_ctrl, e_tabs, e_btns, _ = self._render_page_for_role("editor")
-        self.assertEqual(e_tabs, ["1. Harnesses", "2. Harness Builder"])
+        self.assertEqual(
+            e_tabs,
+            ["1. Harnesses", "2. Harness Builder", "3. Connectors", "4. Wires", "5. Signals"],
+        )
         self.assertIsNotNone(e_ctrl.builder_tab)
-        self.assertIsNone(e_ctrl.admin_tabs)
+        self.assertIsNotNone(e_ctrl.admin_tabs)
         self.assertIn("View Picture", e_btns)
         self.assertIn("Attach Image", e_btns)
+        self.assertIn("Create Connector", e_btns)
+        self.assertIn("Create Wire Spec", e_btns)
+        self.assertIn("Create Group", e_btns)
+        self.assertIn("Create Signal", e_btns)
         self.assertNotIn("Delete Drawing / Template", e_btns)
-        self.assertNotIn("Create Connector", e_btns)
-        self.assertNotIn("Save Group", e_btns)
+        self.assertNotIn("Delete", e_btns)
+        self.assertNotIn("Delete Group", e_btns)
+        self.assertNotIn("Delete Signal", e_btns)
+        self.assertNotIn("Edit in Builder", e_btns)
         self.assertFalse(e_ctrl.delete_harness_by_id(self.hid_dwg))
         self.assertIsNotNone(self.repo.load_bundle(self.hid_dwg))
 
         a_ctrl, a_tabs, a_btns, _ = self._render_page_for_role("admin")
-        self.assertEqual(len(a_tabs), 6)
+        self.assertEqual(len(a_tabs), 5)
         self.assertIsNotNone(a_ctrl.builder_tab)
         self.assertIsNotNone(a_ctrl.admin_tabs)
         self.assertIn("View Picture", a_btns)
@@ -201,11 +211,9 @@ class TestRolesAndHarnessImages(unittest.TestCase):
         )
         self.assertEqual(len(saved), 3)
 
-        # list_harnesses reports image_count == 3 and keeps primary image synced
+        # list_harnesses reports image_count == 3 directly from harness_images
         listed = next(h for h in self.repo.list_harnesses() if h.id == self.hid_dwg)
         self.assertEqual(listed.image_count, 3)
-        self.assertEqual(listed.image_blob, png_1)
-        self.assertEqual(listed.image_path, "overview.png")
 
         bundle = self.repo.load_bundle(self.hid_dwg)
         assert bundle is not None
@@ -360,6 +368,100 @@ class TestRolesAndHarnessImages(unittest.TestCase):
             with self.assertLogs("harness_studio", level=logging.INFO) as cm:
                 self.assertTrue(ctrl.delete_harness_by_id(self.hid_tpl))
             self.assertTrue(any("harness.deleted" in line for line in cm.output))
+
+
+    def test_editor_is_add_only_while_admin_can_update_and_delete(self) -> None:
+        import asyncio
+        import types
+        from studio.catalog import (
+            add_signal_to_group,
+            catalog_connection,
+            load_signal_definitions,
+            load_signal_groups,
+            upsert_connector,
+            upsert_signal_group,
+            upsert_wire,
+        )
+
+        # Seed existing connector, wire, group, signal, and harness image
+        with catalog_connection(self.db_path) as conn:
+            cid = upsert_connector(conn, "CONN-EX-1", "Existing Conn", "Header", "male", ["1", "2"])
+            wid = upsert_wire(conn, "WIRE-EX-1", "Existing Wire", "0.25 mm2", "Single", ["RD"])
+        gid = upsert_signal_group(self.db_path, "Existing Group", max_current_a=10.0)
+        add_signal_to_group(self.db_path, gid, "SIG_EX", typical_current_a=1.0)
+
+        png_1 = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        png_2 = png_1 + b"\x00"
+        self.repo.replace_harness_images(
+            self.hid_dwg,
+            [HarnessImage(self.hid_dwg, png_1, "image/png", "orig.png", caption="Original")],
+        )
+
+        # Catalog backend allow_update=False blocks updates on existing PN/group/signal
+        with catalog_connection(self.db_path) as conn:
+            with self.assertRaises(ValueError):
+                upsert_connector(conn, "CONN-EX-1", "Hack", "Header", "male", ["1", "2"], allow_update=False)
+            with self.assertRaises(ValueError):
+                upsert_connector(conn, "CONN-NEW-1", "Hack", "Header", "male", ["1", "2"], connector_id=cid, allow_update=False)
+            with self.assertRaises(ValueError):
+                upsert_wire(conn, "WIRE-EX-1", "Hack", "0.5 mm2", "Single", ["BK"], allow_update=False)
+            with self.assertRaises(ValueError):
+                upsert_wire(conn, "WIRE-NEW-1", "Hack", "0.5 mm2", "Single", ["BK"], wire_id=wid, allow_update=False)
+
+        with self.assertRaises(ValueError):
+            upsert_signal_group(self.db_path, "Existing Group", max_current_a=20.0, allow_update=False)
+        with self.assertRaises(ValueError):
+            upsert_signal_group(self.db_path, "Renamed", max_current_a=20.0, group_id=gid, allow_update=False)
+        with self.assertRaises(ValueError):
+            add_signal_to_group(self.db_path, gid, "SIG_EX", typical_current_a=2.0, allow_update=False)
+
+        # Editor CAN add a brand-new group, brand-new multi-group signal, and append a new harness image
+        gid2 = upsert_signal_group(self.db_path, "Editor Added Group", max_current_a=15.0, allow_update=False)
+        add_signal_to_group(self.db_path, None, "SIG_MULTI", typical_current_a=2.0, group_ids=[gid, gid2], allow_update=False)
+        sigs = {s["signal_name"]: s for s in load_signal_definitions(self.db_path)}
+        self.assertEqual(sigs["SIG_MULTI"]["group_names"], ["Existing Group", "Editor Added Group"])
+
+        # In Editor UI, image modal shows no Remove All and preserves existing image while appending new upload
+        app_mod = self.app_mod
+        app_mod._APP_ROLE_CLI = "editor"
+        os.environ[app_mod.APP_ROLE_ENV] = "editor"
+        uploaded_cbs = []
+        created_btns = []
+        orig_upload = app_mod.ui.upload
+        orig_btn = app_mod.ui.button
+
+        def _cap_upload(*a, **kw):
+            if "on_upload" in kw:
+                uploaded_cbs.append(kw["on_upload"])
+            return orig_upload(*a, **kw)
+
+        def _cap_btn(*a, **kw):
+            el = orig_btn(*a, **kw)
+            created_btns.append(el)
+            return el
+
+        with (
+            patch.object(app_mod, "DEFAULT_DB_PATH", self.db_path),
+            patch.object(app_mod.ui, "upload", side_effect=_cap_upload),
+            patch.object(app_mod.ui, "button", side_effect=_cap_btn),
+        ):
+            ctrl = app_mod.main_page()
+            uploaded_cbs.clear()
+            created_btns.clear()
+            ctrl.harnesses_tab.open_image_attach_modal(self.hid_dwg)
+            self.assertNotIn("Remove All", [b.text for b in created_btns if not b.deleted])
+            asyncio.run(uploaded_cbs[0](types.SimpleNamespace(name="added_by_editor.png", type="image/png", content=png_2)))
+            save_btn = next(b for b in created_btns if b.text == "Save Images" and not b.deleted)
+            save_btn.click()
+
+            b_after = self.repo.load_bundle(self.hid_dwg)
+            assert b_after is not None
+            self.assertEqual([i.image_path for i in b_after.images], ["orig.png", "added_by_editor.png"])
+            self.assertEqual(b_after.images[0].caption, "Original")
+
+            self.assertEqual(len(load_signal_groups(self.db_path)), 2)
 
 
 if __name__ == "__main__":

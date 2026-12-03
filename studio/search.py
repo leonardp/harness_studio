@@ -430,7 +430,7 @@ def filter_harnesses_by_pin_spec(
     if not expected_pairs and not expected_loops:
         return [], "Provide at least one pin pair or connector loop (e.g. 1:1, 1:2,4, or L:4:6)."
 
-    hids = [int(hid) for h in harnesses if (hid := getattr(h, "id", None)) is not None]
+    hids = [int(h.id) for h in harnesses if h.id is not None]
     views_by_hid = _load_connector_views_by_harness(
         repo,
         harness_ids=hids,
@@ -439,7 +439,7 @@ def filter_harnesses_by_pin_spec(
 
     matched: list[Any] = []
     for h in harnesses:
-        hid = getattr(h, "id", None)
+        hid = h.id
         if hid is None:
             continue
         ep_views = views_by_hid.get(int(hid), {})
