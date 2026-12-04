@@ -21,7 +21,6 @@ class PinPairSearchRequest:
 
     pairs: list[tuple[str, str]] = field(default_factory=list)
     loops: list[tuple[str, str]] = field(default_factory=list)
-    include_inactive: bool = False
     exact: bool = False
 
 
@@ -105,7 +104,6 @@ def _load_connector_views_by_harness(
     repo: HarnessRepository,
     *,
     harness_ids: list[int] | None = None,
-    include_inactive: bool = False,
 ) -> dict[int, dict[str, tuple[set[tuple[str, str]], set[tuple[str, str]]]]]:
     """Load per-connector (directed_pairs, intra_loops) views via a single SQL query + Union-Find.
 
@@ -116,10 +114,11 @@ def _load_connector_views_by_harness(
     edges_by_hid: dict[int, list[tuple[tuple[str, str], tuple[str, str] | None]]] = {}
 
     conn_params: list[Any] = []
-    # Continuity-only search: ignore resistive wire/loop paths so resistors never match dead-short continuity
-    conn_clauses: list[str] = ["(resistor_ohm IS NULL OR resistor_ohm <= 0)"]
-    if not include_inactive:
-        conn_clauses.append("COALESCE(is_active, 1) != 0")
+    # Continuity-only search: ignore inactive rows and resistive wire/loop paths
+    conn_clauses: list[str] = [
+        "(resistor_ohm IS NULL OR resistor_ohm <= 0)",
+        "COALESCE(is_active, 1) != 0",
+    ]
 
     if harness_ids is not None:
         clean_ids = [int(h) for h in harness_ids]
@@ -355,7 +354,6 @@ def find_compatible_harnesses_by_pairs(
     views_by_hid = _load_connector_views_by_harness(
         repo,
         harness_ids=[int(h.id) for h in harnesses if h.id is not None],
-        include_inactive=request.include_inactive,
     )
 
     matches: list[CompatibleHarnessMatch] = []
@@ -395,7 +393,6 @@ def filter_harnesses_by_pin_spec(
     *,
     pins_raw: str | dict[str, Any] | list[Any] | None = None,
     loops_raw: str | dict[str, Any] | list[Any] | None = None,
-    include_inactive: bool = False,
     exact: bool = False,
 ) -> tuple[list[Any], str | None]:
     """Filter harnesses where at least one connector's perspective satisfies pairs and loops."""
@@ -436,7 +433,6 @@ def filter_harnesses_by_pin_spec(
     views_by_hid = _load_connector_views_by_harness(
         repo,
         harness_ids=hids,
-        include_inactive=include_inactive,
     )
 
     matched: list[Any] = []
@@ -453,7 +449,6 @@ def filter_harnesses_by_pin_spec(
 def search_compatible_harnesses_payload(repo: HarnessRepository, payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("JSON object body is required.")
-    include_inactive = bool(payload.get("include_inactive", False))
     exact = bool(payload.get("exact", False))
 
     pairs: list[tuple[str, str]] = []
@@ -471,7 +466,7 @@ def search_compatible_harnesses_payload(repo: HarnessRepository, payload: dict[s
 
     found = find_compatible_harnesses_by_pairs(
         repo,
-        PinPairSearchRequest(pairs=pairs, loops=loops, include_inactive=include_inactive, exact=exact),
+        PinPairSearchRequest(pairs=pairs, loops=loops, exact=exact),
     )
     return {
         "pairs": [[a, b] for a, b in sorted(set(pairs))],
@@ -503,8 +498,6 @@ def build_pin_pair_graph_svg(
     pin_links: dict[str, Any] | Sequence[tuple[str, str]],
     *,
     loops: Sequence[tuple[str, str]] | None = None,
-    left_label: str = "Pin A",
-    right_label: str = "Pin B",
 ) -> str:
     """Render a compact designator-agnostic SVG graph supporting 1-to-N fan-out and side loop arcs."""
     pairs: list[tuple[str, str]] = []
@@ -550,9 +543,9 @@ def build_pin_pair_graph_svg(
     parts = [
         f'<svg viewBox="0 0 {width} {height}" class="w-full max-w-xl h-auto bg-slate-50 rounded border border-slate-200">',
         f'<rect x="{left_box_x}" y="10" width="112" height="{height - 20}" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>',
-        f'<text x="{left_box_x + 56}" y="26" text-anchor="middle" font-family="monospace" font-size="11" font-weight="bold" fill="#0f172a">{_html.escape(left_label)}</text>',
+        f'<text x="{left_box_x + 56}" y="26" text-anchor="middle" font-family="monospace" font-size="11" font-weight="bold" fill="#0f172a">Pin A</text>',
         f'<rect x="{right_box_x}" y="10" width="112" height="{height - 20}" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>',
-        f'<text x="{right_box_x + 56}" y="26" text-anchor="middle" font-family="monospace" font-size="11" font-weight="bold" fill="#0f172a">{_html.escape(right_label)}</text>',
+        f'<text x="{right_box_x + 56}" y="26" text-anchor="middle" font-family="monospace" font-size="11" font-weight="bold" fill="#0f172a">Pin B</text>',
     ]
 
     # Track fan-out counts per source pin so 1-to-N edge labels stagger cleanly

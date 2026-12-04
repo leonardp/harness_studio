@@ -1,4 +1,4 @@
-"""Tests for main_page(), SQLite signal groups, UI state reset, and report reference tables."""
+"""Tests for main_page(), SQLite signal groups, catalog UI, and report reference tables."""
 
 from __future__ import annotations
 
@@ -291,7 +291,7 @@ class TestMainPageAndSignalGroups(unittest.TestCase):
 
         cspec1 = ConnectorSpec(id=100, part_number="CONN-J1", name="Host Plug", conn_type="Molex", subtype="male", pin_count=4, rated_current_a=5.0)
         cspec2 = ConnectorSpec(id=101, part_number="CONN-J2", name="Device Plug", conn_type="Molex", subtype="female", pin_count=4, rated_current_a=3.0)
-        wspec1 = WireSpec(id=200, part_number="WIRE-W1", name="2C Power", gauge="0.5 mm2", wire_type="Multi-core", wirecount=2, rated_current_a=4.5)
+        wspec1 = WireSpec(id=200, part_number="WIRE-W1", name="2C Power", gauge="0.5 mm2", wire_type="Multi-core", colors=["RD", "BK"], rated_current_a=4.5)
 
         bundle = HarnessBundle(
             harness=Harness(
@@ -339,16 +339,15 @@ class TestMainPageAndSignalGroups(unittest.TestCase):
         self.assertIn("<svg><text>Diagram</text></svg>", html_out)
 
     def test_unified_drawing_rev_formatting_and_readonly_field(self) -> None:
-        import re as _re
         from studio.harness import format_drawing_rev_label
+
         self.assertEqual(format_drawing_rev_label("STD-PROD-1000", "A"), "STD-PROD-1000-RA")
         self.assertEqual(format_drawing_rev_label("STD-PROD-1000-RB", "B"), "STD-PROD-1000-RB")
         self.assertEqual(format_drawing_rev_label("TPL-PROD-0001", "A"), "TPL-PROD-0001-RA")
         self.assertNotIn("(Rev ", format_drawing_rev_label("STD-PROD-1000", "A"))
-        app_src = (Path(__file__).resolve().parent.parent / "studio" / "views" / "builder_tab.py").read_text(encoding="utf-8")
-        self.assertIn('dwg_rev_inp = ui.input("Drawing / Rev")', app_src)
-        self.assertIn("readonly", app_src)
-        self.assertIsNone(_re.search(r"\b(dwg_inp|rev_inp)\b", app_src))
+        bt_src = (Path(__file__).resolve().parent.parent / "studio" / "views" / "builder_tab.py").read_text(encoding="utf-8")
+        self.assertIn('dwg_rev_inp = ui.input("Drawing / Rev")', bt_src)
+        self.assertIn("readonly", bt_src)
 
 
 

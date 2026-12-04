@@ -20,6 +20,7 @@ from studio.harness import (
     HarnessRepository,
     ValidationSeverity,
     default_length_tolerance_m,
+    extract_drawing_seq,
     format_drawing_rev_label,
     normalize_alpha_revision,
     strip_revision_suffix,
@@ -704,9 +705,9 @@ def build_builder_tab(
         cur_rev = str(state.rev or "").strip()
         next_d = rebuild_dwg_with_type_stage(repo, cur_dwg, chosen_t, chosen_s)
         # Keep alphabetic revision when preserving sequence number; reset to 'A' when crossing into a fresh number
-        m_old = re.search(r"-(\d+)(?:-R[A-Za-z0-9]+(?:-\d+)?)?$", cur_dwg)
-        m_new = re.search(r"-(\d+)(?:-R[A-Za-z0-9]+(?:-\d+)?)?$", next_d)
-        same_seq = bool(m_old and m_new and int(m_old.group(1)) == int(m_new.group(1)))
+        old_seq = extract_drawing_seq(cur_dwg)
+        new_seq = extract_drawing_seq(next_d)
+        same_seq = bool(old_seq and new_seq and old_seq[0] == new_seq[0])
         next_r = normalize_alpha_revision(cur_rev) if same_seq else "A"
         _set_builder_dwg_rev(next_d, next_r)
         if isinstance(state.draft_harness, dict):

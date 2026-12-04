@@ -75,7 +75,7 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
 
     def test_collapsed_net_isolation_rows_deduplicate_daisy_chains(self) -> None:
         c1 = ConnectorSpec(id=1, name="KK254", conn_type="Molex KK 254", subtype="female", pin_count=2, rated_current_a=3.0)
-        w1 = WireSpec(id=1, name="2x0.25", wirecount=2, gauge="0.25 mm2", colors=["BK", "RD"])
+        w1 = WireSpec(id=1, name="2x0.25", gauge="0.25 mm2", colors=["BK", "RD"])
         bundle = HarnessBundle(
             harness=Harness(id=1, dwg_no="DWG-ISO-1", title="Daisy Chain", rev="A", length_m=0.5),
             endpoints=[
@@ -110,7 +110,7 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
 
         c1 = ConnectorSpec(id=1, name="Conn1", conn_type="Molex", subtype="KK", pin_count=2, pins=["1", "2"])
         c2 = ConnectorSpec(id=2, name="Conn2", conn_type="Molex", subtype="KK", pin_count=2, pins=["1", "2"])
-        w1 = WireSpec(id=1, name="Wire1", gauge="22 AWG", wire_type="Multi-core", wirecount=2, colors=["RD", "BK"])
+        w1 = WireSpec(id=1, name="Wire1", gauge="22 AWG", wire_type="Multi-core", colors=["RD", "BK"])
         bundle = HarnessBundle(
             harness=Harness(id=10, dwg_no="DWG-1010", rev="A", title="Signal Norm Test", length_m=0.5),
             endpoints=[
@@ -403,7 +403,7 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
         self.assertEqual(format_dmm_resistance(1_050_000.0), "1.05 MΩ")
 
         c1 = ConnectorSpec(id=1, name="4P", conn_type="Header", subtype="female", pin_count=4, rated_current_a=3.0)
-        w1 = WireSpec(id=1, name="4x0.25", wirecount=4, gauge="0.25 mm2", colors=["BK", "RD", "YE", "BU"])
+        w1 = WireSpec(id=1, name="4x0.25", gauge="0.25 mm2", colors=["BK", "RD", "YE", "BU"])
         bundle = HarnessBundle(
             harness=Harness(id=1, dwg_no="STD-PROD-1060", title="DMM Test", rev="A", length_m=0.5),
             endpoints=[

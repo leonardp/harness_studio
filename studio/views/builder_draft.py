@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from studio.harness import (
@@ -16,6 +15,7 @@ from studio.harness import (
     HarnessPinLabel,
     HarnessRepository,
     default_length_tolerance_m,
+    extract_drawing_seq,
     format_type_stage_drawing_number,
     normalize_alpha_revision,
     normalize_signal_label,
@@ -46,15 +46,15 @@ def rebuild_dwg_with_type_stage(
 ) -> str:
     norm_t = normalize_cat_l1(cat_l1_val)
     norm_s = normalize_cat_l2(cat_l2_val)
-    m = re.search(r"-(\d+)(?:-R([A-Za-z0-9]+)(?:-\d+)?)?$", str(cur_dwg or "").strip())
-    if m:
-        seq_num = int(m.group(1))
+    parsed = extract_drawing_seq(cur_dwg)
+    if parsed is not None:
+        seq_num, raw_rev = parsed
         if norm_t == "Template" and not (1 <= seq_num < 1000):
             return next_dwg_for_type(repo, norm_t, norm_s)
         if norm_t != "Template" and seq_num < 1000:
             return next_dwg_for_type(repo, norm_t, norm_s)
         base = format_type_stage_drawing_number(norm_t, norm_s, seq_num, width=4)
-        rev_tok = normalize_alpha_revision(m.group(2), default="") if m.group(2) else ""
+        rev_tok = normalize_alpha_revision(raw_rev, default="") if raw_rev else ""
         return f"{base}-R{rev_tok}" if rev_tok else base
     return next_dwg_for_type(repo, norm_t, norm_s)
 
@@ -456,8 +456,6 @@ def compatible_signal_choices(
     max_allowed_a: float,
     current_value: str = "",
     group_filter: str = "All",
-    *,
-    include_groups: bool = True,
 ) -> dict[str, str]:
     chosen_grp = str(group_filter or "All")
     compatible_groups = [
@@ -469,7 +467,7 @@ def compatible_signal_choices(
     for g in compatible_groups:
         gname_s = str(g["name"])
         gmax_s = float(g.get("max_current_a", 50.0))
-        if include_groups and (gmax_s <= max_allowed_a + 1e-6 or chosen_grp != "All"):
+        if gmax_s <= max_allowed_a + 1e-6 or chosen_grp != "All":
             choices[gname_s] = f"{gname_s} (Group, ≤{gmax_s:g}A)"
         for s_item in g.get("signals", []):
             sname_s = str(s_item["signal_name"])

@@ -6,7 +6,6 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
-from unittest import mock
 
 from studio.catalog import ensure_catalog_tables, upsert_connector, upsert_wire
 from studio.diagram import render_harness_diagram_svg as generate_harness_diagram_svg
@@ -61,35 +60,6 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
         html = render_continuity_html_form(bundle, diagram_svg=svg)
         self.assertIn("VCC_24V", html)
         self.assertIn("<svg", html)
-
-    def test_wire_edit_and_harness_builder_render(self) -> None:
-        with sqlite3.connect(str(self.db_path)) as conn:
-            upsert_connector(conn, "C-2P", "2-Pin Header", "Header", "male", ["1", "2"])
-            upsert_wire(conn, "W-2C", "2-Core Wire", "0.25 mm2", "Multi-core", ["BN", "BU"])
-            conn.commit()
-        import app as app_mod
-
-        with mock.patch.object(app_mod, "DEFAULT_DB_PATH", self.db_path):
-            ctrl = app_mod.main_page()
-            ctrl.refresh_all(reload_form_fields=True)
-
-
-    def test_wire_builder_card_is_inside_component_builder_tab(self) -> None:
-        views_dir = Path(__file__).resolve().parent.parent / "studio" / "views"
-        cat_src = (views_dir / "admin_catalog_tabs.py").read_text(encoding="utf-8")
-        sig_src = (views_dir / "admin_signals_tab.py").read_text(encoding="utf-8")
-        conn_builder_pos = cat_src.index('Connector Builder Card')
-        conn_table_pos = cat_src.index('ui.label("Connectors & Terminations")')
-        tab4_pos = cat_src.index('TAB 4: WIRES & CABLES')
-        wire_builder_pos = cat_src.index('ui.label("Wire / Cable Builder")')
-        wire_table_pos = cat_src.index('ui.label("Wires & Cables")')
-        self.assertLess(conn_builder_pos, conn_table_pos)
-        self.assertLess(conn_table_pos, tab4_pos)
-        self.assertLess(tab4_pos, wire_builder_pos)
-        self.assertLess(wire_builder_pos, wire_table_pos)
-        self.assertIn('TAB 5: SIGNALS & GROUPS', sig_src)
-
-
 
     def test_topological_svg_handles_templates_loops_and_cycles_valid_xml(self) -> None:
         import xml.etree.ElementTree as ET

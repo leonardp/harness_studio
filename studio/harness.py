@@ -79,7 +79,6 @@ class WireSpec:
     name: str
     gauge: str
     colors: list[str] = field(default_factory=list)
-    wirecount: int | None = None
     wire_type: str = ""
     part_number: str = ""
     alt_part_numbers: list[str] = field(default_factory=list)
@@ -91,10 +90,8 @@ class WireSpec:
 
     @property
     def core_count(self) -> int:
-        """Return conductor count derived from colors or explicit wirecount."""
-        if self.colors:
-            return len(self.colors)
-        return max(1, int(self.wirecount or 1))
+        """Return conductor count derived from wire color definitions."""
+        return max(1, len(self.colors))
 
 
 
@@ -273,7 +270,16 @@ def stage_code_for_cat_l2(cat_l2: str | None) -> str:
     return STAGE_DWG_MAP.get(key, "PROD")
 
 
-_REV_SUFFIX_RE = r"(?:-R[A-Za-z0-9]+(?:-\d+)?)+$"
+_REV_SUFFIX_RE = r"(?:-R[A-Za-z0-9]+)+$"
+_DWG_SEQ_RE = re.compile(r"-(\d+)(?:-R([A-Za-z0-9]+))?$")
+
+
+def extract_drawing_seq(dwg_no: str | None) -> tuple[int, str] | None:
+    """Extract (sequence_number, optional_rev_token) from a canonical drawing number."""
+    m = _DWG_SEQ_RE.search(str(dwg_no or "").strip())
+    if not m:
+        return None
+    return int(m.group(1)), str(m.group(2) or "")
 
 
 def strip_revision_suffix(dwg_no: str | None) -> str:
@@ -295,7 +301,7 @@ def format_drawing_rev_label(dwg_no: str | None, rev: str | None) -> str:
         return f"R{r}" if r else ""
     if not r:
         return d
-    if re.search(rf"-R{re.escape(r)}(?:-\d+)?$", d):
+    if d.endswith(f"-R{r}"):
         return d
     return f"{d}-R{r}"
 
@@ -342,7 +348,7 @@ _ALPHA_REV_RE = re.compile(r"^[A-Z]+$")
 
 
 def normalize_alpha_revision(rev: str | None, *, default: str = "A") -> str:
-    """Normalize a revision label to uppercase alphabetic (e.g. 'a' -> 'A', legacy 'T0'/'1' -> 'A')."""
+    """Normalize a revision label to uppercase alphabetic (e.g. 'a' -> 'A', non-alpha -> default)."""
     s = str(rev or "").strip().upper()
     if _ALPHA_REV_RE.match(s):
         return s
@@ -693,17 +699,12 @@ def collapse_pin_graph(
     return [comp_nodes[r] for r in comp_order]
 
 
-def build_electrical_nets(
-    bundle: HarnessBundle,
-    *,
-    include_inactive: bool = False,
-    include_resistors: bool = True,
-) -> list[ElectricalNet]:
-    """Build connected electrical nets across active connections (wires, loops, and optionally resistors)."""
+def build_electrical_nets(bundle: HarnessBundle) -> list[ElectricalNet]:
+    """Build DC-coupled electrical nets across all active connections (wires, loops, and resistors)."""
     active_conns = [
         r
         for r in sorted(bundle.connections, key=lambda x: (x.seq, x.id or 0))
-        if (include_inactive or r.is_active) and (include_resistors or not r.has_resistor)
+        if r.is_active
     ]
 
     edges: list[tuple[tuple[str, str], tuple[str, str] | None]] = []
@@ -965,14 +966,13 @@ class HarnessRepository:
             is_tpl = str(r["cat_l1"] or "").strip().lower() == "template" or dwg.upper().startswith("TPL-")
             if is_tpl != templates_only:
                 continue
-            m = re.search(r"-(\d+)(?:-R[A-Za-z0-9]+(?:-\d+)?)?$", dwg)
-            if m:
-                nums.append(int(m.group(1)))
+            parsed = extract_drawing_seq(dwg)
+            if parsed is not None:
+                nums.append(parsed[0])
         return nums
 
     def next_drawing_number(
         self,
-        prefix: str | None = None,
         width: int = 4,
         *,
         cat_l1: str = "Standard",
@@ -980,14 +980,11 @@ class HarnessRepository:
     ) -> str:
         """Compute the next auto-incrementing standard/custom drawing number (>= 1000; numbers < 1000 are templates)."""
         nums = self._collect_drawing_numbers(templates_only=False)
-        next_n = max(nums, default=999) + 1 if max(nums, default=999) >= 999 else 1000
-        if prefix:
-            return f"{prefix}{next_n:0{width}d}"
+        next_n = max(max(nums, default=999), 999) + 1
         return format_type_stage_drawing_number(cat_l1, cat_l2, next_n, width=width)
 
     def next_template_drawing_number(
         self,
-        prefix: str | None = None,
         width: int = 4,
         *,
         cat_l2: str = "Prod",
@@ -996,8 +993,6 @@ class HarnessRepository:
         used_nums = {n for n in self._collect_drawing_numbers(templates_only=True) if 1 <= n < 1000}
         for candidate in range(1, 1000):
             if candidate not in used_nums:
-                if prefix:
-                    return f"{prefix}{candidate:0{width}d}"
                 return format_type_stage_drawing_number("Template", cat_l2, candidate, width=width)
         raise ValueError("Exhausted template drawing numbers (< 1000)")
 

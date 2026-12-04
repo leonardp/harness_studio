@@ -27,10 +27,10 @@ class TestRolesAndHarnessImages(unittest.TestCase):
         ensure_catalog_tables(self.db_path)
         self.repo = HarnessRepository(self.db_path)
         self.hid_dwg = self.repo.upsert_harness(
-            Harness(dwg_no="STD-P-1001", title="Main Sensor Harness", rev="A", cat_l1="Standard", cat_l2="Prod")
+            Harness(dwg_no="STD-PROD-1001", title="Main Sensor Harness", rev="A", cat_l1="Standard", cat_l2="Prod")
         )
         self.hid_tpl = self.repo.upsert_harness(
-            Harness(dwg_no="TPL-P-0001", title="Base Template", rev="1", cat_l1="Template", cat_l2="Prod")
+            Harness(dwg_no="TPL-PROD-0001", title="Base Template", rev="A", cat_l1="Template", cat_l2="Prod")
         )
 
     def tearDown(self) -> None:
@@ -233,12 +233,12 @@ class TestRolesAndHarnessImages(unittest.TestCase):
         _zname, zbytes = build_harness_artifact_zip_bytes(bundle, conns, wires)
         with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
             names = sorted(zf.namelist())
-            self.assertIn("STD-P-1001_A_photo_01.png", names)
-            self.assertIn("STD-P-1001_A_photo_02.png", names)
-            self.assertIn("STD-P-1001_A_photo_03.svg", names)
-            self.assertEqual(zf.read("STD-P-1001_A_photo_01.png"), png_1)
-            self.assertEqual(zf.read("STD-P-1001_A_photo_02.png"), png_2)
-            self.assertEqual(zf.read("STD-P-1001_A_photo_03.svg"), svg_3)
+            self.assertIn("STD-PROD-1001_A_photo_01.png", names)
+            self.assertIn("STD-PROD-1001_A_photo_02.png", names)
+            self.assertIn("STD-PROD-1001_A_photo_03.svg", names)
+            self.assertEqual(zf.read("STD-PROD-1001_A_photo_01.png"), png_1)
+            self.assertEqual(zf.read("STD-PROD-1001_A_photo_02.png"), png_2)
+            self.assertEqual(zf.read("STD-PROD-1001_A_photo_03.svg"), svg_3)
 
         # Committing a new revision through Builder carries ALL 3 images and captions forward
         e_ctrl, _tabs, _btns, _inps = self._render_page_for_role("editor")

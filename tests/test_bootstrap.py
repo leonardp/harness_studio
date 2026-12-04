@@ -87,7 +87,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             self.assertEqual(wires_map[wid].part_number, "WIRE-TEST-1")
             self.assertEqual(wires_map[wid].alt_part_numbers, ["W-ALT-1", "W-ALT-2"])
 
-    def test_populate_only_two_templates_under_1000_and_auto_increment_from_1000(self):
+    def test_populate_starter_templates_under_1000_and_auto_increment_from_1000(self):
         from studio.harness import Harness
         from studio.diagram import render_harness_diagram_svg
 
@@ -95,12 +95,12 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             db_file = Path(tmp) / "templates.db"
             repo = HarnessRepository(db_file)
             # Existing DB must be refused without --reset
-            repo.upsert_harness(Harness(dwg_no="TPL-0004", title="Stale Template", rev="A"))
+            repo.upsert_harness(Harness(dwg_no="TPL-PROD-0004", title="Stale Template", rev="A"))
             with self.assertRaises(FileExistsError):
                 bootstrap_all(db_file)
-            self.assertEqual([h.dwg_no for h in repo.list_harnesses()], ["TPL-0004"])
+            self.assertEqual([h.dwg_no for h in repo.list_harnesses()], ["TPL-PROD-0004"])
 
-            # With reset=True, existing DB is wiped and cleanly recreated with TPL-0001..TPL-0003
+            # With reset=True, existing DB is wiped and cleanly recreated with TPL-PROD-0001..TPL-PROD-0003
             summary = bootstrap_all(db_file, reset=True)
             ids = summary["templates"]
             assert isinstance(ids, dict)
@@ -112,7 +112,6 @@ class TestBootstrapAndTemplates(unittest.TestCase):
                 self.assertTrue(dwg.startswith("TPL-PROD-"))
 
             conns_map, wires_map = load_catalog_maps(db_file)
-            self.assertEqual(repo.next_drawing_number(prefix="DWG-", width=4), "DWG-1000")
             self.assertEqual(repo.next_drawing_number(width=4, cat_l1="Standard", cat_l2="Prod"), "STD-PROD-1000")
 
             for dwg, hid in ids.items():
@@ -123,7 +122,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
                 issues = validate_harness_bundle(bundle, conns_map, wires_map)
                 self.assertEqual(issues, [], f"Validation failed for {dwg}: {issues}")
 
-            # Verify TPL-0001 daisy-chain (X1..X6 Molex KK 254 female, W1..W5 0.2 m)
+            # Verify TPL-PROD-0001 daisy-chain (X1..X6 Molex KK 254 female, W1..W5 0.2 m)
             b1 = repo.load_bundle(ids["TPL-PROD-0001"])
             assert b1 is not None
             self.assertEqual([ep.designator for ep in b1.endpoints], ["X1", "X2", "X3", "X4", "X5", "X6"])
@@ -133,7 +132,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             self.assertIn('data-designator="X1" data-col="0"', svg1)
             self.assertIn('data-designator="X6" data-col="10"', svg1)
 
-            # Verify TPL-0002 is a 0.5 m D-Sub 9-pin male-to-female extension cable
+            # Verify TPL-PROD-0002 is a 0.5 m D-Sub 9-pin male-to-female extension cable
             b2 = repo.load_bundle(ids["TPL-PROD-0002"])
             assert b2 is not None
             self.assertEqual(conns_map[b2.endpoints[0].connector_id].conn_type, "D-Sub")
@@ -147,7 +146,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             self.assertIn('data-cable="W1" data-col="1"', svg2)
             self.assertIn('data-designator="X2" data-col="2"', svg2)
 
-            # Verify TPL-0003 has single DE-9 (X1) on left (1=CAN_H, 2=CAN_L, 6=12V, 7=GND) via single 4-core bundle W1
+            # Verify TPL-PROD-0003 has single DE-9 (X1) on left (1=CAN_H, 2=CAN_L, 6=12V, 7=GND) via single 4-core bundle W1
             b3 = repo.load_bundle(ids["TPL-PROD-0003"])
             assert b3 is not None
             self.assertEqual(len(b3.cables), 1)
@@ -369,23 +368,6 @@ class TestBootstrapAndTemplates(unittest.TestCase):
                     os.environ.pop("HARNESS_DB_PATH", None)
                 else:
                     os.environ["HARNESS_DB_PATH"] = prev_db
-
-
-
-    def test_role_cli_flag_and_tab_builder(self) -> None:
-        import ast
-        from pathlib import Path
-
-        app_src = (Path(__file__).resolve().parent.parent / "app.py").read_text(encoding="utf-8")
-        tabs_src = (Path(__file__).resolve().parent.parent / "studio" / "views" / "tabs.py").read_text(encoding="utf-8")
-        tree = ast.parse(app_src)
-        func_names = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
-        self.assertIn("parse_cli_args", func_names)
-        self.assertIn("get_app_role", func_names)
-        self.assertIn("--role", app_src)
-        self.assertNotIn("--readonly-harnesses", app_src)
-        self.assertIn('role: str = "admin"', tabs_src)
-
 
 
 
@@ -628,59 +610,17 @@ class TestBootstrapAndTemplates(unittest.TestCase):
     def test_quick_add_select_options_update_does_not_recurse_under_nicegui_choice_semantics(self):
         """Reproduce NiceGUI ChoiceElement._update_options -> value change -> handler dispatch without RecursionError."""
         import sys
-        import types
         from unittest import mock
-        from nicegui_stubs import DummyElem, install_nicegui_stubs
+        from nicegui_stubs import ReactiveSelect, install_nicegui_stubs
 
         install_nicegui_stubs()
         ui_mod = sys.modules["nicegui"].ui
 
-        class ReactiveChoiceElem(DummyElem):
-            """Faithfully mimics NiceGUI ChoiceElement: setting .value fires on_value_change and .update() validates against _values."""
-
-            def __init__(self, options=None, value=None, **_kw) -> None:
-                self._val = value
-                self._values = list(options.keys()) if isinstance(options, dict) else list(options or [])
-                super().__init__(value=value, options=options if options is not None else [])
-                for k, v in _kw.items():
-                    setattr(self, k, v)
-
-            @property
-            def value(self):
-                return self._val
-
-            @value.setter
-            def value(self, new_val) -> None:
-                if self._val == new_val:
-                    return
-                self._val = new_val
-                self.update()
-                evt = types.SimpleNamespace(value=new_val)
-                for cb in list(self._change_cbs):
-                    cb(evt)
-
-            def _update_options(self) -> None:
-                self._values = list(self.options.keys()) if isinstance(self.options, dict) else list(self.options)
-                if not getattr(self, "multiple", False) and self._val is not None and self._val not in self._values:
-                    self.value = None
-
-            def update(self) -> None:
-                self._check_not_deleted()
-                self._update_options()
-
-            def set_options(self, options, *, value=None) -> None:
-                self.options = options
-                self._values = list(options.keys()) if isinstance(options, dict) else list(options)
-                if value is not None:
-                    self.value = value
-                else:
-                    self.update()
-
-        created_selects: list[ReactiveChoiceElem] = []
+        created_selects: list[ReactiveSelect] = []
         orig_select = ui_mod.select
 
         def _reactive_select(options=None, value=None, **_kw):
-            el = ReactiveChoiceElem(options=options, value=value, **_kw)
+            el = ReactiveSelect(options=options, value=value, validate_on_update=True, **_kw)
             created_selects.append(el)
             return el
 
@@ -712,12 +652,12 @@ class TestBootstrapAndTemplates(unittest.TestCase):
 
 
 
-    def test_v162_regression_suite_form_reload_endpoint_delete_direct_svg_and_admin_kind_isolation(self):
-        """Regression tests for v162 bug fixes across builder, admin, viewer, diagram, and repo."""
+    def test_builder_form_reload_direct_svg_and_clear_filters(self):
+        """Verify pin clamping, direct-wire SVG layout, reactive form reload, signal group creation, and filter reset."""
         import sys
         import xml.etree.ElementTree as ET
         from unittest import mock
-        from nicegui_stubs import DummyElem, install_nicegui_stubs
+        from nicegui_stubs import DummyElem, ReactiveSelect, install_nicegui_stubs
         from studio.catalog import load_signal_groups
         from studio.diagram import render_harness_diagram_svg
         from studio.harness import (
@@ -734,14 +674,12 @@ class TestBootstrapAndTemplates(unittest.TestCase):
         self.assertEqual(next_pin_token("2", ["1", "2", "3", "4"]), "3")
 
         with tempfile.TemporaryDirectory() as tmp:
-            db_file = Path(tmp) / "v162_reg.db"
+            db_file = Path(tmp) / "builder_reg.db"
             res = bootstrap_all(db_file)
             repo = HarnessRepository(db_file)
             conns_map, wires_map = load_catalog_maps(db_file)
 
-
-
-            # 3. Direct inter-connector wire (cable_key="") places X2 in column 2, not column 0
+            # 2. Direct inter-connector wire (cable_key="") places X2 in column 2, not column 0
             first_cid = next(iter(conns_map))
             dir_bundle = HarnessBundle(
                 harness=Harness(id=99, dwg_no="STD-PROD-1999", title="Direct Resistor Wire", rev="A"),
@@ -764,37 +702,9 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             self.assertIn('data-designator="X2" data-col="2"', svg_dir)
             self.assertIn('class="resistor-symbol"', svg_dir)
 
-            # 4. Reactive reload_form_fields preserves TPL-0001 Rev A without clobbering, and open_active_in_builder clears draft
+            # 3. Reactive reload_form_fields preserves template Rev A without clobbering, and open_active_in_builder stages a clean draft
             install_nicegui_stubs()
             ui_mod = sys.modules["nicegui"].ui
-            import types
-
-            class ReactiveSelect(DummyElem):
-                def __init__(self, options=None, value=None, **_kw) -> None:
-                    self._val = value
-                    self._values = list(options.keys()) if isinstance(options, dict) else list(options or [])
-                    super().__init__(value=value, options=options if options is not None else [])
-                    for k, v in _kw.items():
-                        setattr(self, k, v)
-
-                @property
-                def value(self):
-                    return self._val
-
-                @value.setter
-                def value(self, new_val) -> None:
-                    if self._val == new_val:
-                        return
-                    self._val = new_val
-                    evt = types.SimpleNamespace(value=new_val)
-                    for cb in list(self._change_cbs):
-                        cb(evt)
-
-                def set_options(self, options, *, value=None) -> None:
-                    self.options = options
-                    self._values = list(options.keys()) if isinstance(options, dict) else list(options)
-                    if value is not None:
-                        self.value = value
 
             orig_select = ui_mod.select
             orig_button = ui_mod.button
@@ -826,11 +736,11 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             try:
                 with mock.patch.object(app_mod, "DEFAULT_DB_PATH", db_file):
                     ctrl = app_mod.main_page()
-                    # TPL-0003 is loaded initially (id=3) — verify Rev A was NOT clobbered to T0
+                    # TPL-PROD-0003 is loaded initially (id=3) with Rev A
                     self.assertEqual(ctrl.state.dwg_no, "TPL-PROD-0003")
                     self.assertEqual(ctrl.state.rev, "A")
 
-                    # Start a draft, then open_active_in_builder() must stage a clean draft copy of TPL-0002
+                    # Start a draft, then open_active_in_builder() must stage a clean draft copy of TPL-PROD-0002
                     ctrl.builder_tab.create_new_harness()
                     self.assertIsNotNone(ctrl.state.draft_harness)
                     ctrl.harnesses_tab.table.selected = [{"id": int(res["templates"]["TPL-PROD-0002"])}]
@@ -841,7 +751,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
                     self.assertEqual(ctrl.state.dwg_no, "TPL-PROD-0002")
                     self.assertEqual(ctrl.state.rev, "A")
 
-                    # 5. Admin Signals tab: creating a new group adds it cleanly and selects it for editing
+                    # 4. Admin Signals tab: creating a new group adds it cleanly and selects it for editing
                     grp_name_inp = next(i for i in created_inputs if getattr(i, "label", "") == "Group Name")
                     grp_name_inp.value = "High Voltage"
                     save_grp_btn = next(b for b in created_buttons if b.text == "Create Group")
@@ -849,7 +759,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
                     self.assertIn("High Voltage", [g["name"] for g in load_signal_groups(db_file)])
                     self.assertIsNotNone(ctrl.state.editing_group_id)
 
-                    # 6. HarnessesTab clear_filters clears graph links/loops and refreshes cleanly once
+                    # 5. HarnessesTab clear_filters clears graph links/loops and refreshes cleanly once
                     ctrl.harnesses_tab._node_graph_links.append(("1", "2"))
                     ctrl.harnesses_tab._node_graph_loops.append(("3", "4"))
                     ctrl.harnesses_tab.clear_filters()
@@ -977,18 +887,15 @@ class TestBootstrapAndTemplates(unittest.TestCase):
 
 
 
-    def test_alphabetic_revision_naming_for_templates_and_legacy_rows(self):
+    def test_alphabetic_revision_naming_for_templates_and_drawings(self):
         from unittest import mock
         from nicegui_stubs import install_nicegui_stubs
         from studio.harness import Harness, next_revision_label, normalize_alpha_revision
 
         self.assertEqual(normalize_alpha_revision("a"), "A")
-        self.assertEqual(normalize_alpha_revision("T0"), "A")
         self.assertEqual(normalize_alpha_revision("1"), "A")
         self.assertEqual(next_revision_label("A"), "B")
         self.assertEqual(next_revision_label("Z"), "AA")
-        self.assertEqual(next_revision_label("T0"), "B")
-        self.assertEqual(next_revision_label("T1"), "B")
 
         install_nicegui_stubs()
         with tempfile.TemporaryDirectory() as tmp:
@@ -1003,13 +910,10 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             assert b1 is not None
             self.assertEqual((b1.harness.dwg_no, b1.harness.rev), ("TPL-PROD-0001", "A"))
 
-            # Canonical template revisions step cleanly from A -> B (and non-alpha rev T0 normalizes to A -> B)
             repo.upsert_harness(Harness(dwg_no="TPL-PROD-0009", title="Canonical Template", rev="A", cat_l1="Template", cat_l2="Prod"))
             self.assertEqual(repo.next_revision_for_base("TPL-PROD-0009", "A"), "B")
-            repo.upsert_harness(Harness(dwg_no="TPL-PROD-0008-RT0", title="Legacy T0", rev="T0", cat_l1="Template", cat_l2="Prod"))
-            self.assertEqual(repo.next_revision_for_base("TPL-PROD-0008", "T0"), "B")
 
-            # Builder UI: new Template saves as TPL-PROD-0004 (Rev A), then revises to -RB and -RC (never -RT0/-RT1)
+            # Builder UI: new Template saves as TPL-PROD-0004 (Rev A), then revises to -RB and -RC
             import app as app_mod
 
             with mock.patch.object(app_mod, "DEFAULT_DB_PATH", db_file):

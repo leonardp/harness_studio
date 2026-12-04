@@ -92,6 +92,53 @@ class DummyElem:
         return False
 
 
+
+
+class ReactiveSelect(DummyElem):
+    """ChoiceElement-compatible stub that fires on_value_change on value mutation."""
+
+    def __init__(self, options=None, value=None, *, validate_on_update: bool = False, **_kw) -> None:
+        self._val = value
+        self._validate_on_update = validate_on_update
+        self._values = list(options.keys()) if isinstance(options, dict) else list(options or [])
+        super().__init__(value=value, options=options if options is not None else [])
+        for k, v in _kw.items():
+            setattr(self, k, v)
+
+    @property
+    def value(self):
+        return self._val
+
+    @value.setter
+    def value(self, new_val) -> None:
+        if self._val == new_val:
+            return
+        self._val = new_val
+        if self._validate_on_update:
+            self.update()
+        evt = types.SimpleNamespace(value=new_val)
+        for cb in list(self._change_cbs):
+            cb(evt)
+
+    def _update_options(self) -> None:
+        self._values = list(self.options.keys()) if isinstance(self.options, dict) else list(self.options)
+        if not getattr(self, "multiple", False) and self._val is not None and self._val not in self._values:
+            self.value = None
+
+    def update(self) -> None:
+        self._check_not_deleted()
+        if self._validate_on_update:
+            self._update_options()
+
+    def set_options(self, options, *, value=None) -> None:
+        self.options = options
+        self._values = list(options.keys()) if isinstance(options, dict) else list(options)
+        if value is not None:
+            self.value = value
+        elif self._validate_on_update:
+            self.update()
+
+
 def install_nicegui_stubs() -> None:
     if "nicegui" not in sys.modules:
         ng_mod = types.ModuleType("nicegui")
