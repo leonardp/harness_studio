@@ -768,7 +768,7 @@ def render_continuity_html_form(
     cont_rows_joined = "\n".join(cont_row_trs)
     iso_rows_joined = "\n".join(iso_row_trs)
     script_tag = (
-        """  <script>
+        r"""  <script>
     function parseDmmResistance(raw, defaultMult) {
       const s = String(raw || '').trim().replace(',', '.');
       if (!s) return NaN;
