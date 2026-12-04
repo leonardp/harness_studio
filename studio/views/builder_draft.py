@@ -203,6 +203,7 @@ def bundle_to_draft(bundle: HarnessBundle) -> dict[str, Any]:
         "dwg_no": str(h.dwg_no or ""),
         "title": str(h.title or ""),
         "rev": str(h.rev or "A"),
+        "legacy_pn": str(h.legacy_pn or ""),
         "cat_l1": normalize_cat_l1(str(h.cat_l1 or "Standard")),
         "cat_l2": normalize_cat_l2(str(h.cat_l2 or "Production")),
         "length_m": float(h.length_m),
@@ -300,6 +301,7 @@ def draft_to_bundle(draft: dict[str, Any], repo: HarnessRepository) -> HarnessBu
         dwg_no=str(draft.get("dwg_no") or next_dwg_for_type(repo, draft.get("cat_l1"), draft.get("cat_l2"))),
         title=str(draft.get("title") or ""),
         rev=str(draft.get("rev") or DEFAULT_REV),
+        legacy_pn=str(draft.get("legacy_pn") or "").strip(),
         cat_l1=normalize_cat_l1(str(draft.get("cat_l1") or "Standard")),
         cat_l2=normalize_cat_l2(str(draft.get("cat_l2") or "Production")),
         length_m=(
@@ -382,6 +384,7 @@ def template_bundle_to_draft(
     draft["dwg_no"] = dwg_no
     draft["title"] = draft_title
     draft["rev"] = rev
+    draft["legacy_pn"] = ""
     draft["cat_l1"] = normalize_cat_l1(cat_l1)
     draft["cat_l2"] = normalize_cat_l2(cat_l2)
     return draft

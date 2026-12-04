@@ -72,7 +72,7 @@ class TestHarnessRepository(unittest.TestCase):
             self.assertEqual(issues, [])
             ep1 = next(e for e in bundle.endpoints if e.designator == "X1")
             self.assertEqual(bundle.pin_labels[ep1.id][0].signal_name, "VCC_24V")
-            self.assertEqual(harness_slug("STD/PROD-1001", "A"), "STD_PROD-1001_A")
+            self.assertEqual(harness_slug("STD-PROD-1001", "A"), "STD-PROD-1001_A")
 
     def test_duplicate_pin_assignments_are_allowed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -131,15 +131,15 @@ class TestHarnessRepository(unittest.TestCase):
             db_file = Path(tmp) / "rev_codes.db"
             ensure_catalog_tables(db_file)
             repo = HarnessRepository(db_file)
-            self.assertEqual(repo.next_drawing_number(cat_l1="Standard", cat_l2="Production"), "STD/PROD-1000")
-            self.assertEqual(repo.next_drawing_number(cat_l1="Custom", cat_l2="Development"), "CC/DEV-1000")
-            self.assertEqual(repo.next_template_drawing_number(cat_l2="Testing"), "TPL/LL-0001")
+            self.assertEqual(repo.next_drawing_number(cat_l1="Standard", cat_l2="Production"), "STD-PROD-1000")
+            self.assertEqual(repo.next_drawing_number(cat_l1="Custom", cat_l2="Development"), "CC-DEV-1000")
+            self.assertEqual(repo.next_template_drawing_number(cat_l2="Testing"), "TPL-LL-0001")
 
-            repo.upsert_harness(Harness(dwg_no="STD/PROD-1000", title="Main", rev="A", cat_l1="Standard", cat_l2="Production"))
-            self.assertEqual(repo.next_revision_for_base("STD/PROD-1000", "A"), "B")
-            repo.upsert_harness(Harness(dwg_no="STD/PROD-1000-RB", title="Main Rev B", rev="B", cat_l1="Standard", cat_l2="Production"))
-            self.assertEqual(repo.next_revision_for_base("STD/PROD-1000", "A"), "C")
-            self.assertEqual(repo.next_drawing_number(cat_l1="Standard", cat_l2="Production"), "STD/PROD-1001")
+            repo.upsert_harness(Harness(dwg_no="STD-PROD-1000", title="Main", rev="A", cat_l1="Standard", cat_l2="Production"))
+            self.assertEqual(repo.next_revision_for_base("STD-PROD-1000", "A"), "B")
+            repo.upsert_harness(Harness(dwg_no="STD-PROD-1000-RB", title="Main Rev B", rev="B", cat_l1="Standard", cat_l2="Production"))
+            self.assertEqual(repo.next_revision_for_base("STD-PROD-1000", "A"), "C")
+            self.assertEqual(repo.next_drawing_number(cat_l1="Standard", cat_l2="Production"), "STD-PROD-1001")
 
     def test_loop_connections_persistence_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -152,7 +152,7 @@ class TestHarnessRepository(unittest.TestCase):
                 conn.commit()
             conns_map, wires_map = load_catalog_maps(db_file)
 
-            hid = repo.upsert_harness(Harness(dwg_no="STD/PROD-1010", title="RS232 Loopback", rev="A"))
+            hid = repo.upsert_harness(Harness(dwg_no="STD-PROD-1010", title="RS232 Loopback", rev="A"))
             repo.upsert_endpoint(HarnessEndpoint(hid, "X1", cid, EndpointRole.SOURCE, 1), [str(i) for i in range(1, 10)])
             repo.upsert_cable(HarnessCable(hid, "W1", wid, 0.05, sort_order=1))
 
@@ -207,7 +207,7 @@ class TestHarnessRepository(unittest.TestCase):
                 conn.commit()
             conns_map, wires_map = load_catalog_maps(db_file)
 
-            hid = repo.upsert_harness(Harness(dwg_no="STD/PROD-1020", title="CAN Terminated", rev="A"))
+            hid = repo.upsert_harness(Harness(dwg_no="STD-PROD-1020", title="CAN Terminated", rev="A"))
             repo.upsert_endpoint(HarnessEndpoint(hid, "X1", cid, EndpointRole.SOURCE, 1), ["1", "2", "3", "4"])
             repo.upsert_endpoint(HarnessEndpoint(hid, "X2", cid, EndpointRole.ENDPOINT, 2), ["1", "2", "3", "4"])
             repo.upsert_cable(HarnessCable(hid, "W1", wid, 0.5, sort_order=1))

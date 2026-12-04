@@ -860,7 +860,7 @@ def render_continuity_html_form(
   <form class="sheet" onsubmit="return false;">
     {_build_draft_banner_html(draft_banner_text)}
     <h1>Continuity &amp; Isolation Acceptance Test Form</h1>
-    <div><strong>Drawing:</strong> {esc(h.dwg_no)} &nbsp;|&nbsp; <strong>Rev:</strong> {esc(h.rev)} &nbsp;|&nbsp; <strong>Title:</strong> {esc(h.title)}</div>
+    <div><strong>Drawing:</strong> {esc(h.dwg_no)} &nbsp;|&nbsp; <strong>Rev:</strong> {esc(h.rev)}{(f' &nbsp;|&nbsp; <strong>Legacy No:</strong> <span class="mono">{esc(h.legacy_pn)}</span>' if h.legacy_pn else "")} &nbsp;|&nbsp; <strong>Title:</strong> {esc(h.title)}</div>
 
     <div class="meta-grid">
       <div class="meta-card"><label>Nominal Length &amp; Tolerance</label><span>{h.length_m:.3f} m (&plusmn;{h.tol_m:.3f} m)</span></div>
@@ -1211,7 +1211,7 @@ def render_manufacturing_overview_html(
   <div class="sheet">
     {_build_draft_banner_html(draft_banner_text)}
     <h1>Cable &amp; Harness Manufacturing Overview</h1>
-    <div><strong>Drawing:</strong> {esc(h.dwg_no)} &nbsp;|&nbsp; <strong>Rev:</strong> {esc(h.rev)} &nbsp;|&nbsp; <strong>Title:</strong> {esc(h.title)}</div>
+    <div><strong>Drawing:</strong> {esc(h.dwg_no)} &nbsp;|&nbsp; <strong>Rev:</strong> {esc(h.rev)}{(f' &nbsp;|&nbsp; <strong>Legacy No:</strong> <span class="mono">{esc(h.legacy_pn)}</span>' if h.legacy_pn else "")} &nbsp;|&nbsp; <strong>Title:</strong> {esc(h.title)}</div>
 
     <div class="meta-grid">
       <div class="meta-card"><label>Classification</label><span>{esc(cat_l1)} / {esc(cat_l2)}</span></div>

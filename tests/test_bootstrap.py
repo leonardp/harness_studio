@@ -105,15 +105,15 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             ids = summary["templates"]
             assert isinstance(ids, dict)
             self.assertEqual(len(ids), 3)
-            self.assertEqual(sorted(ids.keys()), ["TPL/PROD-0001", "TPL/PROD-0002", "TPL/PROD-0003"])
-            self.assertEqual([h.dwg_no for h in repo.list_harnesses()][::-1], ["TPL/PROD-0001", "TPL/PROD-0002", "TPL/PROD-0003"])
+            self.assertEqual(sorted(ids.keys()), ["TPL-PROD-0001", "TPL-PROD-0002", "TPL-PROD-0003"])
+            self.assertEqual([h.dwg_no for h in repo.list_harnesses()][::-1], ["TPL-PROD-0001", "TPL-PROD-0002", "TPL-PROD-0003"])
 
             for dwg in ids.keys():
-                self.assertTrue(dwg.startswith("TPL/PROD-"))
+                self.assertTrue(dwg.startswith("TPL-PROD-"))
 
             conns_map, wires_map = load_catalog_maps(db_file)
             self.assertEqual(repo.next_drawing_number(prefix="DWG-", width=4), "DWG-1000")
-            self.assertEqual(repo.next_drawing_number(width=4, cat_l1="Standard", cat_l2="Prod"), "STD/PROD-1000")
+            self.assertEqual(repo.next_drawing_number(width=4, cat_l1="Standard", cat_l2="Prod"), "STD-PROD-1000")
 
             for dwg, hid in ids.items():
                 bundle = repo.load_bundle(hid)
@@ -124,7 +124,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
                 self.assertEqual(issues, [], f"Validation failed for {dwg}: {issues}")
 
             # Verify TPL-0001 daisy-chain (X1..X6 Molex KK 254 female, W1..W5 0.2 m)
-            b1 = repo.load_bundle(ids["TPL/PROD-0001"])
+            b1 = repo.load_bundle(ids["TPL-PROD-0001"])
             assert b1 is not None
             self.assertEqual([ep.designator for ep in b1.endpoints], ["X1", "X2", "X3", "X4", "X5", "X6"])
             self.assertEqual(b1.cables[0].length_m, 0.2)
@@ -134,7 +134,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             self.assertIn('data-designator="X6" data-col="10"', svg1)
 
             # Verify TPL-0002 is a 0.5 m D-Sub 9-pin male-to-female extension cable
-            b2 = repo.load_bundle(ids["TPL/PROD-0002"])
+            b2 = repo.load_bundle(ids["TPL-PROD-0002"])
             assert b2 is not None
             self.assertEqual(conns_map[b2.endpoints[0].connector_id].conn_type, "D-Sub")
             self.assertEqual(conns_map[b2.endpoints[0].connector_id].subtype, "male")
@@ -148,7 +148,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             self.assertIn('data-designator="X2" data-col="2"', svg2)
 
             # Verify TPL-0003 has single DE-9 (X1) on left (1=CAN_H, 2=CAN_L, 6=12V, 7=GND) via single 4-core bundle W1
-            b3 = repo.load_bundle(ids["TPL/PROD-0003"])
+            b3 = repo.load_bundle(ids["TPL-PROD-0003"])
             assert b3 is not None
             self.assertEqual(len(b3.cables), 1)
             self.assertEqual(b3.cables[0].cable_key, "W1")
@@ -246,19 +246,19 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             conns_map, wires_map = load_catalog_maps(db_file)
 
             # Bootstrapped templates have Type == "Template" and TPL-0001 / TPL-0002 drawing numbers
-            b_tpl1 = repo.load_bundle(tpl_ids["TPL/PROD-0001"])
+            b_tpl1 = repo.load_bundle(tpl_ids["TPL-PROD-0001"])
             assert b_tpl1 is not None
             self.assertEqual(b_tpl1.harness.cat_l1, "Template")
-            self.assertEqual(b_tpl1.harness.dwg_no, "TPL/PROD-0001")
+            self.assertEqual(b_tpl1.harness.dwg_no, "TPL-PROD-0001")
 
-            b_tpl2 = repo.load_bundle(tpl_ids["TPL/PROD-0002"])
+            b_tpl2 = repo.load_bundle(tpl_ids["TPL-PROD-0002"])
             assert b_tpl2 is not None
             self.assertEqual(b_tpl2.harness.cat_l1, "Template")
-            self.assertEqual(b_tpl2.harness.dwg_no, "TPL/PROD-0002")
+            self.assertEqual(b_tpl2.harness.dwg_no, "TPL-PROD-0002")
 
             # Next template number is TPL-0003 (< 1000), while standard/custom starts at DWG-1000
-            self.assertEqual(repo.next_template_drawing_number(), "TPL/PROD-0004")
-            self.assertEqual(repo.next_drawing_number(), "STD/PROD-1000")
+            self.assertEqual(repo.next_template_drawing_number(), "TPL-PROD-0004")
+            self.assertEqual(repo.next_drawing_number(), "STD-PROD-1000")
 
             # Verify template bundle converts cleanly into a valid draft via template_bundle_to_draft
             from studio.views.builder_draft import draft_to_bundle, template_bundle_to_draft
@@ -273,7 +273,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             tpl_draft["title"] = "Bench RS-232 Extension"
             tpl_draft["cables"][0]["length_m"] = 1.25
             cloned_bundle = draft_to_bundle(tpl_draft, repo)
-            self.assertEqual(cloned_bundle.harness.dwg_no, "STD/PROD-1000")
+            self.assertEqual(cloned_bundle.harness.dwg_no, "STD-PROD-1000")
             self.assertEqual(cloned_bundle.harness.cat_l1, "Standard")
             self.assertEqual(cloned_bundle.harness.title, "Bench RS-232 Extension")
             self.assertAlmostEqual(cloned_bundle.harness.length_m, 1.25)
@@ -309,7 +309,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
                 self.assertEqual(len(repo.list_harnesses()), count_before)
 
                 # 5 & 6: Populating from template populates builder without creating a table row yet
-                ok_tpl = ctrl.builder_tab.create_new_harness(template_id=tpl_ids["TPL/PROD-0001"])
+                ok_tpl = ctrl.builder_tab.create_new_harness(template_id=tpl_ids["TPL-PROD-0001"])
                 self.assertTrue(ok_tpl)
                 self.assertEqual(len(repo.list_harnesses()), count_before)
 
@@ -318,7 +318,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
                 self.assertIsNotNone(saved_hid)
                 self.assertEqual(len(repo.list_harnesses()), count_before + 1)
                 newest = repo.list_harnesses()[0]
-                self.assertEqual(newest.dwg_no, "STD/PROD-1000")
+                self.assertEqual(newest.dwg_no, "STD-PROD-1000")
                 self.assertEqual(newest.cat_l1, "Standard")
                 self.assertTrue(bool(newest.title))
                 self.assertTrue(bool(newest.rev))
@@ -744,7 +744,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             # 3. Direct inter-connector wire (cable_key="") places X2 in column 2, not column 0
             first_cid = next(iter(conns_map))
             dir_bundle = HarnessBundle(
-                harness=Harness(id=99, dwg_no="STD/PROD-1999", title="Direct Resistor Wire", rev="A"),
+                harness=Harness(id=99, dwg_no="STD-PROD-1999", title="Direct Resistor Wire", rev="A"),
                 endpoints=[
                     HarnessEndpoint(id=1, harness_id=99, designator="X1", connector_id=first_cid, role=EndpointRole.SOURCE, sort_order=1),
                     HarnessEndpoint(id=2, harness_id=99, designator="X2", connector_id=first_cid, role=EndpointRole.ENDPOINT, sort_order=2),
@@ -827,18 +827,18 @@ class TestBootstrapAndTemplates(unittest.TestCase):
                 with mock.patch.object(app_mod, "DEFAULT_DB_PATH", db_file):
                     ctrl = app_mod.main_page()
                     # TPL-0003 is loaded initially (id=3) — verify Rev A was NOT clobbered to T0
-                    self.assertEqual(ctrl.state.dwg_no, "TPL/PROD-0003")
+                    self.assertEqual(ctrl.state.dwg_no, "TPL-PROD-0003")
                     self.assertEqual(ctrl.state.rev, "A")
 
                     # Start a draft, then open_active_in_builder() must stage a clean draft copy of TPL-0002
                     ctrl.builder_tab.create_new_harness()
                     self.assertIsNotNone(ctrl.state.draft_harness)
-                    ctrl.harnesses_tab.table.selected = [{"id": int(res["templates"]["TPL/PROD-0002"])}]
+                    ctrl.harnesses_tab.table.selected = [{"id": int(res["templates"]["TPL-PROD-0002"])}]
                     ctrl.builder_tab.open_active_in_builder()
                     self.assertIsInstance(ctrl.state.draft_harness, dict)
-                    self.assertEqual(ctrl.state.draft_harness["source_harness_id"], int(res["templates"]["TPL/PROD-0002"]))
+                    self.assertEqual(ctrl.state.draft_harness["source_harness_id"], int(res["templates"]["TPL-PROD-0002"]))
                     self.assertFalse(ctrl.state.draft_harness["dirty"])
-                    self.assertEqual(ctrl.state.dwg_no, "TPL/PROD-0002")
+                    self.assertEqual(ctrl.state.dwg_no, "TPL-PROD-0002")
                     self.assertEqual(ctrl.state.rev, "A")
 
                     # 5. Admin Signals tab: creating a new group adds it cleanly and selects it for editing
@@ -873,7 +873,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             db_file = Path(tmp) / "draft_isolation.db"
             res = bootstrap_all(db_file)
             repo = HarnessRepository(db_file)
-            tpl2_id = int(res["templates"]["TPL/PROD-0002"])
+            tpl2_id = int(res["templates"]["TPL-PROD-0002"])
 
             orig_before = repo.load_bundle(tpl2_id)
             assert orig_before is not None
@@ -947,7 +947,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db_file = Path(tmp) / "ui_zip.db"
             res = bootstrap_all(db_file)
-            tpl1_id = int(res["templates"]["TPL/PROD-0001"])
+            tpl1_id = int(res["templates"]["TPL-PROD-0001"])
 
             import app as app_mod
 
@@ -956,7 +956,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
                 # Tab 1: download_selected_artifacts returns canonical /reports/artifacts_*.zip URL
                 url = ctrl.harnesses_tab.download_selected_artifacts(tpl1_id)
                 self.assertIsNotNone(url)
-                self.assertIn(f"/reports/artifacts_{tpl1_id}_TPL_PROD-0001_", str(url))
+                self.assertIn(f"/reports/artifacts_{tpl1_id}_TPL-PROD-0001_", str(url))
 
                 # Tab 2: unsaved draft edits are included in Export ZIP without modifying SQLite
                 self.assertTrue(ctrl.builder_tab.load_harness_as_draft(tpl1_id))
@@ -996,45 +996,45 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             res = bootstrap_all(db_file)
             repo = HarnessRepository(db_file)
 
-            # Bootstrapped templates are TPL/PROD-0001..0003 at rev A
-            self.assertEqual(sorted(res["templates"].keys()), ["TPL/PROD-0001", "TPL/PROD-0002", "TPL/PROD-0003"])
-            tpl1_id = int(res["templates"]["TPL/PROD-0001"])
+            # Bootstrapped templates are TPL-PROD-0001..0003 at rev A
+            self.assertEqual(sorted(res["templates"].keys()), ["TPL-PROD-0001", "TPL-PROD-0002", "TPL-PROD-0003"])
+            tpl1_id = int(res["templates"]["TPL-PROD-0001"])
             b1 = repo.load_bundle(tpl1_id)
             assert b1 is not None
-            self.assertEqual((b1.harness.dwg_no, b1.harness.rev), ("TPL/PROD-0001", "A"))
+            self.assertEqual((b1.harness.dwg_no, b1.harness.rev), ("TPL-PROD-0001", "A"))
 
             # Canonical template revisions step cleanly from A -> B (and non-alpha rev T0 normalizes to A -> B)
-            repo.upsert_harness(Harness(dwg_no="TPL/PROD-0009", title="Canonical Template", rev="A", cat_l1="Template", cat_l2="Prod"))
-            self.assertEqual(repo.next_revision_for_base("TPL/PROD-0009", "A"), "B")
-            repo.upsert_harness(Harness(dwg_no="TPL/PROD-0008-RT0", title="Legacy T0", rev="T0", cat_l1="Template", cat_l2="Prod"))
-            self.assertEqual(repo.next_revision_for_base("TPL/PROD-0008", "T0"), "B")
+            repo.upsert_harness(Harness(dwg_no="TPL-PROD-0009", title="Canonical Template", rev="A", cat_l1="Template", cat_l2="Prod"))
+            self.assertEqual(repo.next_revision_for_base("TPL-PROD-0009", "A"), "B")
+            repo.upsert_harness(Harness(dwg_no="TPL-PROD-0008-RT0", title="Legacy T0", rev="T0", cat_l1="Template", cat_l2="Prod"))
+            self.assertEqual(repo.next_revision_for_base("TPL-PROD-0008", "T0"), "B")
 
-            # Builder UI: new Template saves as TPL/PROD-0004 (Rev A), then revises to -RB and -RC (never -RT0/-RT1)
+            # Builder UI: new Template saves as TPL-PROD-0004 (Rev A), then revises to -RB and -RC (never -RT0/-RT1)
             import app as app_mod
 
             with mock.patch.object(app_mod, "DEFAULT_DB_PATH", db_file):
                 ctrl = app_mod.main_page()
                 ctrl.builder_tab.create_new_harness(cat_l1="Template", cat_l2="Prod")
-                self.assertEqual(ctrl.state.dwg_no, "TPL/PROD-0004")
+                self.assertEqual(ctrl.state.dwg_no, "TPL-PROD-0004")
                 self.assertEqual(ctrl.state.rev, "A")
 
                 new_tpl_id = ctrl.builder_tab.save_builder_as_new_drawing()
                 assert new_tpl_id is not None
                 saved_tpl = repo.load_bundle(int(new_tpl_id))
                 assert saved_tpl is not None
-                self.assertEqual((saved_tpl.harness.dwg_no, saved_tpl.harness.rev), ("TPL/PROD-0004", "A"))
+                self.assertEqual((saved_tpl.harness.dwg_no, saved_tpl.harness.rev), ("TPL-PROD-0004", "A"))
 
                 rev_b_id = ctrl.builder_tab.commit_new_revision()
                 assert rev_b_id is not None
                 rev_b = repo.load_bundle(int(rev_b_id))
                 assert rev_b is not None
-                self.assertEqual((rev_b.harness.dwg_no, rev_b.harness.rev), ("TPL/PROD-0004-RB", "B"))
+                self.assertEqual((rev_b.harness.dwg_no, rev_b.harness.rev), ("TPL-PROD-0004-RB", "B"))
 
                 rev_c_id = ctrl.builder_tab.commit_new_revision()
                 assert rev_c_id is not None
                 rev_c = repo.load_bundle(int(rev_c_id))
                 assert rev_c is not None
-                self.assertEqual((rev_c.harness.dwg_no, rev_c.harness.rev), ("TPL/PROD-0004-RC", "C"))
+                self.assertEqual((rev_c.harness.dwg_no, rev_c.harness.rev), ("TPL-PROD-0004-RC", "C"))
 
 
 
@@ -1057,26 +1057,26 @@ class TestBootstrapAndTemplates(unittest.TestCase):
 
             # Repository single-query connector_ids_by_harness check
             by_h = repo.connector_ids_by_harness()
-            self.assertEqual(by_h[int(res["templates"]["TPL/PROD-0001"])], {kk254_f})
-            self.assertEqual(by_h[int(res["templates"]["TPL/PROD-0002"])], {de9_m, de9_f})
-            self.assertIn(banana_rd, by_h[int(res["templates"]["TPL/PROD-0003"])])
+            self.assertEqual(by_h[int(res["templates"]["TPL-PROD-0001"])], {kk254_f})
+            self.assertEqual(by_h[int(res["templates"]["TPL-PROD-0002"])], {de9_m, de9_f})
+            self.assertIn(banana_rd, by_h[int(res["templates"]["TPL-PROD-0003"])])
 
             import app as app_mod
 
             with mock.patch.object(app_mod, "DEFAULT_DB_PATH", db_file):
                 ctrl = app_mod.main_page()
                 ht = ctrl.harnesses_tab
-                self.assertEqual({r["dwg_no"] for r in ht.table.rows}, {"TPL/PROD-0001", "TPL/PROD-0002", "TPL/PROD-0003"})
+                self.assertEqual({r["dwg_no"] for r in ht.table.rows}, {"TPL-PROD-0001", "TPL-PROD-0002", "TPL-PROD-0003"})
 
-                # Single connector filter: DE-9 Male matches TPL/PROD-0002 and TPL/PROD-0003
+                # Single connector filter: DE-9 Male matches TPL-PROD-0002 and TPL-PROD-0003
                 ht.f_conn_sel.value = [de9_m]
                 ht.refresh()
-                self.assertEqual({r["dwg_no"] for r in ht.table.rows}, {"TPL/PROD-0002", "TPL/PROD-0003"})
+                self.assertEqual({r["dwg_no"] for r in ht.table.rows}, {"TPL-PROD-0002", "TPL-PROD-0003"})
 
-                # Multi-connector filter (AND): DE-9 Male + Red Banana narrows to TPL/PROD-0003 only
+                # Multi-connector filter (AND): DE-9 Male + Red Banana narrows to TPL-PROD-0003 only
                 ht.f_conn_sel.value = [de9_m, banana_rd]
                 ht.refresh()
-                self.assertEqual([r["dwg_no"] for r in ht.table.rows], ["TPL/PROD-0003"])
+                self.assertEqual([r["dwg_no"] for r in ht.table.rows], ["TPL-PROD-0003"])
 
                 # Disjoint connectors return no rows
                 ht.f_conn_sel.value = [de9_m, kk254_f]
@@ -1101,16 +1101,16 @@ class TestBootstrapAndTemplates(unittest.TestCase):
         from nicegui_stubs import install_nicegui_stubs
         from studio.harness import Harness, filter_newest_revisions
 
-        # Unit check for filter_newest_revisions (including TPL/PROD-0001 vs -RB and Z vs AA)
+        # Unit check for filter_newest_revisions (including TPL-PROD-0001 vs -RB and Z vs AA)
         h_list = [
-            Harness(id=5, dwg_no="STD/PROD-1000-RAA", title="AA", rev="AA"),
-            Harness(id=4, dwg_no="STD/PROD-1000-RZ", title="Z", rev="Z"),
-            Harness(id=3, dwg_no="TPL/PROD-0001-RB", title="TPL B", rev="B"),
-            Harness(id=2, dwg_no="TPL/PROD-0001", title="TPL A", rev="A"),
-            Harness(id=1, dwg_no="STD/PROD-1001", title="Solo", rev="A"),
+            Harness(id=5, dwg_no="STD-PROD-1000-RAA", title="AA", rev="AA"),
+            Harness(id=4, dwg_no="STD-PROD-1000-RZ", title="Z", rev="Z"),
+            Harness(id=3, dwg_no="TPL-PROD-0001-RB", title="TPL B", rev="B"),
+            Harness(id=2, dwg_no="TPL-PROD-0001", title="TPL A", rev="A"),
+            Harness(id=1, dwg_no="STD-PROD-1001", title="Solo", rev="A"),
         ]
         newest = filter_newest_revisions(h_list)
-        self.assertEqual([h.dwg_no for h in newest], ["STD/PROD-1000-RAA", "TPL/PROD-0001-RB", "STD/PROD-1001"])
+        self.assertEqual([h.dwg_no for h in newest], ["STD-PROD-1000-RAA", "TPL-PROD-0001-RB", "STD-PROD-1001"])
 
         install_nicegui_stubs()
         ui_mod = sys.modules["nicegui"].ui
@@ -1141,12 +1141,12 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             db_file = Path(tmp) / "v178_ui.db"
             res = bootstrap_all(db_file)
             repo = HarnessRepository(db_file)
-            tpl1_id = int(res["templates"]["TPL/PROD-0001"])
-            tpl2_id = int(res["templates"]["TPL/PROD-0002"])
+            tpl1_id = int(res["templates"]["TPL-PROD-0001"])
+            tpl2_id = int(res["templates"]["TPL-PROD-0002"])
 
-            # Create Rev B and Rev C of TPL/PROD-0001
-            repo.upsert_harness(Harness(dwg_no="TPL/PROD-0001-RB", title="Daisy Rev B", rev="B", cat_l1="Template", cat_l2="Prod"))
-            repo.upsert_harness(Harness(dwg_no="TPL/PROD-0001-RC", title="Daisy Rev C", rev="C", cat_l1="Template", cat_l2="Prod"))
+            # Create Rev B and Rev C of TPL-PROD-0001
+            repo.upsert_harness(Harness(dwg_no="TPL-PROD-0001-RB", title="Daisy Rev B", rev="B", cat_l1="Template", cat_l2="Prod"))
+            repo.upsert_harness(Harness(dwg_no="TPL-PROD-0001-RC", title="Daisy Rev C", rev="C", cat_l1="Template", cat_l2="Prod"))
 
             import app as app_mod
 
@@ -1159,14 +1159,14 @@ class TestBootstrapAndTemplates(unittest.TestCase):
                     top_tabs_el = created_tabs[0]
                     initial_tab = top_tabs_el.value
 
-                    # By default, all 5 rows (including Rev A, B, C of TPL/PROD-0001) are shown
+                    # By default, all 5 rows (including Rev A, B, C of TPL-PROD-0001) are shown
                     self.assertEqual(len(ht.table.rows), 5)
 
-                    # Toggle "Newest revisions only" ON -> only Rev C for TPL/PROD-0001 plus TPL/PROD-0002 & 0003
+                    # Toggle "Newest revisions only" ON -> only Rev C for TPL-PROD-0001 plus TPL-PROD-0002 & 0003
                     ht.newest_rev_sw.value = True
                     ht.refresh()
                     shown_dwgs = {r["dwg_no"] for r in ht.table.rows}
-                    self.assertEqual(shown_dwgs, {"TPL/PROD-0001-RC", "TPL/PROD-0002", "TPL/PROD-0003"})
+                    self.assertEqual(shown_dwgs, {"TPL-PROD-0001-RC", "TPL-PROD-0002", "TPL-PROD-0003"})
 
                     # clear_filters resets the toggle and shows all 5 rows again
                     ht.clear_filters()
@@ -1221,8 +1221,8 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             res = bootstrap_all(db_file)
             repo = HarnessRepository(db_file)
             conns_map, wires_map = load_catalog_maps(db_file)
-            tpl3_id = int(res["templates"]["TPL/PROD-0003"])
-            tpl1_id = int(res["templates"]["TPL/PROD-0001"])
+            tpl3_id = int(res["templates"]["TPL-PROD-0003"])
+            tpl1_id = int(res["templates"]["TPL-PROD-0001"])
 
             import app as app_mod
 
@@ -1230,7 +1230,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             try:
                 with mock.patch.object(app_mod, "DEFAULT_DB_PATH", db_file):
                     ctrl = app_mod.main_page()
-                    # Create a new harness from TPL/PROD-0003 (which has pin_labels X1:1=CAN_H, X4:7=CAN_H, etc.)
+                    # Create a new harness from TPL-PROD-0003 (which has pin_labels X1:1=CAN_H, X4:7=CAN_H, etc.)
                     created_selects.clear()
                     self.assertTrue(ctrl.builder_tab.create_new_harness(template_id=tpl3_id))
                     self.assertEqual(ctrl.state.draft_harness["pin_labels"]["X1"]["1"], "CAN_H")
@@ -1281,7 +1281,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
                     self.assertNotIn("CAN_H", saved_svg)
                     self.assertIn("CAN_L", saved_svg)
 
-                    # On daisy-chain TPL/PROD-0001, clearing GND on X1:1->X2:1 clears X1:1 but keeps X2:1 (used by X2:1->X3:1)
+                    # On daisy-chain TPL-PROD-0001, clearing GND on X1:1->X2:1 clears X1:1 but keeps X2:1 (used by X2:1->X3:1)
                     created_selects.clear()
                     self.assertTrue(ctrl.builder_tab.create_new_harness(template_id=tpl1_id))
                     sig_sel_gnd_1 = next(
@@ -1322,7 +1322,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             db_file = Path(tmp) / "wire_lengths.db"
             res = bootstrap_all(db_file)
             repo = HarnessRepository(db_file)
-            tpl2_id = int(res["templates"]["TPL/PROD-0002"])
+            tpl2_id = int(res["templates"]["TPL-PROD-0002"])
 
             # Bootstrapped templates use 10% length tolerance
             b2 = repo.load_bundle(tpl2_id)
@@ -1401,7 +1401,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
         w_med = WireSpec(id=2, part_number="W-MED", name="Med Wire", gauge="0.50 mm2", wire_type="Multi-core", colors=["BU", "BN"], image_blob=_fake_png(200, 100), image_mime="image/png")
 
         bundle = HarnessBundle(
-            harness=Harness(id=1, dwg_no="STD/PROD-1080", title="Uniform Image Scale", rev="A", length_m=0.5),
+            harness=Harness(id=1, dwg_no="STD-PROD-1080", title="Uniform Image Scale", rev="A", length_m=0.5),
             endpoints=[
                 HarnessEndpoint(id=1, harness_id=1, designator="X1", connector_id=1, role=EndpointRole.SOURCE, sort_order=1),
                 HarnessEndpoint(id=2, harness_id=1, designator="X2", connector_id=2, role=EndpointRole.ENDPOINT, sort_order=2),
@@ -1489,7 +1489,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
 
             # Plain bundle: NO hardcoded 's', NO 'SHLD', NO 'CASE'
             b_plain = HarnessBundle(
-                harness=Harness(id=1, dwg_no="STD/PROD-1100", title="Plain", rev="A"),
+                harness=Harness(id=1, dwg_no="STD-PROD-1100", title="Plain", rev="A"),
                 endpoints=[
                     HarnessEndpoint(id=1, harness_id=1, designator="X1", connector_id=c_plain, role=EndpointRole.SOURCE, sort_order=1),
                     HarnessEndpoint(id=2, harness_id=1, designator="X2", connector_id=c_plain, role=EndpointRole.ENDPOINT, sort_order=2),
@@ -1519,7 +1519,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
 
             # Shielded bundle: exposes CASE on connectors & SHLD on wire, validates cleanly, renders in SVG/BOM/ATR
             b_shld = HarnessBundle(
-                harness=Harness(id=2, dwg_no="STD/PROD-1101", title="Shielded", rev="A"),
+                harness=Harness(id=2, dwg_no="STD-PROD-1101", title="Shielded", rev="A"),
                 endpoints=[
                     HarnessEndpoint(id=1, harness_id=2, designator="X1", connector_id=c_case, role=EndpointRole.SOURCE, sort_order=1),
                     HarnessEndpoint(id=2, harness_id=2, designator="X2", connector_id=c_case, role=EndpointRole.ENDPOINT, sort_order=2),
@@ -1623,7 +1623,7 @@ class TestBootstrapAndTemplates(unittest.TestCase):
             db_file = Path(tmp) / "builder_hide_nc.db"
             res = bootstrap_all(db_file)
             repo = HarnessRepository(db_file)
-            tpl3_id = int(res["templates"]["TPL/PROD-0003"])
+            tpl3_id = int(res["templates"]["TPL-PROD-0003"])
 
             import app as app_mod
 
@@ -1661,6 +1661,128 @@ class TestBootstrapAndTemplates(unittest.TestCase):
                     self.assertTrue(rev_b.harness.hide_unconnected_pins)
             finally:
                 ui_mod.switch = orig_switch
+
+
+
+    def test_legacy_pn_field_tab1_searchable_column_order_and_hyphen_only_drawing_numbers(self):
+        import sys
+        import types
+        from unittest import mock
+        from nicegui_stubs import install_nicegui_stubs
+        from studio.diagram import render_harness_diagram_svg
+        from studio.reports import render_continuity_html_form, render_manufacturing_overview_html
+
+        install_nicegui_stubs()
+        ui_mod = sys.modules["nicegui"].ui
+        created_inputs = []
+        orig_input = ui_mod.input
+
+        def _cap_input(*a, **kw):
+            el = orig_input(*a, **kw)
+            created_inputs.append(el)
+            return el
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = Path(tmp) / "legacy_pn.db"
+            res = bootstrap_all(db_file)
+            repo = HarnessRepository(db_file)
+            conns_map, wires_map = load_catalog_maps(db_file)
+
+            # All generated drawing numbers use '-' only (never '/')
+            for dwg in (
+                repo.next_drawing_number(cat_l1="Standard", cat_l2="Production"),
+                repo.next_drawing_number(cat_l1="Custom", cat_l2="Development"),
+                repo.next_template_drawing_number(cat_l2="Testing"),
+            ):
+                self.assertNotIn("/", dwg)
+                self.assertIn("-", dwg)
+
+            tpl2_id = int(res["templates"]["TPL-PROD-0002"])
+
+            import app as app_mod
+
+            ui_mod.input = _cap_input
+            try:
+                with mock.patch.object(app_mod, "DEFAULT_DB_PATH", db_file):
+                    ctrl = app_mod.main_page()
+                    ht = ctrl.harnesses_tab
+
+                    # Tab 1 column order: Legacy No is strictly between Title and Drawing / Rev
+                    col_names = [c["name"] for c in ht.table.columns]
+                    self.assertEqual(col_names[:3], ["title", "legacy_pn", "dwg_rev"])
+
+                    # Create a new harness from template and assign a legacy part/drawing number
+                    self.assertTrue(ctrl.builder_tab.create_new_harness(template_id=tpl2_id))
+                    legacy_inp = next(
+                        i for i in created_inputs
+                        if getattr(i, "label", "") == "Legacy Part / Drawing No"
+                    )
+                    self.assertEqual(legacy_inp.value, "")
+                    legacy_inp.value = "OLD-HARN-7788"
+                    for cb in legacy_inp._change_cbs:
+                        cb(types.SimpleNamespace(value="OLD-HARN-7788"))
+
+                    new_hid = ctrl.builder_tab.save_builder_as_new_drawing()
+                    assert new_hid is not None
+                    saved = repo.load_bundle(int(new_hid))
+                    assert saved is not None
+                    self.assertEqual(saved.harness.dwg_no, "STD-PROD-1000")
+                    self.assertNotIn("/", saved.harness.dwg_no)
+                    self.assertEqual(saved.harness.legacy_pn, "OLD-HARN-7788")
+
+                    # Committing a new revision preserves legacy_pn
+                    self.assertTrue(ctrl.builder_tab.load_harness_as_draft(int(new_hid)))
+                    self.assertEqual(legacy_inp.value, "OLD-HARN-7788")
+                    rev_b_id = ctrl.builder_tab.commit_new_revision()
+                    assert rev_b_id is not None
+                    rev_b = repo.load_bundle(int(rev_b_id))
+                    assert rev_b is not None
+                    self.assertEqual(rev_b.harness.dwg_no, "STD-PROD-1000-RB")
+                    self.assertEqual(rev_b.harness.legacy_pn, "OLD-HARN-7788")
+
+                    # Tab 1 Legacy No filter narrows rows accurately and clears via clear_filters()
+                    ht.f_legacy_inp.value = "7788"
+                    ht.refresh()
+                    self.assertEqual(
+                        {r["dwg_no"] for r in ht.table.rows},
+                        {"STD-PROD-1000", "STD-PROD-1000-RB"},
+                    )
+                    self.assertTrue(all(r["legacy_pn"] == "OLD-HARN-7788" for r in ht.table.rows))
+
+                    ht.f_legacy_inp.value = "NO-SUCH-LEGACY"
+                    ht.refresh()
+                    self.assertEqual(ht.table.rows, [])
+
+                    ht.clear_filters()
+                    self.assertEqual(ht.f_legacy_inp.value, "")
+                    self.assertEqual(len(ht.table.rows), 5)
+
+                    # Reports & SVG diagram display the legacy number
+                    svg_out = render_harness_diagram_svg(saved, conns_map, wires_map)
+                    self.assertIn("[Legacy: OLD-HARN-7788]", svg_out)
+                    mfg_html = render_manufacturing_overview_html(saved, conns_map, wires_map, diagram_svg=svg_out)
+                    atr_html = render_continuity_html_form(saved, conns_map, wires_map, diagram_svg=svg_out)
+                    self.assertIn("OLD-HARN-7788", mfg_html)
+                    self.assertIn("OLD-HARN-7788", atr_html)
+
+                    # Verify Tab 1 Length column label and compact width
+                    len_col = next(c for c in ht.table.columns if c["name"] == "length_m")
+                    self.assertEqual(len_col["label"], "Length")
+                    self.assertIn("max-width: 72px", len_col.get("style", ""))
+                    self.assertIn("max-width: 72px", len_col.get("headerStyle", ""))
+
+                    # Verify Builder layout: Drawing / Rev sits right before Legacy Part / Drawing No
+                    # in the extra row below the primary metadata row
+                    bt_src = (Path(__file__).resolve().parent.parent / "studio" / "views" / "builder_tab.py").read_text(encoding="utf-8")
+                    pos_hide_sw = bt_src.index('hide_nc_pins_sw = (')
+                    pos_dwg_rev = bt_src.index('dwg_rev_inp = ui.input("Drawing / Rev")')
+                    pos_legacy = bt_src.index('legacy_pn_inp = (')
+                    self.assertLess(pos_hide_sw, pos_dwg_rev)
+                    self.assertLess(pos_dwg_rev, pos_legacy)
+                    self.assertIn("with ui.row()", bt_src[pos_hide_sw:pos_dwg_rev])
+                    self.assertNotIn("with ui.row()", bt_src[pos_dwg_rev:pos_legacy])
+            finally:
+                ui_mod.input = orig_input
 
 
 if __name__ == "__main__":

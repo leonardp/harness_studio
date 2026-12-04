@@ -281,7 +281,7 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
         c1 = ConnectorSpec(id=1, part_number="C-DE9", name="DE-9", conn_type="D-Sub", subtype="female", pin_count=9, pins=[str(i) for i in range(1, 10)], rated_current_a=3.0)
         w1 = WireSpec(id=1, part_number="W-3C", name="3-Core", gauge="0.25 mm2", wire_type="Multi-core", colors=["WH", "BN", "GN"], rated_current_a=2.5)
         bundle = HarnessBundle(
-            harness=Harness(id=42, dwg_no="STD/PROD-1042", title="Artifact Test Harness", rev="A", length_m=0.75),
+            harness=Harness(id=42, dwg_no="STD-PROD-1042", title="Artifact Test Harness", rev="A", length_m=0.75),
             endpoints=[
                 HarnessEndpoint(id=1, harness_id=42, designator="X1", connector_id=1, role=EndpointRole.SOURCE, sort_order=1),
                 HarnessEndpoint(id=2, harness_id=42, designator="X2", connector_id=1, role=EndpointRole.ENDPOINT, sort_order=2),
@@ -309,7 +309,7 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
         atr_html = render_continuity_html_form(bundle, {1: c1}, {1: w1}, diagram_svg=svg)
         mfg_html = render_manufacturing_overview_html(bundle, {1: c1}, {1: w1}, diagram_svg=svg)
 
-        expected_zip_url = "/reports/artifacts_42_STD_PROD-1042_A.zip"
+        expected_zip_url = "/reports/artifacts_42_STD-PROD-1042_A.zip"
         self.assertIn(expected_zip_url, atr_html)
         self.assertIn("Download Artifacts (.zip)", atr_html)
         self.assertIn(expected_zip_url, mfg_html)
@@ -362,7 +362,7 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
         conns_map = {1: ConnectorSpec(id=1, part_number="CONN-2P", name="2-Pin", conn_type="Header", subtype="female", pin_count=2, pins=["1", "2"])}
         wires_map = {1: WireSpec(id=1, part_number="WIRE-2C", name="2-Core", gauge="0.25 mm2", wire_type="Multi-core", colors=["RD", "BK"])}
         bundle = HarnessBundle(
-            harness=Harness(dwg_no="STD/PROD-1050", rev="A", title="MD Notes Test", length_m=0.5, tol_m=0.02, notes=md_notes),
+            harness=Harness(dwg_no="STD-PROD-1050", rev="A", title="MD Notes Test", length_m=0.5, tol_m=0.02, notes=md_notes),
             endpoints=[
                 HarnessEndpoint(id=1, harness_id=1, designator="X1", connector_id=1, role=EndpointRole.SOURCE, sort_order=1),
                 HarnessEndpoint(id=2, harness_id=1, designator="X2", connector_id=1, role=EndpointRole.ENDPOINT, sort_order=2),
@@ -405,7 +405,7 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
         c1 = ConnectorSpec(id=1, name="4P", conn_type="Header", subtype="female", pin_count=4, rated_current_a=3.0)
         w1 = WireSpec(id=1, name="4x0.25", wirecount=4, gauge="0.25 mm2", colors=["BK", "RD", "YE", "BU"])
         bundle = HarnessBundle(
-            harness=Harness(id=1, dwg_no="STD/PROD-1060", title="DMM Test", rev="A", length_m=0.5),
+            harness=Harness(id=1, dwg_no="STD-PROD-1060", title="DMM Test", rev="A", length_m=0.5),
             endpoints=[
                 HarnessEndpoint(id=1, harness_id=1, designator="X1", connector_id=1, role=EndpointRole.SOURCE, sort_order=1),
                 HarnessEndpoint(id=2, harness_id=1, designator="X2", connector_id=1, role=EndpointRole.ENDPOINT, sort_order=2),
@@ -445,7 +445,7 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
         c1 = ConnectorSpec(id=1, part_number="C-2P", name="2-Pin", conn_type="Header", subtype="female", pin_count=2, rated_current_a=3.0)
         w1 = WireSpec(id=1, part_number="W-2C", name="2-Core", gauge="0.25 mm2", wire_type="Multi-core", colors=["RD", "BK"], rated_current_a=2.5)
         bundle = HarnessBundle(
-            harness=Harness(id=7, dwg_no="STD/PROD-1070", title="Dual Length Harness", rev="A", length_m=1.25, tol_m=0.125),
+            harness=Harness(id=7, dwg_no="STD-PROD-1070", title="Dual Length Harness", rev="A", length_m=1.25, tol_m=0.125),
             endpoints=[
                 HarnessEndpoint(id=1, harness_id=7, designator="X1", connector_id=1, role=EndpointRole.SOURCE, sort_order=1),
                 HarnessEndpoint(id=2, harness_id=7, designator="X2", connector_id=1, role=EndpointRole.ENDPOINT, sort_order=2),

@@ -164,14 +164,14 @@ class TestHarnessSearchApi(unittest.TestCase):
             bootstrap_all(db_file)
             repo2 = HarnessRepository(db_file)
             subset_resp = search_compatible_harnesses_payload(repo2, {"pairs": [["1", "1"]], "exact": False})
-            self.assertIn("TPL/PROD-0002", {m["dwg_no"] for m in subset_resp["matches"]})
+            self.assertIn("TPL-PROD-0002", {m["dwg_no"] for m in subset_resp["matches"]})
 
             exact_resp = search_compatible_harnesses_payload(repo2, {"pairs": [["1", "1"]], "exact": True})
-            self.assertNotIn("TPL/PROD-0002", {m["dwg_no"] for m in exact_resp["matches"]})
+            self.assertNotIn("TPL-PROD-0002", {m["dwg_no"] for m in exact_resp["matches"]})
 
             all_nine = [[str(i), str(i)] for i in range(1, 10)]
             exact_full = search_compatible_harnesses_payload(repo2, {"pairs": all_nine, "exact": True})
-            self.assertEqual([m["dwg_no"] for m in exact_full["matches"]], ["TPL/PROD-0002"])
+            self.assertEqual([m["dwg_no"] for m in exact_full["matches"]], ["TPL-PROD-0002"])
 
     def test_search_client_cli_pairs_and_html_links(self) -> None:
         from search_client import build_overview_html, normalize_base_url, parse_cli_pairs
@@ -390,51 +390,51 @@ class TestHarnessSearchApi(unittest.TestCase):
             # TPL-0003: X1:1->X4:7, X1:2->X4:2, X1:6->X2:1, X1:7->X3:1
             # 1:6 matches via X2 (and exact=True ALSO matches because X2 itself only has 1:6)
             resp_1_6 = search_compatible_harnesses_payload(repo2, {"pairs": [["1", "6"]], "exact": False})
-            m_1_6 = [m for m in resp_1_6["matches"] if m["dwg_no"] == "TPL/PROD-0003"]
+            m_1_6 = [m for m in resp_1_6["matches"] if m["dwg_no"] == "TPL-PROD-0003"]
             self.assertEqual(len(m_1_6), 1)
             self.assertEqual(m_1_6[0]["matched_connectors"], ["X2"])
 
             resp_1_6_exact = search_compatible_harnesses_payload(repo2, {"pairs": [["1", "6"]], "exact": True})
-            m_1_6_ex = [m for m in resp_1_6_exact["matches"] if m["dwg_no"] == "TPL/PROD-0003"]
+            m_1_6_ex = [m for m in resp_1_6_exact["matches"] if m["dwg_no"] == "TPL-PROD-0003"]
             self.assertEqual(len(m_1_6_ex), 1)
             self.assertEqual(m_1_6_ex[0]["matched_connectors"], ["X2"])
 
             # 6:1 matches via X1 (subset), NOT exact (X1 also has 1:7, 2:2, 7:1)
             resp_6_1 = search_compatible_harnesses_payload(repo2, {"pairs": [["6", "1"]], "exact": False})
-            m_6_1 = [m for m in resp_6_1["matches"] if m["dwg_no"] == "TPL/PROD-0003"]
+            m_6_1 = [m for m in resp_6_1["matches"] if m["dwg_no"] == "TPL-PROD-0003"]
             self.assertEqual(len(m_6_1), 1)
             self.assertEqual(m_6_1[0]["matched_connectors"], ["X1"])
 
             resp_6_1_exact = search_compatible_harnesses_payload(repo2, {"pairs": [["6", "1"]], "exact": True})
-            self.assertNotIn("TPL/PROD-0003", {m["dwg_no"] for m in resp_6_1_exact["matches"]})
+            self.assertNotIn("TPL-PROD-0003", {m["dwg_no"] for m in resp_6_1_exact["matches"]})
 
             # 1:6 AND 6:1 together MUST NOT match TPL-0003 (no single connector sees both!)
             resp_both = search_compatible_harnesses_payload(repo2, {"pairs": [["1", "6"], ["6", "1"]], "exact": False})
-            self.assertNotIn("TPL/PROD-0003", {m["dwg_no"] for m in resp_both["matches"]})
+            self.assertNotIn("TPL-PROD-0003", {m["dwg_no"] for m in resp_both["matches"]})
 
             filtered_both, err_b = filter_harnesses_by_pin_spec(repo2, all_h, pins_raw="1:6 6:1", exact=False)
             self.assertIsNone(err_b)
-            self.assertNotIn("TPL/PROD-0003", {h.dwg_no for h in filtered_both})
+            self.assertNotIn("TPL-PROD-0003", {h.dwg_no for h in filtered_both})
 
             # Full X1 perspective matches exact; flipping pin 6 breaks perspective consistency
             resp_x1_full = search_compatible_harnesses_payload(
                 repo2,
                 {"pairs": [["1", "7"], ["2", "2"], ["6", "1"], ["7", "1"]], "exact": True},
             )
-            self.assertEqual([m["dwg_no"] for m in resp_x1_full["matches"]], ["TPL/PROD-0003"])
+            self.assertEqual([m["dwg_no"] for m in resp_x1_full["matches"]], ["TPL-PROD-0003"])
             self.assertEqual(resp_x1_full["matches"][0]["matched_connectors"], ["X1"])
 
             resp_x1_flipped = search_compatible_harnesses_payload(
                 repo2,
                 {"pairs": [["1", "7"], ["2", "2"], ["1", "6"], ["7", "1"]], "exact": False},
             )
-            self.assertNotIn("TPL/PROD-0003", {m["dwg_no"] for m in resp_x1_flipped["matches"]})
+            self.assertNotIn("TPL-PROD-0003", {m["dwg_no"] for m in resp_x1_flipped["matches"]})
 
             # X4 perspective: 7:1 and 2:2 exact match
             resp_x4 = search_compatible_harnesses_payload(
                 repo2, {"pairs": [["7", "1"], ["2", "2"]], "exact": True}
             )
-            self.assertEqual([m["dwg_no"] for m in resp_x4["matches"]], ["TPL/PROD-0003"])
+            self.assertEqual([m["dwg_no"] for m in resp_x4["matches"]], ["TPL-PROD-0003"])
             self.assertEqual(resp_x4["matches"][0]["matched_connectors"], ["X4"])
 
         # Same-connector loop constraint:

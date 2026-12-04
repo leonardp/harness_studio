@@ -24,7 +24,7 @@ Harness Studio is a modular Python + NiceGUI web application backed by SQLite, w
 │   └── views/
 │       ├── __init__.py
 │       ├── tabs.py                    # Role-aware top tab strip builder (5 tabs for editor/admin; Tab 1 for viewer)
-│       ├── harnesses_tab.py           # Tab 1: Harnesses view (Connectors-first & newest-rev filters), Viewer pin-pair search, gallery & delete modals
+│       ├── harnesses_tab.py           # Tab 1: Harnesses view (Connectors-first, Legacy No & newest-rev filters), Viewer pin-pair search, gallery & delete modals
 │       ├── builder_draft.py           # Pure draft-state, longest-cable length, pin/core, signal-filtering, and drawing-numbering helpers
 │       ├── builder_pin_table.py       # Tab 2 Pin-Mapping & Netlist section (Quick-Add 1-to-N, 1:1 loops, resistors, Auto-Map, Batch Wire)
 │       ├── builder_tab.py             # Tab 2 coordinator (100% draft-staged editing, wire lengths, Markdown preview, revert, preview, save/revision)
@@ -78,7 +78,7 @@ Persistence:          SQLite (./harness_studio.db)
 
 ## 3. Clean-Slate SQLite Schema, Revisions & Shared Union-Find Graph
 
-All persistent state lives in SQLite (`./harness_studio.db` by default, configurable via `HARNESS_DB_PATH`; rendered HTML reports default to `./`, configurable via `HARNESS_REPORTS_DIR`) with `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA foreign_keys = ON`, and `PRAGMA busy_timeout = 5000` applied on every connection via the shared `configure_sqlite_connection()` helper (`studio/harness.py` and `studio/catalog.py`). `studio/catalog.py` creates empty tables only—all starter connectors (with paired unshielded and `CASE`/`SHLD` DE-9 variants), wires (with paired unshielded and `-SHLD` multi-core variants), signal groups, and templates (`TPL/PROD-0001`..`TPL/PROD-0003`) live exclusively in `bootstrap.py`.
+All persistent state lives in SQLite (`./harness_studio.db` by default, configurable via `HARNESS_DB_PATH`; rendered HTML reports default to `./`, configurable via `HARNESS_REPORTS_DIR`) with `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA foreign_keys = ON`, and `PRAGMA busy_timeout = 5000` applied on every connection via the shared `configure_sqlite_connection()` helper (`studio/harness.py` and `studio/catalog.py`). `studio/catalog.py` creates empty tables only—all starter connectors (with paired unshielded and `CASE`/`SHLD` DE-9 variants), wires (with paired unshielded and `-SHLD` multi-core variants), signal groups, and templates (`TPL-PROD-0001`..`TPL-PROD-0003`) live exclusively in `bootstrap.py`.
 
 Because Tab 2 is 100% draft-staged, `HarnessRepository` stays lean and focused on whole-drawing reads (`load_bundle`, `list_harnesses`, `connector_ids_by_harness`), saves (`upsert_harness`, `upsert_endpoint`, `upsert_cable`, `replace_connections`, `set_pin_label`/`set_pin_labels`), numbering (`next_drawing_number`, `next_template_drawing_number`, `next_revision_for_base`), gallery updates (`list_harness_images`, `replace_harness_images`), and admin deletion (`delete_harness`). All drawings and templates share a unified uppercase alphabetic revision sequence (`A → B → … → Z → AA`, normalized by `normalize_alpha_revision()` and `next_revision_label()`).
 

@@ -121,6 +121,7 @@ def build_builder_tab(
                 "dwg_no": str(state.dwg_no or next_dwg_for_type(repo, cat1_now, cat2_now)),
                 "title": str(title_inp.value or "").strip(),
                 "rev": str(state.rev or DEFAULT_REV),
+                "legacy_pn": str(legacy_pn_inp.value or "").strip(),
                 "cat_l1": cat1_now,
                 "cat_l2": cat2_now,
                 "length_m": (_init_len := float(len_inp.value if len_inp.value is not None else 0.50)),
@@ -145,6 +146,7 @@ def build_builder_tab(
         d["dwg_no"] = str(state.dwg_no or d.get("dwg_no") or "").strip()
         d["title"] = str(title_inp.value or "").strip()
         d["rev"] = str(state.rev or d.get("rev") or "A").strip()
+        d["legacy_pn"] = str(legacy_pn_inp.value or "").strip()
         d["cat_l1"] = normalize_cat_l1(str(cat1_sel.value or d.get("cat_l1") or "Standard"))
         d["cat_l2"] = normalize_cat_l2(str(cat2_sel.value or d.get("cat_l2") or "Production"))
         if d.get("cables"):
@@ -250,7 +252,6 @@ def build_builder_tab(
 
             with ui.row().classes("w-full items-center gap-2 flex-wrap"):
                 title_inp = ui.input("Title").classes("flex-1 min-w-44").props("dense outlined")
-                dwg_rev_inp = ui.input("Drawing / Rev").classes("w-52 font-mono").props("dense outlined readonly bg-color=grey-2").tooltip("Auto-generated Drawing No & Revision (read-only)")
                 cat1_sel = ui.select(CAT_L1_OPTIONS, label="Type", value="Standard").classes("w-36").props("dense outlined")
                 cat2_sel = ui.select(CAT_L2_OPTIONS, label="Stage", value="Production").classes("w-44").props("dense outlined")
                 len_inp = (
@@ -269,6 +270,15 @@ def build_builder_tab(
                     ui.switch("Hide unconnected pins", value=False)
                     .props("dense")
                     .tooltip("Omit unconnected (NC) connector pins from the SVG wiring diagram")
+                )
+
+            with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                dwg_rev_inp = ui.input("Drawing / Rev").classes("w-52 font-mono").props("dense outlined readonly bg-color=grey-2").tooltip("Auto-generated Drawing No & Revision (read-only)")
+                legacy_pn_inp = (
+                    ui.input("Legacy Part / Drawing No", placeholder="e.g. OLD-CAB-0042")
+                    .classes("w-72 font-mono")
+                    .props("dense outlined clearable")
+                    .tooltip("Optional legacy part or drawing number for cross-reference and search")
                 )
 
             with ui.column().classes("w-full gap-1 pt-1"):
@@ -319,6 +329,7 @@ def build_builder_tab(
                     _on_meta_field_edit()
 
                 title_inp.on_value_change(_on_meta_field_edit)
+                legacy_pn_inp.on_value_change(_on_meta_field_edit)
                 len_inp.on_value_change(_on_overall_len_edit)
                 tol_inp.on_value_change(_on_meta_field_edit)
                 hide_nc_pins_sw.on_value_change(_on_meta_field_edit)
@@ -589,6 +600,7 @@ def build_builder_tab(
             try:
                 _set_builder_dwg_rev(bundle.harness.dwg_no, bundle.harness.rev)
                 title_inp.value = bundle.harness.title
+                legacy_pn_inp.value = bundle.harness.legacy_pn or ""
                 cat1_sel.value = normalize_cat_l1(bundle.harness.cat_l1)
                 cat2_sel.value = normalize_cat_l2(bundle.harness.cat_l2)
                 len_inp.value = bundle.harness.length_m
@@ -719,6 +731,7 @@ def build_builder_tab(
             "dwg_no": dwg,
             "title": "",
             "rev": rev,
+            "legacy_pn": "",
             "cat_l1": norm_cat1,
             "cat_l2": norm_cat2,
             "length_m": (_eff_empty_len := float(length_m) if length_m and float(length_m) > 0 else 0.50),
@@ -829,6 +842,7 @@ def build_builder_tab(
                 dwg_no=dwg_no,
                 title=title,
                 rev=rev,
+                legacy_pn=str(draft.get("legacy_pn") or "").strip(),
                 cat_l1=cat_l1,
                 cat_l2=cat_l2,
                 length_m=length_m,

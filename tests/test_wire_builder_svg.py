@@ -111,7 +111,7 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
                 root = ET.fromstring(svg)
                 self.assertTrue(root.tag.endswith("svg"))
 
-            tpl2_id = int(res["templates"]["TPL/PROD-0002"])
+            tpl2_id = int(res["templates"]["TPL-PROD-0002"])
             b2 = repo.load_bundle(tpl2_id)
             assert b2 is not None
             w_id = b2.cables[0].wire_id
@@ -179,7 +179,7 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
             repo = HarnessRepository(db_file)
             conns_map, wires_map = load_catalog_maps(db_file)
 
-            b1 = repo.load_bundle(int(res["templates"]["TPL/PROD-0001"]))
+            b1 = repo.load_bundle(int(res["templates"]["TPL-PROD-0001"]))
             assert b1 is not None
             svg1 = render_harness_diagram_svg(b1, conns_map, wires_map)
             root = ET.fromstring(svg1)
@@ -216,7 +216,7 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
             repo = HarnessRepository(db_file)
             conns_map, wires_map = load_catalog_maps(db_file)
 
-            tpl1_id = int(res["templates"]["TPL/PROD-0001"])
+            tpl1_id = int(res["templates"]["TPL-PROD-0001"])
             b1 = repo.load_bundle(tpl1_id)
             assert b1 is not None
             wid = b1.cables[0].wire_id
@@ -310,7 +310,7 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
 
             repo = HarnessRepository(db_file)
             hid = repo.upsert_harness(
-                Harness(dwg_no="STD/PROD-1200", title="Sparse DE-9", rev="A", hide_unconnected_pins=False)
+                Harness(dwg_no="STD-PROD-1200", title="Sparse DE-9", rev="A", hide_unconnected_pins=False)
             )
             repo.upsert_endpoint(HarnessEndpoint(harness_id=hid, designator="X1", connector_id=c9, role=EndpointRole.SOURCE, sort_order=1))
             repo.upsert_endpoint(HarnessEndpoint(harness_id=hid, designator="X2", connector_id=c9, role=EndpointRole.ENDPOINT, sort_order=2))

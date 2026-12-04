@@ -335,7 +335,7 @@ def format_type_stage_drawing_number(
 ) -> str:
     t_code = type_code_for_cat_l1(cat_l1)
     s_code = stage_code_for_cat_l2(cat_l2)
-    return f"{t_code}/{s_code}-{int(seq_num):0{width}d}"
+    return f"{t_code}-{s_code}-{int(seq_num):0{width}d}"
 
 
 _ALPHA_REV_RE = re.compile(r"^[A-Z]+$")
@@ -376,6 +376,7 @@ class Harness:
     dwg_no: str
     title: str
     rev: str = "A"
+    legacy_pn: str = ""
     cat_l1: str = "Standard"
     cat_l2: str = "Prod"
     length_m: float = 0.50
@@ -511,6 +512,7 @@ CREATE TABLE IF NOT EXISTS harnesses (
     dwg_no      TEXT NOT NULL UNIQUE,
     title       TEXT NOT NULL,
     rev         TEXT NOT NULL DEFAULT 'A',
+    legacy_pn   TEXT NOT NULL DEFAULT '',
     cat_l1      TEXT NOT NULL DEFAULT 'Standard',
     cat_l2      TEXT NOT NULL DEFAULT 'Prod',
     length_m    REAL NOT NULL DEFAULT 0.50,
@@ -960,7 +962,7 @@ class HarnessRepository:
         nums: list[int] = []
         for r in rows:
             dwg = str(r["dwg_no"] or "").strip()
-            is_tpl = str(r["cat_l1"] or "").strip().lower() == "template" or dwg.upper().startswith("TPL/")
+            is_tpl = str(r["cat_l1"] or "").strip().lower() == "template" or dwg.upper().startswith("TPL-")
             if is_tpl != templates_only:
                 continue
             m = re.search(r"-(\d+)(?:-R[A-Za-z0-9]+(?:-\d+)?)?$", dwg)
@@ -1001,12 +1003,13 @@ class HarnessRepository:
 
     def upsert_harness(self, harness: Harness) -> int:
         with self.transaction() as conn:
+            legacy_val = str(harness.legacy_pn or "").strip()
+            hide_nc_int = 1 if harness.hide_unconnected_pins else 0
             if harness.id is not None:
-                hide_nc_int = 1 if harness.hide_unconnected_pins else 0
                 conn.execute(
                     """
                     UPDATE harnesses
-                    SET dwg_no = ?, title = ?, rev = ?, cat_l1 = ?, cat_l2 = ?,
+                    SET dwg_no = ?, title = ?, rev = ?, legacy_pn = ?, cat_l1 = ?, cat_l2 = ?,
                         length_m = ?, tol_m = ?, notes = ?, hide_unconnected_pins = ?,
                         updated_at = datetime('now')
                     WHERE id = ?
@@ -1015,6 +1018,7 @@ class HarnessRepository:
                         harness.dwg_no,
                         harness.title,
                         harness.rev,
+                        legacy_val,
                         harness.cat_l1,
                         harness.cat_l2,
                         harness.length_m,
@@ -1026,16 +1030,16 @@ class HarnessRepository:
                 )
                 harness_id = harness.id
             else:
-                hide_nc_int = 1 if harness.hide_unconnected_pins else 0
                 conn.execute(
                     """
                     INSERT INTO harnesses (
-                        dwg_no, title, rev, cat_l1, cat_l2, length_m, tol_m, notes, hide_unconnected_pins
+                        dwg_no, title, rev, legacy_pn, cat_l1, cat_l2, length_m, tol_m, notes, hide_unconnected_pins
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(dwg_no) DO UPDATE SET
                         title = excluded.title,
                         rev = excluded.rev,
+                        legacy_pn = excluded.legacy_pn,
                         cat_l1 = excluded.cat_l1,
                         cat_l2 = excluded.cat_l2,
                         length_m = excluded.length_m,
@@ -1048,6 +1052,7 @@ class HarnessRepository:
                         harness.dwg_no,
                         harness.title,
                         harness.rev,
+                        legacy_val,
                         harness.cat_l1,
                         harness.cat_l2,
                         harness.length_m,
@@ -1080,6 +1085,7 @@ class HarnessRepository:
             dwg_no=str(r["dwg_no"]),
             title=str(r["title"]),
             rev=str(r["rev"]),
+            legacy_pn=str(r["legacy_pn"] or ""),
             cat_l1=str(r["cat_l1"]),
             cat_l2=str(r["cat_l2"]),
             length_m=float(r["length_m"]),

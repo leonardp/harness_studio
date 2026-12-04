@@ -341,10 +341,10 @@ class TestMainPageAndSignalGroups(unittest.TestCase):
     def test_unified_drawing_rev_formatting_and_readonly_field(self) -> None:
         import re as _re
         from studio.harness import format_drawing_rev_label
-        self.assertEqual(format_drawing_rev_label("STD/PROD-1000", "A"), "STD/PROD-1000-RA")
-        self.assertEqual(format_drawing_rev_label("STD/PROD-1000-RB", "B"), "STD/PROD-1000-RB")
-        self.assertEqual(format_drawing_rev_label("TPL/PROD-0001", "A"), "TPL/PROD-0001-RA")
-        self.assertNotIn("(Rev ", format_drawing_rev_label("STD/PROD-1000", "A"))
+        self.assertEqual(format_drawing_rev_label("STD-PROD-1000", "A"), "STD-PROD-1000-RA")
+        self.assertEqual(format_drawing_rev_label("STD-PROD-1000-RB", "B"), "STD-PROD-1000-RB")
+        self.assertEqual(format_drawing_rev_label("TPL-PROD-0001", "A"), "TPL-PROD-0001-RA")
+        self.assertNotIn("(Rev ", format_drawing_rev_label("STD-PROD-1000", "A"))
         app_src = (Path(__file__).resolve().parent.parent / "studio" / "views" / "builder_tab.py").read_text(encoding="utf-8")
         self.assertIn('dwg_rev_inp = ui.input("Drawing / Rev")', app_src)
         self.assertIn("readonly", app_src)

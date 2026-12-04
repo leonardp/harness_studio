@@ -86,7 +86,7 @@ def normalize_cat_l1(val: str | None) -> str:
 
 def is_template_cat_or_dwg(cat_l1: str | None, dwg_no: str | None) -> bool:
     up = str(dwg_no or "").strip().upper()
-    return normalize_cat_l1(cat_l1) == "Template" or up.startswith("TPL/")
+    return normalize_cat_l1(cat_l1) == "Template" or up.startswith("TPL-")
 
 
 def normalize_cat_l2(val: str | None) -> str:

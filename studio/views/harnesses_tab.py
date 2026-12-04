@@ -311,6 +311,7 @@ class HarnessesTab:
                     .tooltip("Filter harnesses that include all selected connector(s)")
                 )
                 self.f_dwg_inp = ui.input(label="Drawing / Rev", placeholder="Filter...").classes("w-44").props("dense outlined clearable")
+                self.f_legacy_inp = ui.input(label="Legacy No", placeholder="Filter...").classes("w-44").props("dense outlined clearable")
                 self.f_title_inp = ui.input(label="Title", placeholder="Filter...").classes("w-48").props("dense outlined clearable")
                 self.f_cat1_sel = ui.select(
                     {"": "All (Standard / Custom / Template)", "Standard": "Standard", "Custom": "Custom", "Template": "Template"},
@@ -335,10 +336,19 @@ class HarnessesTab:
 
             cols = [
                 {"name": "title", "label": "Title", "field": "title", "sortable": True, "align": "left"},
+                {"name": "legacy_pn", "label": "Legacy No", "field": "legacy_pn", "sortable": True, "align": "left"},
                 {"name": "dwg_rev", "label": "Drawing / Rev", "field": "dwg_rev", "sortable": True, "align": "left"},
                 {"name": "cat_l1", "label": "Type", "field": "cat_l1", "sortable": True, "align": "left"},
                 {"name": "cat_l2", "label": "Stage", "field": "cat_l2", "sortable": True, "align": "left"},
-                {"name": "length_m", "label": "Overall Length (m)", "field": "length_m", "sortable": True, "align": "right"},
+                {
+                    "name": "length_m",
+                    "label": "Length",
+                    "field": "length_m",
+                    "sortable": True,
+                    "align": "right",
+                    "style": "width: 72px; max-width: 72px; white-space: nowrap;",
+                    "headerStyle": "width: 72px; max-width: 72px; white-space: nowrap;",
+                },
                 {"name": "image_count", "label": "Picture", "field": "image_count", "sortable": False, "align": "center"},
                 {"name": "html_url", "label": "ATR", "field": "html_url", "sortable": False, "align": "left"},
                 {"name": "mfg_url", "label": "Manufacturing Overview", "field": "mfg_url", "sortable": False, "align": "left"},
@@ -351,6 +361,14 @@ class HarnessesTab:
                 selection="single",
             ).classes("w-full text-xs").props("dense flat bordered separator=cell")
 
+            self.table.add_slot(
+                "body-cell-length_m",
+                r"""
+                <q-td :props="props" class="font-mono whitespace-nowrap">
+                    {{ Number(props.value).toFixed(2) }} m
+                </q-td>
+                """,
+            )
             self.table.add_slot(
                 "body-cell-image_count",
                 r"""
@@ -402,7 +420,7 @@ class HarnessesTab:
                 """,
             )
 
-            for el in (self.f_dwg_inp, self.f_title_inp, self.f_cat1_sel, self.f_cat2_sel, self.f_conn_sel, self.newest_rev_sw):
+            for el in (self.f_dwg_inp, self.f_legacy_inp, self.f_title_inp, self.f_cat1_sel, self.f_cat2_sel, self.f_conn_sel, self.newest_rev_sw):
                 el.on_value_change(lambda _e=None: self.refresh())
 
             if self._on_select_harness is not None:
@@ -421,6 +439,7 @@ class HarnessesTab:
         self._syncing_filters = True
         try:
             self.f_dwg_inp.value = ""
+            self.f_legacy_inp.value = ""
             self.f_title_inp.value = ""
             self.f_cat1_sel.value = ""
             self.f_cat2_sel.value = ""
@@ -463,6 +482,7 @@ class HarnessesTab:
                 self._syncing_filters = False
 
         f_dwg = str(self.f_dwg_inp.value or "").strip().lower()
+        f_legacy = str(self.f_legacy_inp.value or "").strip().lower()
         f_title = str(self.f_title_inp.value or "").strip().lower()
         f_cat1 = str(self.f_cat1_sel.value or "").strip().lower()
         f_cat2 = str(self.f_cat2_sel.value or "").strip().lower()
@@ -481,6 +501,7 @@ class HarnessesTab:
                 or f_dwg in format_drawing_rev_label(h.dwg_no, h.rev).lower()
                 or f_dwg in h.dwg_no.lower()
             )
+            and (not f_legacy or f_legacy in h.legacy_pn.lower())
             and (not f_title or f_title in h.title.lower())
             and (not f_cat1 or normalize_cat_l1(h.cat_l1).lower() == f_cat1)
             and (not f_cat2 or normalize_cat_l2(h.cat_l2).lower() == f_cat2)
@@ -541,6 +562,7 @@ class HarnessesTab:
                     "id": hid,
                     "dwg_no": h.dwg_no,
                     "dwg_rev": format_drawing_rev_label(h.dwg_no, h.rev),
+                    "legacy_pn": h.legacy_pn,
                     "title": h.title,
                     "rev": h.rev,
                     "cat_l1": normalize_cat_l1(h.cat_l1),

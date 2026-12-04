@@ -868,7 +868,7 @@ def _render_svg_layers(
         f'<rect x="0" y="0" width="{geo.canvas_w}" height="{geo.header_band_h - 8}" fill="#f8fafc"/>',
         f'<line x1="0" y1="{geo.header_band_h - 8}" x2="{geo.canvas_w}" y2="{geo.header_band_h - 8}" stroke="#e2e8f0" stroke-width="1"/>',
         f'<text x="18" y="25" font-size="14" font-weight="700" fill="#0f172a">'
-        f'{_esc(h.dwg_no)} (Rev {_esc(h.rev)}) — {_esc(h.title)}</text>',
+        f'{_esc(h.dwg_no)} (Rev {_esc(h.rev)})' + (f' [Legacy: {_esc(h.legacy_pn)}]' if h.legacy_pn else '') + f' — {_esc(h.title)}</text>',
         f'<text x="18" y="45" font-size="11" fill="#475569">'
         f'Length: {h.length_m:.2f} m (±{h.tol_m:.2f} m) · '
         f'Connectors: {len(inp.endpoints)} · Cables: {len(inp.cables)} · '

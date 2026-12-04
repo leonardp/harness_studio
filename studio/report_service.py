@@ -67,6 +67,7 @@ def _bundle_cache_sig(
         h.id,
         h.dwg_no,
         h.rev,
+        h.legacy_pn,
         h.title,
         h.notes,
         h.cat_l1,

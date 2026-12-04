@@ -31,6 +31,7 @@ class CompatibleHarnessMatch:
     dwg_no: str
     title: str
     rev: str
+    legacy_pn: str
     cat_l1: str
     cat_l2: str
     length_m: float
@@ -373,6 +374,7 @@ def find_compatible_harnesses_by_pairs(
                     dwg_no=h.dwg_no,
                     title=h.title,
                     rev=h.rev,
+                    legacy_pn=h.legacy_pn,
                     cat_l1=h.cat_l1,
                     cat_l2=h.cat_l2,
                     length_m=float(h.length_m),
@@ -481,6 +483,7 @@ def search_compatible_harnesses_payload(repo: HarnessRepository, payload: dict[s
                 "dwg_no": m.dwg_no,
                 "title": m.title,
                 "rev": m.rev,
+                "legacy_pn": m.legacy_pn,
                 "cat_l1": m.cat_l1,
                 "cat_l2": m.cat_l2,
                 "length_m": m.length_m,

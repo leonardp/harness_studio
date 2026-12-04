@@ -149,7 +149,7 @@ def bootstrap_component_library(db_path: Path = DEFAULT_DB_PATH) -> dict[str, li
 
 
 def populate_template_harnesses(db_path: Path = DEFAULT_DB_PATH) -> dict[str, int]:
-    """Populate the three bootstrap template harnesses (TPL/PROD-0001..TPL/PROD-0003) into SQLite."""
+    """Populate the three bootstrap template harnesses (TPL-PROD-0001..TPL-PROD-0003) into SQLite."""
     ensure_catalog_tables(db_path)
     repo = HarnessRepository(db_path)
 
@@ -167,7 +167,7 @@ def populate_template_harnesses(db_path: Path = DEFAULT_DB_PATH) -> dict[str, in
     created: dict[str, int] = {}
 
     # 1. Template 1 (< 1000): X1..X6 Molex KK 254 female (GND, +5V, TX, RX) daisy-chained via W1..W5 (0.25 mm2, 0.2 m, BK/RD/YE/BU)
-    dwg1 = "TPL/PROD-0001"
+    dwg1 = "TPL-PROD-0001"
     h1_id = repo.upsert_harness(
         Harness(
             dwg_no=dwg1,
@@ -226,7 +226,7 @@ def populate_template_harnesses(db_path: Path = DEFAULT_DB_PATH) -> dict[str, in
     created[dwg1] = h1_id
 
     # 2. Template 2 (< 1000): Simple D-Sub 9-pin Male to Female Extension Cable (0.5 m)
-    dwg2 = "TPL/PROD-0002"
+    dwg2 = "TPL-PROD-0002"
     h2_id = repo.upsert_harness(
         Harness(
             dwg_no=dwg2,
@@ -262,7 +262,7 @@ def populate_template_harnesses(db_path: Path = DEFAULT_DB_PATH) -> dict[str, in
 
     # 3. Template 3 (< 1000): Split bundle — single DE-9 on left (X1: pin 1 CAN_H, pin 2 CAN_L, pin 6 12V, pin 7 GND)
     #    connected via a single 4-wire cable bundle (W1) to Red Banana (+12V), Black Banana (GND), and DE-9 F (X4: CAN_H pin 7, CAN_L pin 2)
-    dwg3 = "TPL/PROD-0003"
+    dwg3 = "TPL-PROD-0003"
     h3_id = repo.upsert_harness(
         Harness(
             dwg_no=dwg3,

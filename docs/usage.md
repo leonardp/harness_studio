@@ -6,7 +6,7 @@ Harness Studio manages reusable connector/wire/signal catalogs, authors 1:1 conn
 
 ## 1. Bootstrapping Sample Data
 
-Before starting the web UI for the first time, optionally create and seed `./harness_studio.db` with the built-in component catalog (DE-9, Molex KK 254, Micro-Fit 3.0, 4 mm Banana, crimp ferrules, tinned leads, hookup/multi-core wires (with paired unshielded and `CASE`/`SHLD` variants for DE-9 connectors and multi-core cables), starter signal groups) and starter templates (`TPL/PROD-0001`, `TPL/PROD-0002`, `TPL/PROD-0003`):
+Before starting the web UI for the first time, optionally create and seed `./harness_studio.db` with the built-in component catalog (DE-9, Molex KK 254, Micro-Fit 3.0, 4 mm Banana, crimp ferrules, tinned leads, hookup/multi-core wires (with paired unshielded and `CASE`/`SHLD` variants for DE-9 connectors and multi-core cables), starter signal groups) and starter templates (`TPL-PROD-0001`, `TPL-PROD-0002`, `TPL-PROD-0003`):
 
 ```bash
 # Creates ./harness_studio.db in SQLite WAL mode (refuses to touch an existing DB file)
@@ -50,7 +50,7 @@ curl http://127.0.0.1:8081/healthz
 | Capability | Viewer (`--role viewer`) | Editor (`--role editor`) | Admin (`--role admin`, default) |
 | :--- | :---: | :---: | :---: |
 | **Visible Tabs** | Tab 1 (`Harnesses`) only, no top bar | All 5 tabs (`Harnesses` – `Signals`) | All 5 tabs (`Harnesses` – `Signals`) |
-| **Table Filters (`Connectors`, `Drawing / Rev`, `Title`, `Type`, `Stage`, `Newest revisions only`)** | Yes | Yes | Yes |
+| **Table Filters (`Connectors`, `Drawing / Rev`, `Legacy No`, `Title`, `Type`, `Stage`, `Newest revisions only`)** | Yes | Yes | Yes |
 | **UI Pin-Pair / Loop Search Panel (Tab 1)** | Yes | No *(use REST API / CLI)* | No *(use REST API / CLI)* |
 | **Health Probe (`GET /healthz`), Search API (`POST /api/harnesses/search`) & CLI** | Yes | Yes | Yes |
 | **Open ATR, Manufacturing Overview & Download Artifact Bundles (`.zip`)** | Yes | Yes | Yes |
@@ -71,7 +71,7 @@ Tab 5 (`5. Signals`) unifies signal groups and signal labels in one place with t
 
 Clicking a row in Tab 1 selects that drawing without switching tabs; click **Open in Builder** to jump to Tab 2 (`Harness Builder`). All editing in Tab 2 happens strictly in an in-memory **draft copy**—existing drawings in SQLite are never mutated in place. Opening a saved drawing loads a clean draft copy; click **Preview** / **Preview ATR** to inspect your changes, **Export ZIP** to download an unsaved draft bundle, **Revert** to discard unsaved edits, **Save as New Drawing** to create a new drawing number, or **Save as New Revision** to commit your draft edits into the next revision while keeping the original drawing untouched.
 
-In Tab 2, cut length (`Length (m)`) is an attribute of each wire (`W1`, `W2`, …); **Overall Length (m)** automatically updates to the longest wire in the harness, and **Length Tol (±m)** defaults to **10%** of overall length. Enable **Hide unconnected pins** in Tab 2 to omit unconnected (NC) connector pins from the SVG wiring diagram (connectors with hidden pins show a compact `N/M pins` note in their header; stored per drawing for previews, overviews, ATRs, and ZIP exports). Manufacturing & Assembly Notes support **Markdown** (headings, lists, tables, code blocks, links, task lists) rendered live via the **Markdown Preview** toggle and directly inside Manufacturing Overview and ATR HTML reports. All Standard, Custom, and Template drawings share a single uppercase alphabetic revision convention: new drawings start at revision `A` (`TYPE/STAGE-NNNN-RA`), and each subsequent revision increments cleanly (`-RB`, `-RC`, …, `-RZ`, `-RAA`).
+In Tab 2, cut length (`Length (m)`) is an attribute of each wire (`W1`, `W2`, …); **Overall Length (m)** automatically updates to the longest wire in the harness, and **Length Tol (±m)** defaults to **10%** of overall length. Enable **Hide unconnected pins** in Tab 2 to omit unconnected (NC) connector pins from the SVG wiring diagram (connectors with hidden pins show a compact `N/M pins` note in their header; stored per drawing for previews, overviews, ATRs, and ZIP exports). Manufacturing & Assembly Notes support **Markdown** (headings, lists, tables, code blocks, links, task lists) rendered live via the **Markdown Preview** toggle and directly inside Manufacturing Overview and ATR HTML reports. Each harness also includes an optional **Legacy Part / Drawing No** field (displayed and searchable in Tab 1 between `Title` and `Drawing / Rev`, carried across revisions, and shown on SVG diagrams, Manufacturing Overviews, and ATRs). All Standard, Custom, and Template drawings use hyphen-separated numbers (`STD-PROD-1000`, `CC-DEV-1000`, `TPL-PROD-0001`) and share a single uppercase alphabetic revision convention: new drawings start at revision `A` (`TYPE-STAGE-NNNN-RA`), and each subsequent revision increments cleanly (`-RB`, `-RC`, …, `-RZ`, `-RAA`).
 
 Each connector in Tab 2 carries a **Role** (`source`, `branch`, or `endpoint`) that sets its BOM category label (`Connector (source|branch|endpoint)`), provides the default origin connector for **Auto-Map 1:1**, **Add Net**, **Add Loop**, and **Batch Wire**, and acts as a topological tie-breaker (left-to-right: `source` → `branch` → `endpoint`) in the SVG layout engine.
 
@@ -109,10 +109,10 @@ Trigger downloads from the **Artifacts** (`Download .zip`) column or **Download 
 
 `search_client.py` queries `POST /api/harnesses/search` over HTTP and writes a standalone HTML table listing matched harnesses with direct links to their **Manufacturing Overview**, **ATR Report**, and **Artifacts (`Download .zip`)** bundle (all rendered on demand by the server).
 
-Search is **continuity-only** and evaluated from a **single connector's perspective**: resistive wires and terminating resistors are ignored so a resistor never matches a dead-short wire or plain jumper loop. Plain connections and loops are collapsed via Union-Find into per-connector views (`local_pin : remote_pin` directed pairs plus loops on that same connector). A harness matches if **at least one** connector satisfies the entire query from its own perspective (for example, on `TPL/PROD-0003`, `1:6` matches via `X2` and `6:1` matches via `X1`, while `1:6 6:1` does not match because no single connector sees both):
+Search is **continuity-only** and evaluated from a **single connector's perspective**: resistive wires and terminating resistors are ignored so a resistor never matches a dead-short wire or plain jumper loop. Plain connections and loops are collapsed via Union-Find into per-connector views (`local_pin : remote_pin` directed pairs plus loops on that same connector). A harness matches if **at least one** connector satisfies the entire query from its own perspective (for example, on `TPL-PROD-0003`, `1:6` matches via `X2` and `6:1` matches via `X1`, while `1:6 6:1` does not match because no single connector sees both):
 
 * **Subset matching (default):** Matches any harness where at least one connector sees *at least* the requested directed pairs and local loops.
-* **Exact matching (`--exact`):** Matches any harness where at least one connector's own continuity pairs and loops equal the requested sets with *no extra nets on that connector* (e.g., `1:6 --exact` matches `TPL/PROD-0003` via `X2`).
+* **Exact matching (`--exact`):** Matches any harness where at least one connector's own continuity pairs and loops equal the requested sets with *no extra nets on that connector* (e.g., `1:6 --exact` matches `TPL-PROD-0003` via `X2`).
 
 ### CLI Options
 
@@ -127,13 +127,13 @@ Search is **continuity-only** and evaluated from a **single connector's perspect
 ### Examples
 
 ```bash
-# Subset match on D-Sub DE-9 extension TPL/PROD-0002 (matches TPL/PROD-0002)
+# Subset match on D-Sub DE-9 extension TPL-PROD-0002 (matches TPL-PROD-0002)
 python search_client.py 1:1 -o subset_1_1.html
 
-# Exact match on 1:1 only (omits TPL/PROD-0002 because it also connects pins 2..9)
+# Exact match on 1:1 only (omits TPL-PROD-0002 because it also connects pins 2..9)
 python search_client.py 1:1 --exact -o exact_1_1.html
 
-# Exact match with all 9 straight-through DE-9 pairs (matches TPL/PROD-0002)
+# Exact match with all 9 straight-through DE-9 pairs (matches TPL-PROD-0002)
 python search_client.py 1..9 --exact -o exact_de9_full.html
 
 # Query a viewer instance running on port 8081
