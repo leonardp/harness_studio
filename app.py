@@ -285,21 +285,44 @@ def main_page() -> StudioController:
     )
 
 
-if __name__ in {"__main__", "__mp_main__"}:
+def main(argv: list[str] | None = None, *, default_role: str | None = None) -> None:
+    """CLI entrypoint launching Harness Studio with optional role preset."""
+    global _APP_ROLE_CLI
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
-    _role_val, _forwarded_args = parse_cli_args(sys.argv[1:])
-    _APP_ROLE_CLI = _role_val
-    sys.argv = [sys.argv[0], *_forwarded_args]
-    _run_kwargs = build_run_kwargs()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if default_role in VALID_APP_ROLES and not any(
+        tok == "--role" or tok.startswith("--role=") for tok in raw_argv
+    ):
+        raw_argv = ["--role", default_role, *raw_argv]
+    role_val, forwarded_args = parse_cli_args(raw_argv)
+    _APP_ROLE_CLI = role_val
+    sys.argv = [sys.argv[0], *forwarded_args]
+    run_kwargs = build_run_kwargs()
     logger.info(
         "startup role=%s db=%s host=%s port=%s reload=%s",
         get_app_role(),
         DEFAULT_DB_PATH,
-        _run_kwargs.get("host", "default"),
-        _run_kwargs.get("port", "default"),
-        _run_kwargs["reload"],
+        run_kwargs.get("host", "default"),
+        run_kwargs.get("port", "default"),
+        run_kwargs["reload"],
     )
-    ui.run(**_run_kwargs)
+    ui.run(**run_kwargs)
+
+
+def main_viewer(argv: list[str] | None = None) -> None:
+    main(argv, default_role="viewer")
+
+
+def main_editor(argv: list[str] | None = None) -> None:
+    main(argv, default_role="editor")
+
+
+def main_admin(argv: list[str] | None = None) -> None:
+    main(argv, default_role="admin")
+
+
+if __name__ in {"__main__", "__mp_main__"}:
+    main()

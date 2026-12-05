@@ -1,0 +1,38 @@
+[project]
+name = "harness-studio"
+version = "0.1.0"
+description = "Browser-based Harness Engineering Studio (NiceGUI + SQLite)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "nicegui>=2.0",
+    "fastapi>=0.109",
+    "markdown2>=2.4",
+    "requests>=2.31",
+]
+
+[project.scripts]
+harness-studio = "app:main"
+harness-studio-viewer = "app:main_viewer"
+harness-studio-editor = "app:main_editor"
+harness-studio-admin = "app:main_admin"
+harness-studio-bootstrap = "bootstrap:main"
+harness-studio-search = "search_client:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["app", "bootstrap", "search_client"]
+
+[tool.setuptools.packages.find]
+include = ["studio*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

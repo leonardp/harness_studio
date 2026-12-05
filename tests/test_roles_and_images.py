@@ -63,6 +63,52 @@ class TestRolesAndHarnessImages(unittest.TestCase):
         self.assertEqual(app_mod.get_app_role(), "admin")
         self.assertEqual(app_mod._CLI_PORT, 8083)
 
+
+    def test_console_entrypoints_and_flake_manifest_parity(self) -> None:
+        import re as _re
+        app_mod = self.app_mod
+        calls: list[dict[str, object]] = []
+
+        def _fake_run(**kwargs):
+            calls.append(kwargs)
+
+        with patch.object(app_mod.ui, "run", side_effect=_fake_run):
+            app_mod.main_viewer(["--port", "8081"])
+            self.assertEqual(app_mod.get_app_role(), "viewer")
+            self.assertEqual(calls[-1]["port"], 8081)
+            self.assertEqual(calls[-1]["title"], "Harness Studio (Viewer)")
+
+            app_mod.main_editor(["--port", "8082"])
+            self.assertEqual(app_mod.get_app_role(), "editor")
+            self.assertEqual(calls[-1]["port"], 8082)
+
+            app_mod.main_admin(["--port", "8083"])
+            self.assertEqual(app_mod.get_app_role(), "admin")
+            self.assertEqual(calls[-1]["port"], 8083)
+
+            # Explicit --role on CLI overrides the wrapper default
+            app_mod.main_viewer(["--role", "editor", "--port", "8090"])
+            self.assertEqual(app_mod.get_app_role(), "editor")
+            self.assertEqual(calls[-1]["port"], 8090)
+
+        root = Path(__file__).resolve().parent.parent
+        pyproject_src = (root / "pyproject.toml").read_text(encoding="utf-8")
+        flake_src = (root / "flake.nix").read_text(encoding="utf-8")
+        script_bins = set(_re.findall(r"^(harness-studio[a-z-]*)\s*=", pyproject_src, flags=_re.MULTILINE))
+        flake_bins = set(_re.findall(r'mkApp\s+"(harness-studio[a-z-]*)"', flake_src))
+        self.assertEqual(
+            script_bins,
+            {
+                "harness-studio",
+                "harness-studio-viewer",
+                "harness-studio-editor",
+                "harness-studio-admin",
+                "harness-studio-bootstrap",
+                "harness-studio-search",
+            },
+        )
+        self.assertEqual(flake_bins, script_bins)
+
     def test_harness_image_storage_revision_copy_and_report_rendering(self) -> None:
         png_bytes = base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="

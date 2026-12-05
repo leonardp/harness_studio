@@ -24,6 +24,24 @@ python search_client.py 1:2,4 -u 127.0.0.1:8081 -o fanout.html
 python search_client.py --loop 4:6 --loop 7:8 --exact -u 127.0.0.1:8081 -o loopbacks.html
 ```
 
+## Nix Flake & `uv` Workflow
+
+```bash
+# Enter dev shell and generate uv.lock once (required before `nix build` / `nix run`)
+nix develop
+uv lock
+
+# Run directly via Nix apps
+nix run .#bootstrap -- --reset
+nix run .#viewer -- --port 8081
+nix run .#editor -- --port 8082
+nix run .#admin  -- --port 8083
+nix run .#search -- 1:1 2:4 -u 127.0.0.1:8081 -o matches.html
+
+# Or run inside the dev shell via uv
+uv run harness-studio-viewer --port 8081
+```
+
 ## Documentation
 
 * **[Architecture Overview](docs/architecture.md):** Package layout, 4-phase topological SVG renderer (`studio/diagram.py`), uniform image scaling (`probe_image_dimensions()`), shared Union-Find net graph, clean-slate SQLite WAL schema, RBAC model, LRU-cached report & ZIP pipeline, and testing design.
