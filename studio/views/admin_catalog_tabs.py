@@ -273,97 +273,70 @@ def build_admin_catalog_tabs(
 
 
 
+    def _set_editor_mode(
+        *,
+        item_id: int | None,
+        entity_label: str,
+        badge_el: Any,
+        save_btn: Any,
+        copy_btn: Any,
+    ) -> int | None:
+        if item_id is not None and can_update:
+            badge_el.text = f"Editing #{item_id}"
+            badge_el.props("color=secondary")
+            save_btn.text = f"Update {entity_label}"
+            copy_btn.visible = True
+            return item_id
+        badge_el.text = f"Copied from #{item_id} (Add New)" if item_id is not None else f"New {entity_label}"
+        badge_el.props("color=primary")
+        save_btn.text = f"Create {entity_label}"
+        copy_btn.visible = False
+        return None
+
     def _populate_connector_editor(cid: int | None) -> None:
         conns_map, _ = load_catalog_maps(db_path)
-        if cid is not None and cid in conns_map:
-            c = conns_map[cid]
-            if can_update:
-                state.conn_id = cid
-                conn_mode_badge.text = f"Editing #{cid}"
-                conn_mode_badge.props("color=secondary")
-                save_conn_btn.text = "Update Connector"
-                save_conn_copy_btn.visible = True
-            else:
-                state.conn_id = None
-                conn_mode_badge.text = f"Copied from #{cid} (Add New)"
-                conn_mode_badge.props("color=primary")
-                save_conn_btn.text = "Create Connector"
-                save_conn_copy_btn.visible = False
-            comp_conn_pn.value = c.part_number
-            comp_conn_alt_pn.value = ", ".join(c.alt_part_numbers)
-            comp_conn_name.value = c.name
-            comp_conn_type.value = c.conn_type
-            comp_conn_sub.value = c.subtype
-            comp_conn_pins_cnt.value = c.pin_count
-            comp_conn_cur_a.value = float(c.rated_current_a)
-            comp_conn_pins_csv.value = ", ".join(normalize_numeric_pins(c.pins, c.pin_count))
-            comp_conn_has_case.value = bool(c.has_case)
-            state.conn_img_blob = bytes(c.image_blob)
-            state.conn_img_mime = c.image_mime
-            comp_conn_img.value = c.image_path
-        else:
-            state.conn_id = None
-            conn_mode_badge.text = "New Connector"
-            conn_mode_badge.props("color=primary")
-            save_conn_btn.text = "Create Connector"
-            save_conn_copy_btn.visible = False
-            comp_conn_pn.value = ""
-            comp_conn_alt_pn.value = ""
-            comp_conn_name.value = ""
-            comp_conn_type.value = "D-Sub"
-            comp_conn_sub.value = "female"
-            comp_conn_pins_cnt.value = 4
-            comp_conn_cur_a.value = 3.0
-            comp_conn_pins_csv.value = ""
-            comp_conn_has_case.value = False
-            state.conn_img_blob = b""
-            state.conn_img_mime = ""
-            comp_conn_img.value = ""
+        c = conns_map.get(cid) if cid is not None else None
+        state.conn_id = _set_editor_mode(
+            item_id=cid if c is not None else None,
+            entity_label="Connector",
+            badge_el=conn_mode_badge,
+            save_btn=save_conn_btn,
+            copy_btn=save_conn_copy_btn,
+        )
+        comp_conn_pn.value = c.part_number if c else ""
+        comp_conn_alt_pn.value = ", ".join(c.alt_part_numbers) if c else ""
+        comp_conn_name.value = c.name if c else ""
+        comp_conn_type.value = c.conn_type if c else "D-Sub"
+        comp_conn_sub.value = c.subtype if c else "female"
+        comp_conn_pins_cnt.value = c.pin_count if c else 4
+        comp_conn_cur_a.value = float(c.rated_current_a) if c else 3.0
+        comp_conn_pins_csv.value = ", ".join(normalize_numeric_pins(c.pins, c.pin_count)) if c else ""
+        comp_conn_has_case.value = bool(c.has_case) if c else False
+        state.conn_img_blob = bytes(c.image_blob) if c else b""
+        state.conn_img_mime = c.image_mime if c else ""
+        comp_conn_img.value = c.image_path if c else ""
 
     def _populate_wire_editor(wid: int | None) -> None:
         _, wires_map = load_catalog_maps(db_path)
-        if wid is not None and wid in wires_map:
-            w = wires_map[wid]
-            if can_update:
-                state.wire_id = wid
-                wire_mode_badge.text = f"Editing #{wid}"
-                wire_mode_badge.props("color=secondary")
-                save_wire_btn.text = "Update Wire Spec"
-                save_wire_copy_btn.visible = True
-            else:
-                state.wire_id = None
-                wire_mode_badge.text = f"Copied from #{wid} (Add New)"
-                wire_mode_badge.props("color=primary")
-                save_wire_btn.text = "Create Wire Spec"
-                save_wire_copy_btn.visible = False
-            comp_wire_pn.value = w.part_number
-            comp_wire_alt_pn.value = ", ".join(w.alt_part_numbers)
-            comp_wire_name.value = w.name
-            comp_wire_gauge.value = w.gauge
-            comp_wire_type.value = w.wire_type or "Multi-core"
-            comp_wire_cur_a.value = float(w.rated_current_a)
-            comp_wire_colors.value = ", ".join(w.colors)
-            comp_wire_has_shield.value = bool(w.has_shield)
-            state.wire_img_blob = bytes(w.image_blob)
-            state.wire_img_mime = w.image_mime
-            comp_wire_img.value = w.image_path
-        else:
-            state.wire_id = None
-            wire_mode_badge.text = "New Wire Spec"
-            wire_mode_badge.props("color=primary")
-            save_wire_btn.text = "Create Wire Spec"
-            save_wire_copy_btn.visible = False
-            comp_wire_pn.value = ""
-            comp_wire_alt_pn.value = ""
-            comp_wire_name.value = ""
-            comp_wire_gauge.value = "0.25 mm2"
-            comp_wire_type.value = "Multi-core"
-            comp_wire_cur_a.value = 3.0
-            comp_wire_colors.value = "BN, WH, BU, BK"
-            comp_wire_has_shield.value = False
-            state.wire_img_blob = b""
-            state.wire_img_mime = ""
-            comp_wire_img.value = ""
+        w = wires_map.get(wid) if wid is not None else None
+        state.wire_id = _set_editor_mode(
+            item_id=wid if w is not None else None,
+            entity_label="Wire Spec",
+            badge_el=wire_mode_badge,
+            save_btn=save_wire_btn,
+            copy_btn=save_wire_copy_btn,
+        )
+        comp_wire_pn.value = w.part_number if w else ""
+        comp_wire_alt_pn.value = ", ".join(w.alt_part_numbers) if w else ""
+        comp_wire_name.value = w.name if w else ""
+        comp_wire_gauge.value = w.gauge if w else "0.25 mm2"
+        comp_wire_type.value = (w.wire_type or "Multi-core") if w else "Multi-core"
+        comp_wire_cur_a.value = float(w.rated_current_a) if w else 3.0
+        comp_wire_colors.value = ", ".join(w.colors) if w else "BN, WH, BU, BK"
+        comp_wire_has_shield.value = bool(w.has_shield) if w else False
+        state.wire_img_blob = bytes(w.image_blob) if w else b""
+        state.wire_img_mime = w.image_mime if w else ""
+        comp_wire_img.value = w.image_path if w else ""
 
     def _refresh_catalog_tables() -> None:
         conns_map, wires_map = load_catalog_maps(db_path)

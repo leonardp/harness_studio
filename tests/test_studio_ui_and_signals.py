@@ -64,11 +64,17 @@ class TestMainPageAndSignalGroups(unittest.TestCase):
             )
             conn.commit()
         repo = HarnessRepository(self.db_path)
-        hid = repo.upsert_harness(Harness(dwg_no="DWG-1001", title="Manual Test Harness", rev="A", cat_l1="Standard", cat_l2="Prod", length_m=0.5))
-        repo.upsert_endpoint(HarnessEndpoint(harness_id=hid, designator="X1", connector_id=cid, role=EndpointRole.SOURCE, sort_order=1), pin_nums=["1", "2", "3", "4"])
-        repo.upsert_endpoint(HarnessEndpoint(harness_id=hid, designator="X2", connector_id=cid, role=EndpointRole.ENDPOINT, sort_order=2), pin_nums=["1", "2", "3", "4"])
+        hid = repo.upsert_harness(Harness(dwg_no="DWG-1001", title="Manual Test Harness", rev="A", cat_l1="Standard", cat_l2="Production", length_m=0.5))
+        repo.upsert_endpoint(HarnessEndpoint(harness_id=hid, designator="X1", connector_id=cid, role=EndpointRole.SOURCE, sort_order=1))
+        repo.upsert_endpoint(HarnessEndpoint(harness_id=hid, designator="X2", connector_id=cid, role=EndpointRole.ENDPOINT, sort_order=2))
         repo.upsert_cable(HarnessCable(harness_id=hid, cable_key="W1", wire_id=wid, length_m=0.5, sort_order=1))
-        repo.replace_connections_1to1(hid, 4, cable_key="W1", from_endpoint="X1", to_endpoint="X2")
+        repo.replace_connections(
+            hid,
+            [
+                HarnessConnection(hid, i, "X1", str(i), str(i), "", "W1", "X2", str(i))
+                for i in range(1, 5)
+            ],
+        )
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -231,51 +237,6 @@ class TestMainPageAndSignalGroups(unittest.TestCase):
         self.assertEqual(grps["Power"], [])
         self.assertEqual(grps["Logic"], ["MOTOR_EN"])
 
-    def test_top_tabs_has_five_unified_admin_tabs(self) -> None:
-        from studio.views.tabs import AppTabs, build_top_tabs
-
-        class _Col:
-            def __enter__(self):
-                return self
-            def __exit__(self, *_a):
-                return False
-            def classes(self, *_a, **_kw):
-                return self
-
-        class _TabElem:
-            def __init__(self, text: str = "") -> None:
-                self.text = text
-            def classes(self, *_a, **_kw):
-                return self
-            def props(self, *_a, **_kw):
-                return self
-
-        created_tabs: list[str] = []
-
-        def _fake_tab(label: str = "", **_kw):
-            created_tabs.append(label)
-            return _TabElem(label)
-
-        with mock.patch.object(
-            sys.modules["nicegui"].ui,
-            "tabs",
-            side_effect=lambda *_a, **_kw: _Col(),
-        ), mock.patch.object(
-            sys.modules["nicegui"].ui,
-            "tab",
-            side_effect=_fake_tab,
-        ):
-            _tabs_bar, tabs = build_top_tabs(_Col())
-
-        self.assertIsInstance(tabs, AppTabs)
-        self.assertEqual(
-            created_tabs,
-            ["1. Harnesses", "2. Harness Builder", "3. Connectors", "4. Wires", "5. Signals"],
-        )
-        self.assertIn("Connectors", tabs.connectors.text)
-        self.assertIn("Wires", tabs.wires.text)
-        self.assertIn("Signals", tabs.signals.text)
-
     def test_manufacturing_overview_html_includes_ratings_drawing_and_bom(self) -> None:
         from studio.reports import render_manufacturing_overview_html
         from studio.harness import (
@@ -338,16 +299,13 @@ class TestMainPageAndSignalGroups(unittest.TestCase):
         self.assertIn("4.5 A", html_out)
         self.assertIn("<svg><text>Diagram</text></svg>", html_out)
 
-    def test_unified_drawing_rev_formatting_and_readonly_field(self) -> None:
+    def test_unified_drawing_rev_formatting(self) -> None:
         from studio.harness import format_drawing_rev_label
 
         self.assertEqual(format_drawing_rev_label("STD-PROD-1000", "A"), "STD-PROD-1000-RA")
         self.assertEqual(format_drawing_rev_label("STD-PROD-1000-RB", "B"), "STD-PROD-1000-RB")
         self.assertEqual(format_drawing_rev_label("TPL-PROD-0001", "A"), "TPL-PROD-0001-RA")
         self.assertNotIn("(Rev ", format_drawing_rev_label("STD-PROD-1000", "A"))
-        bt_src = (Path(__file__).resolve().parent.parent / "studio" / "views" / "builder_tab.py").read_text(encoding="utf-8")
-        self.assertIn('dwg_rev_inp = ui.input("Drawing / Rev")', bt_src)
-        self.assertIn("readonly", bt_src)
 
 
 

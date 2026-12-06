@@ -16,6 +16,7 @@ from studio.harness import (
     format_resistance_ohm,
     format_resistor_summary,
     harness_slug,
+    pin_signal_lookup,
     parse_resistance_ohm,
     validate_harness_bundle,
 )
@@ -36,25 +37,27 @@ def _setup_sample_db(db_file: Path) -> tuple[HarnessRepository, int, dict, dict]
             title="Sensor Lead",
             rev="A",
             cat_l1="Standard",
-            cat_l2="Prod",
+            cat_l2="Production",
             length_m=0.50,
             tol_m=0.02,
             notes="Test harness",
         )
     )
-    ep1_id = repo.upsert_endpoint(
+    repo.upsert_endpoint(
         HarnessEndpoint(harness_id=hid, designator="X1", connector_id=c1_id, role=EndpointRole.SOURCE, sort_order=1),
-        pin_nums=["1", "2", "3"],
     )
     repo.upsert_endpoint(
         HarnessEndpoint(harness_id=hid, designator="X2", connector_id=c2_id, role=EndpointRole.ENDPOINT, sort_order=2),
-        pin_nums=["1", "2", "3"],
     )
     repo.upsert_cable(HarnessCable(harness_id=hid, cable_key="W1", wire_id=w_id, length_m=0.50, sort_order=1))
-    repo.replace_connections_1to1(hid, pin_count=3, cable_key="W1", from_endpoint="X1", to_endpoint="X2")
-    repo.set_pin_label(ep1_id, "1", "VCC_24V")
-    repo.set_pin_label(ep1_id, "2", "GND")
-    repo.set_pin_label(ep1_id, "3", "SIG_OUT")
+    repo.replace_connections(
+        hid,
+        [
+            HarnessConnection(hid, 1, "X1", "1", "1", "VCC_24V", "W1", "X2", "1"),
+            HarnessConnection(hid, 2, "X1", "2", "2", "GND", "W1", "X2", "2"),
+            HarnessConnection(hid, 3, "X1", "3", "3", "SIG_OUT", "W1", "X2", "3"),
+        ],
+    )
 
     conns_map, wires_map = load_catalog_maps(db_file)
     return repo, hid, conns_map, wires_map
@@ -70,8 +73,7 @@ class TestHarnessRepository(unittest.TestCase):
 
             issues = validate_harness_bundle(bundle, conns_map, wires_map)
             self.assertEqual(issues, [])
-            ep1 = next(e for e in bundle.endpoints if e.designator == "X1")
-            self.assertEqual(bundle.pin_labels[ep1.id][0].signal_name, "VCC_24V")
+            self.assertEqual(pin_signal_lookup(bundle)[("X1", "1")], "VCC_24V")
             self.assertEqual(harness_slug("STD-PROD-1001", "A"), "STD-PROD-1001_A")
 
     def test_duplicate_pin_assignments_are_allowed(self):
@@ -116,7 +118,6 @@ class TestHarnessRepository(unittest.TestCase):
                 cable_core="1",
                 to_endpoint="X2",
                 to_pin="99",
-                is_active=True,
             )
             repo.replace_connections(hid, rows)
             reloaded = repo.load_bundle(hid)
@@ -153,7 +154,7 @@ class TestHarnessRepository(unittest.TestCase):
             conns_map, wires_map = load_catalog_maps(db_file)
 
             hid = repo.upsert_harness(Harness(dwg_no="STD-PROD-1010", title="RS232 Loopback", rev="A"))
-            repo.upsert_endpoint(HarnessEndpoint(hid, "X1", cid, EndpointRole.SOURCE, 1), [str(i) for i in range(1, 10)])
+            repo.upsert_endpoint(HarnessEndpoint(hid, "X1", cid, EndpointRole.SOURCE, 1))
             repo.upsert_cable(HarnessCable(hid, "W1", wid, 0.05, sort_order=1))
 
             repo.replace_connections(
@@ -208,8 +209,8 @@ class TestHarnessRepository(unittest.TestCase):
             conns_map, wires_map = load_catalog_maps(db_file)
 
             hid = repo.upsert_harness(Harness(dwg_no="STD-PROD-1020", title="CAN Terminated", rev="A"))
-            repo.upsert_endpoint(HarnessEndpoint(hid, "X1", cid, EndpointRole.SOURCE, 1), ["1", "2", "3", "4"])
-            repo.upsert_endpoint(HarnessEndpoint(hid, "X2", cid, EndpointRole.ENDPOINT, 2), ["1", "2", "3", "4"])
+            repo.upsert_endpoint(HarnessEndpoint(hid, "X1", cid, EndpointRole.SOURCE, 1))
+            repo.upsert_endpoint(HarnessEndpoint(hid, "X2", cid, EndpointRole.ENDPOINT, 2))
             repo.upsert_cable(HarnessCable(hid, "W1", wid, 0.5, sort_order=1))
             repo.replace_connections(
                 hid,

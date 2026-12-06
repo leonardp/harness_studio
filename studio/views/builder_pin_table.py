@@ -11,6 +11,7 @@ from studio.catalog import load_catalog_maps, load_signal_groups
 from studio.harness import (
     CASE_PIN_LABEL,
     SHIELD_CORE_LABEL,
+    DraftHarness,
     EndpointRole,
     HarnessBundle,
     HarnessConnection,
@@ -24,10 +25,7 @@ from studio.state import SessionState, set_select_options
 from studio.views.builder_draft import (
     compatible_signal_choices,
     cores_for_cable,
-    draft_propagate_signal,
-    draft_sync_pin_labels,
     format_multi_signal_tokens,
-    make_draft_connection,
     max_path_current_a,
     next_pin_token,
     parse_pin_range,
@@ -52,7 +50,7 @@ class PinTableSection:
 def build_pin_table_section(
     *,
     state: SessionState,
-    get_draft_dict: Callable[[], dict[str, Any]],
+    get_draft: Callable[[], DraftHarness],
     sync_draft_meta: Callable[[], None],
     mark_draft_dirty: Callable[[], None],
     get_current_bundle: Callable[[], HarnessBundle | None],
@@ -295,16 +293,19 @@ def build_pin_table_section(
         added_sig = str(qa_sig.value or "").strip()
 
         sync_draft_meta()
-        d = get_draft_dict()
+        draft = get_draft()
+        conns = draft.bundle.connections
+        hid_val = draft.bundle.harness.id or 0
         cable_cores = cores_for_cable(bundle, ck, wires_by_id) if ck else []
         cur_cc = cc
         last_tp = target_pins[-1]
         for idx_t, one_tp in enumerate(target_pins):
             if idx_t > 0 and ck:
                 cur_cc = next_pin_token(cur_cc, cable_cores)
-            d.setdefault("connections", []).append(
-                make_draft_connection(
-                    seq=len(d.get("connections") or []) + 1,
+            conns.append(
+                HarnessConnection(
+                    harness_id=hid_val,
+                    seq=len(conns) + 1,
                     signal_name=added_sig,
                     from_endpoint=fe,
                     from_pin=fp,
@@ -314,9 +315,7 @@ def build_pin_table_section(
                     to_pin=one_tp,
                 )
             )
-            if added_sig:
-                draft_propagate_signal(d, added_sig, fe, fp, te, one_tp)
-        reindex_draft_connections(d)
+        reindex_draft_connections(draft)
         mark_draft_dirty()
 
         _syncing_qa = True
@@ -342,23 +341,16 @@ def build_pin_table_section(
         if not get_current_bundle():
             return
         sync_draft_meta()
-        d = get_draft_dict()
-        kept: list[dict[str, Any]] = []
-        removed_pins: list[tuple[str, str]] = []
-        for idx_c, cn in enumerate(d.get("connections") or []):
-            is_match = (
-                int(cn.get("id") if cn.get("id") is not None else -(idx_c + 1)) == int(conn_id)
-                or (seq_fallback is not None and int(cn.get("seq") or (idx_c + 1)) == int(seq_fallback))
+        draft = get_draft()
+        draft.bundle.connections = [
+            cn
+            for idx_c, cn in enumerate(draft.bundle.connections, start=1)
+            if not (
+                (cn.id if cn.id is not None else -idx_c) == int(conn_id)
+                or (seq_fallback is not None and (cn.seq or idx_c) == int(seq_fallback))
             )
-            if is_match:
-                removed_pins.append((str(cn.get("from_endpoint") or ""), str(cn.get("from_pin") or "")))
-                removed_pins.append((str(cn.get("to_endpoint") or ""), str(cn.get("to_pin") or "")))
-            else:
-                kept.append(cn)
-        d["connections"] = kept
-        reindex_draft_connections(d)
-        if removed_pins:
-            draft_sync_pin_labels(d, removed_pins)
+        ]
+        reindex_draft_connections(draft)
         mark_draft_dirty()
         on_refresh_all(False)
 
@@ -383,9 +375,10 @@ def build_pin_table_section(
         tp = (dst_pins[idx] if idx < len(dst_pins) else (dst_pins[-1] if dst_pins else "1")) if dst_ep else ""
 
         sync_draft_meta()
-        d = get_draft_dict()
-        d.setdefault("connections", []).append(
-            make_draft_connection(
+        draft = get_draft()
+        draft.bundle.connections.append(
+            HarnessConnection(
+                harness_id=draft.bundle.harness.id or 0,
                 seq=idx + 1,
                 from_endpoint=src_ep,
                 from_pin=fp,
@@ -395,7 +388,7 @@ def build_pin_table_section(
                 to_pin=tp,
             )
         )
-        reindex_draft_connections(d)
+        reindex_draft_connections(draft)
         mark_draft_dirty()
         on_refresh_all(False)
 
@@ -448,11 +441,11 @@ def build_pin_table_section(
         sig = str(signal_name or "").strip()
 
         sync_draft_meta()
-        d = get_draft_dict()
-        idx = len(d.get("connections") or [])
-        d.setdefault("connections", []).append(
-            make_draft_connection(
-                seq=idx + 1,
+        draft = get_draft()
+        draft.bundle.connections.append(
+            HarnessConnection(
+                harness_id=draft.bundle.harness.id or 0,
+                seq=len(draft.bundle.connections) + 1,
                 signal_name=sig,
                 from_endpoint=target_ep,
                 from_pin=fp,
@@ -462,9 +455,7 @@ def build_pin_table_section(
                 to_pin=tp,
             )
         )
-        reindex_draft_connections(d)
-        if sig:
-            draft_propagate_signal(d, sig, target_ep, fp, target_ep, tp)
+        reindex_draft_connections(draft)
         mark_draft_dirty()
         set_status(f"Added loop {target_ep}:{fp}↔{tp} (unsaved draft)")
         on_refresh_all(False)
@@ -518,14 +509,14 @@ def build_pin_table_section(
                 r_tol = 1.0
 
         sync_draft_meta()
-        d = get_draft_dict()
+        draft = get_draft()
         updated = False
-        for idx_c, cn_d in enumerate(d.get("connections") or []):
-            if int(cn_d.get("seq") or (idx_c + 1)) == int(row_seq):
-                cn_d["resistor_ohm"] = r_ohm
-                cn_d["resistor_tol_pct"] = r_tol
-                cn_d["resistor_power_w"] = r_pwr
-                cn_d["resistor_pn"] = r_pn
+        for idx_c, cn in enumerate(draft.bundle.connections, start=1):
+            if (cn.seq or idx_c) == int(row_seq):
+                cn.resistor_ohm = r_ohm
+                cn.resistor_tol_pct = r_tol
+                cn.resistor_power_w = r_pwr
+                cn.resistor_pn = r_pn
                 updated = True
                 break
         if updated:
@@ -651,8 +642,9 @@ def build_pin_table_section(
                 c_list = cores_for_cable(bundle, chosen_ckey, wires_by_id) if chosen_ckey else [""]
 
                 sync_draft_meta()
-                d = get_draft_dict()
-                new_rows: list[dict[str, Any]] = []
+                draft = get_draft()
+                hid_val = draft.bundle.harness.id or 0
+                new_rows: list[HarnessConnection] = []
                 core_pos = max(0, int(start_core_inp.value or 1) - 1)
                 for t_ep in (chosen_targets or [""]):
                     t_pins = target_pins_map.get(t_ep) or [str(i) for i in range(1, len(chosen_pins) + 1)]
@@ -661,7 +653,8 @@ def build_pin_table_section(
                         c_lbl = c_list[(core_pos + (idx_p if advance_core_chk.value else 0)) % len(c_list)] if chosen_ckey else ""
                         t_p = t_pins[(pin_pos + idx_p) % len(t_pins)] if t_ep else ""
                         new_rows.append(
-                            make_draft_connection(
+                            HarnessConnection(
+                                harness_id=hid_val,
                                 seq=len(new_rows) + 1,
                                 from_endpoint=src_desig,
                                 from_pin=str(f_pin),
@@ -672,11 +665,10 @@ def build_pin_table_section(
                             )
                         )
                 if replace_chk.value:
-                    d["connections"] = new_rows
-                    d["pin_labels"] = {}
+                    draft.bundle.connections = new_rows
                 else:
-                    d["connections"] = list(d.get("connections") or []) + new_rows
-                reindex_draft_connections(d)
+                    draft.bundle.connections.extend(new_rows)
+                reindex_draft_connections(draft)
                 mark_draft_dirty()
                 batch_dlg.close()
                 set_status(f"Batch wired {len(chosen_pins)} pin(s) (unsaved draft)")
@@ -710,10 +702,11 @@ def build_pin_table_section(
         cores = [c for c in all_cores if c != SHIELD_CORE_LABEL]
 
         sync_draft_meta()
-        d = get_draft_dict()
-        d["pin_labels"] = {}
+        draft = get_draft()
+        hid_val = draft.bundle.harness.id or 0
         mapped_rows = [
-            make_draft_connection(
+            HarnessConnection(
+                harness_id=hid_val,
                 seq=idx + 1,
                 from_endpoint=src_ep.designator,
                 from_pin=src_pins[idx],
@@ -726,7 +719,8 @@ def build_pin_table_section(
         ]
         if src_has_case and ((dst_ep and dst_has_case) or cab_has_shield) and (not ckey or cab_has_shield):
             mapped_rows.append(
-                make_draft_connection(
+                HarnessConnection(
+                    harness_id=hid_val,
                     seq=len(mapped_rows) + 1,
                     signal_name=CASE_PIN_LABEL,
                     from_endpoint=src_ep.designator,
@@ -737,8 +731,8 @@ def build_pin_table_section(
                     to_pin=CASE_PIN_LABEL if (dst_ep and dst_has_case) else "",
                 )
             )
-        d["connections"] = mapped_rows
-        reindex_draft_connections(d)
+        draft.bundle.connections = mapped_rows
+        reindex_draft_connections(draft)
         mark_draft_dirty()
         on_refresh_all(False)
 
@@ -847,7 +841,6 @@ def build_pin_table_section(
                         s_cc,
                         s_te,
                         s_tp,
-                        r_act: bool,
                         box_el,
                         snap: dict[str, Any],
                     ):
@@ -911,40 +904,20 @@ def build_pin_table_section(
                             }
                             if cur_state == snap and not structural:
                                 return
-                            prev_pins = [
-                                (str(snap.get("fe") or ""), str(snap.get("fp") or "")),
-                                (str(snap.get("te") or ""), str(snap.get("tp") or "")),
-                            ]
                             snap.update(cur_state)
 
                             sync_draft_meta()
-                            d = get_draft_dict()
-                            for idx_c, cn_d in enumerate(d.get("connections") or []):
-                                if int(cn_d.get("seq") or (idx_c + 1)) == int(r_seq):
-                                    cn_d.update(
-                                        {
-                                            "signal_name": cur_state["sig"],
-                                            "from_endpoint": cur_state["fe"],
-                                            "from_pin": cur_state["fp"],
-                                            "cable_key": cur_state["ck"],
-                                            "cable_core": cur_state["cc"],
-                                            "to_endpoint": cur_state["te"],
-                                            "to_pin": cur_state["tp"],
-                                            "is_active": r_act,
-                                        }
-                                    )
+                            draft = get_draft()
+                            for idx_c, cn in enumerate(draft.bundle.connections, start=1):
+                                if (cn.seq or idx_c) == int(r_seq):
+                                    cn.signal_name = cur_state["sig"]
+                                    cn.from_endpoint = cur_state["fe"]
+                                    cn.from_pin = cur_state["fp"]
+                                    cn.cable_key = cur_state["ck"]
+                                    cn.cable_core = cur_state["cc"]
+                                    cn.to_endpoint = cur_state["te"]
+                                    cn.to_pin = cur_state["tp"]
                                     break
-                            cur_pins = [
-                                (cur_state["fe"], cur_state["fp"]),
-                                (cur_state["te"], cur_state["tp"]),
-                            ]
-                            if cur_state["sig"]:
-                                draft_propagate_signal(d, cur_state["sig"], cur_state["fe"], cur_state["fp"], cur_state["te"], cur_state["tp"])
-                                moved_pins = [p for p in prev_pins if p not in cur_pins]
-                                if moved_pins:
-                                    draft_sync_pin_labels(d, moved_pins)
-                            else:
-                                draft_sync_pin_labels(d, prev_pins + cur_pins)
                             mark_draft_dirty()
 
                             fresh_b = get_current_bundle()
@@ -961,7 +934,7 @@ def build_pin_table_section(
                         return _save_row
 
                     saver = _make_row_saver(
-                        row.seq, sig_sel, fe_sel, fp_sel, ck_sel, cc_sel, te_sel, tp_sel, row.is_active, row_box, last_saved
+                        row.seq, sig_sel, fe_sel, fp_sel, ck_sel, cc_sel, te_sel, tp_sel, row_box, last_saved
                     )
                     sig_sel.on_value_change(lambda e, fn=saver: fn(e, structural=False, field_hint="sig"))
                     fe_sel.on_value_change(lambda e, fn=saver: fn(e, structural=True, field_hint="fe"))

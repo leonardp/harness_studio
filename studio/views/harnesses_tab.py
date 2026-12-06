@@ -11,10 +11,12 @@ from nicegui import ui
 from studio.harness import (
     HarnessImage,
     HarnessRepository,
-    artifact_bundle_url_for_harness,
+    HarnessStatus,
     build_image_data_uri,
     filter_newest_revisions,
     format_drawing_rev_label,
+    is_viewer_visible_harness,
+    primary_image_url_for_harness,
     report_urls_for_harness,
     resolve_external_link,
 )
@@ -82,6 +84,7 @@ class HarnessesTab:
         self._build_table_card()
         self._pic_dlg = ui.dialog()
         self._att_dlg = ui.dialog()
+        self._status_dlg = ui.dialog()
         self._del_dlg = ui.dialog()
 
     def _build_pin_pair_search_panel(self) -> None:
@@ -254,48 +257,45 @@ class HarnessesTab:
         with ui.card().classes("w-full p-3 gap-2"):
             with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
                 ui.label("Harnesses").classes("font-bold text-xs uppercase tracking-wider text-slate-600")
-                with ui.row().classes("items-center gap-2 flex-wrap"):
-                    ui.button(
-                        "View Picture",
-                        icon="image",
-                        on_click=lambda: self.open_image_viewer_modal(),
-                    ).props("dense outline size=sm color=secondary")
-                    ui.button(
-                        "Download Artifacts",
-                        icon="folder_zip",
-                        on_click=lambda: self.download_selected_artifacts(),
-                    ).props("dense outline size=sm color=teal").tooltip("Download ZIP bundle (SVG, Manufacturing Overview, ATR, BOM CSV, and photo)")
-                    if caps.can_attach_images:
-                        ui.button(
-                            "Attach Image",
-                            icon="add_photo_alternate",
-                            on_click=lambda: self.open_image_attach_modal(),
-                        ).props("dense outline size=sm color=primary")
-                    if caps.can_edit_harnesses:
-                        if self._on_open_new_harness is not None:
+                if not caps.is_viewer:
+                    with ui.row().classes("items-center gap-2 flex-wrap"):
+                        if caps.can_attach_images:
                             ui.button(
-                                "New Harness",
-                                icon="note_add",
-                                on_click=self._on_open_new_harness,
+                                "Attach Image",
+                                icon="add_photo_alternate",
+                                on_click=lambda: self.open_image_attach_modal(),
                             ).props("dense outline size=sm color=primary")
-                        if self._on_open_from_template is not None:
+                        if caps.can_change_status:
                             ui.button(
-                                "New from Template",
-                                icon="content_copy",
-                                on_click=self._on_open_from_template,
+                                "Change Status",
+                                icon="published_with_changes",
+                                on_click=lambda: self.open_status_modal(),
                             ).props("dense outline size=sm color=accent")
-                        if self._on_open_in_builder is not None:
+                        if caps.can_edit_harnesses:
+                            if self._on_open_new_harness is not None:
+                                ui.button(
+                                    "New Harness",
+                                    icon="note_add",
+                                    on_click=self._on_open_new_harness,
+                                ).props("dense outline size=sm color=primary")
+                            if self._on_open_from_template is not None:
+                                ui.button(
+                                    "New from Template",
+                                    icon="content_copy",
+                                    on_click=self._on_open_from_template,
+                                ).props("dense outline size=sm color=accent")
+                            if self._on_open_in_builder is not None:
+                                ui.button(
+                                    "Open in Builder",
+                                    icon="edit",
+                                    on_click=self._on_open_in_builder,
+                                ).props("dense size=sm color=primary")
+                        if caps.can_delete_drawings:
                             ui.button(
-                                "Open in Builder",
-                                icon="edit",
-                                on_click=self._on_open_in_builder,
-                            ).props("dense size=sm color=primary")
-                    if caps.can_delete_drawings:
-                        ui.button(
-                            "Delete Drawing / Template",
-                            icon="delete",
-                            on_click=lambda: self.prompt_delete_harness_modal(),
-                        ).props("dense outline size=sm color=negative")
+                                "Delete Drawing / Template",
+                                icon="delete",
+                                on_click=lambda: self.prompt_delete_harness_modal(),
+                            ).props("dense outline size=sm color=negative")
 
             with ui.row().classes("w-full items-center gap-2 flex-wrap"):
                 self.f_conn_sel = (
@@ -314,8 +314,13 @@ class HarnessesTab:
                 self.f_dwg_inp = ui.input(label="Drawing / Rev", placeholder="Filter...").classes("w-44").props("dense outlined clearable")
                 self.f_legacy_inp = ui.input(label="Legacy No", placeholder="Filter...").classes("w-44").props("dense outlined clearable")
                 self.f_title_inp = ui.input(label="Title", placeholder="Filter...").classes("w-48").props("dense outlined clearable")
+                cat1_filter_opts = (
+                    {"": "All (Standard / Custom)", "Standard": "Standard", "Custom": "Custom"}
+                    if caps.is_viewer
+                    else {"": "All (Standard / Custom / Template)", "Standard": "Standard", "Custom": "Custom", "Template": "Template"}
+                )
                 self.f_cat1_sel = ui.select(
-                    {"": "All (Standard / Custom / Template)", "Standard": "Standard", "Custom": "Custom", "Template": "Template"},
+                    cat1_filter_opts,
                     label="Type",
                     value="",
                 ).classes("w-64").props("dense outlined")
@@ -324,6 +329,19 @@ class HarnessesTab:
                     label="Stage",
                     value="",
                 ).classes("w-72").props("dense outlined")
+                self.f_status_sel: Any = None
+                if not caps.is_viewer:
+                    self.f_status_sel = ui.select(
+                        {
+                            "": "All Statuses",
+                            HarnessStatus.DRAFT.value: "Draft",
+                            HarnessStatus.REVIEW.value: "Review",
+                            HarnessStatus.RELEASED.value: "Released",
+                            HarnessStatus.REJECTED.value: "Rejected",
+                        },
+                        label="Status",
+                        value="",
+                    ).classes("w-40").props("dense outlined")
                 self.newest_rev_sw = (
                     ui.switch("Newest revisions only", value=False)
                     .props("dense")
@@ -336,6 +354,11 @@ class HarnessesTab:
                 ).props("flat dense size=sm color=slate")
 
             cols = [
+                *(
+                    []
+                    if caps.is_viewer
+                    else [{"name": "status", "label": "Status", "field": "status", "sortable": True, "align": "center"}]
+                ),
                 {"name": "title", "label": "Title", "field": "title", "sortable": True, "align": "left"},
                 {"name": "legacy_pn", "label": "Legacy No", "field": "legacy_pn", "sortable": True, "align": "left"},
                 {"name": "dwg_rev", "label": "Drawing / Rev", "field": "dwg_rev", "sortable": True, "align": "left"},
@@ -362,6 +385,20 @@ class HarnessesTab:
                 selection="single",
             ).classes("w-full text-xs").props("dense flat bordered separator=cell")
 
+            if not caps.is_viewer:
+                self.table.add_slot(
+                    "body-cell-status",
+                    r"""
+                    <q-td :props="props">
+                        <q-badge
+                            :color="props.value === 'released' ? 'positive' : (props.value === 'review' ? 'info' : (props.value === 'rejected' ? 'negative' : 'warning'))"
+                            :label="String(props.value || 'draft').toUpperCase()"
+                            outline
+                            class="font-mono font-bold text-[10px]"
+                        />
+                    </q-td>
+                    """,
+                )
             self.table.add_slot(
                 "body-cell-length_m",
                 r"""
@@ -379,7 +416,20 @@ class HarnessesTab:
                         flat dense size="xs" color="primary" icon="collections"
                         :label="props.row.image_count > 1 ? ('View (' + props.row.image_count + ')') : 'View'"
                         @click.stop="$parent.$emit('view_picture', props.row)"
-                    />
+                    >
+                        <q-tooltip
+                            v-if="props.row.thumb_url"
+                            anchor="top middle"
+                            self="bottom middle"
+                            class="bg-white text-slate-800 shadow-lg border border-slate-300 p-1.5"
+                        >
+                            <img
+                                :src="props.row.thumb_url"
+                                alt="Primary harness picture"
+                                style="max-width: 240px; max-height: 180px; object-fit: contain; display: block; border-radius: 4px;"
+                            />
+                        </q-tooltip>
+                    </q-btn>
                     <span v-else class="text-slate-400">—</span>
                 </q-td>
                 """,
@@ -430,7 +480,10 @@ class HarnessesTab:
                 """,
             )
 
-            for el in (self.f_dwg_inp, self.f_legacy_inp, self.f_title_inp, self.f_cat1_sel, self.f_cat2_sel, self.f_conn_sel, self.newest_rev_sw):
+            filter_els = [self.f_dwg_inp, self.f_legacy_inp, self.f_title_inp, self.f_cat1_sel, self.f_cat2_sel, self.f_conn_sel, self.newest_rev_sw]
+            if self.f_status_sel is not None:
+                filter_els.append(self.f_status_sel)
+            for el in filter_els:
                 el.on_value_change(lambda _e=None: self.refresh())
 
             if self._on_select_harness is not None:
@@ -453,6 +506,8 @@ class HarnessesTab:
             self.f_title_inp.value = ""
             self.f_cat1_sel.value = ""
             self.f_cat2_sel.value = ""
+            if self.f_status_sel is not None:
+                self.f_status_sel.value = ""
             self.f_conn_sel.value = []
             self.newest_rev_sw.value = False
             self._node_graph_links.clear()
@@ -496,9 +551,12 @@ class HarnessesTab:
         f_title = str(self.f_title_inp.value or "").strip().lower()
         f_cat1 = str(self.f_cat1_sel.value or "").strip().lower()
         f_cat2 = str(self.f_cat2_sel.value or "").strip().lower()
+        f_status = str(self.f_status_sel.value or "").strip().lower() if self.f_status_sel is not None else ""
         f_conn_ids = self._selected_connector_ids()
 
         source_harnesses = self.repo.list_harnesses()
+        if self.state.caps.is_viewer:
+            source_harnesses = [h for h in source_harnesses if is_viewer_visible_harness(h)]
         if bool(self.newest_rev_sw.value):
             source_harnesses = filter_newest_revisions(source_harnesses)
 
@@ -515,6 +573,7 @@ class HarnessesTab:
             and (not f_title or f_title in h.title.lower())
             and (not f_cat1 or normalize_cat_l1(h.cat_l1).lower() == f_cat1)
             and (not f_cat2 or normalize_cat_l2(h.cat_l2).lower() == f_cat2)
+            and (not f_status or h.status.value == f_status)
         ]
 
         if f_conn_ids and filtered:
@@ -575,10 +634,12 @@ class HarnessesTab:
                     "legacy_pn": h.legacy_pn,
                     "title": h.title,
                     "rev": h.rev,
+                    "status": h.status.value,
                     "cat_l1": normalize_cat_l1(h.cat_l1),
                     "cat_l2": normalize_cat_l2(h.cat_l2),
                     "length_m": round(float(h.length_m), 2),
                     "image_count": int(h.image_count),
+                    "thumb_url": primary_image_url_for_harness(hid, version=h.updated_at or h.image_count) if h.image_count > 0 else "",
                     "html_url": atr_url,
                     "mfg_url": mfg_url,
                     "external_link": h.external_link,
@@ -607,24 +668,10 @@ class HarnessesTab:
             ui.notify(empty_msg, type="warning")
             return None
         b = self.repo.load_bundle(hid)
-        if b is None:
+        if b is None or (self.state.caps.is_viewer and not is_viewer_visible_harness(b.harness)):
             ui.notify("Drawing not found.", type="warning")
             return None
         return hid, b
-
-    def download_selected_artifacts(self, harness_id: int | None = None) -> str | None:
-        """Trigger browser download of the ZIP artifact bundle for the selected harness."""
-        resolved = self._resolve_selected_bundle(harness_id)
-        if resolved is None:
-            return None
-        hid, b = resolved
-        url = artifact_bundle_url_for_harness(hid, b.harness.dwg_no, b.harness.rev)
-        try:
-            ui.download(url)
-        except (AttributeError, RuntimeError, TypeError):
-            pass
-        self._set_status(f"Downloading artifacts for {format_drawing_rev_label(b.harness.dwg_no, b.harness.rev)}")
-        return url
 
     def open_image_viewer_modal(self, harness_id: int | None = None) -> None:
         """Open a gallery modal showing all attached pictures (visible to viewers, editors, admins)."""
@@ -633,7 +680,7 @@ class HarnessesTab:
             return
         hid, b = resolved
         h = b.harness
-        images = b.effective_images()
+        images = list(b.images)
         pic_dlg = self._pic_dlg
         pic_dlg.clear()
         with pic_dlg, ui.card().classes("w-[860px] max-w-[95vw] p-4 gap-3"):
@@ -680,7 +727,7 @@ class HarnessesTab:
         hid, b = resolved
         h = b.harness
         can_modify_existing = bool(self.state.caps.can_update_catalog)
-        existing_db_imgs = b.effective_images()
+        existing_db_imgs = list(b.images)
         staged_imgs: list[dict[str, Any]] = [
             {
                 "blob": bytes(img.image_blob),
@@ -836,6 +883,75 @@ class HarnessesTab:
                     ui.button("Cancel", on_click=att_dlg.close).props("flat dense color=secondary")
                     ui.button("Save Images", icon="save", on_click=_on_modal_save).props("unelevated size=sm color=positive")
         att_dlg.open()
+
+    def change_harness_status(
+        self,
+        new_status: str | HarnessStatus,
+        harness_id: int | None = None,
+    ) -> bool:
+        """Update the saved drawing's status in place (editor or admin only)."""
+        if not self.state.caps.can_change_status:
+            ui.notify("Editor or Admin role required to change drawing status.", type="negative")
+            return False
+        resolved = self._resolve_selected_bundle(harness_id, empty_msg="Select a drawing first.")
+        if resolved is None:
+            return False
+        hid, b = resolved
+        try:
+            updated = self.repo.update_harness_status(hid, new_status)
+        except ValueError:
+            ui.notify(f"Invalid status '{new_status}'.", type="negative")
+            return False
+        if updated is None:
+            ui.notify("Drawing not found.", type="warning")
+            return False
+        label = format_drawing_rev_label(b.harness.dwg_no, b.harness.rev)
+        logger.info("harness.status.updated id=%s dwg=%s status=%s", hid, label, updated.value)
+        clear_report_cache()
+        self._on_after_mutation(False)
+        msg = f"Updated status of {label} to {updated.value.upper()}"
+        self._set_status(msg)
+        ui.notify(msg, type="positive")
+        return True
+
+    def open_status_modal(self, harness_id: int | None = None) -> None:
+        """Open a modal allowing Editors and Admins to change the selected drawing's status."""
+        if not self.state.caps.can_change_status:
+            ui.notify("Editor or Admin role required to change drawing status.", type="negative")
+            return
+        resolved = self._resolve_selected_bundle(harness_id, empty_msg="Select a drawing first.")
+        if resolved is None:
+            return
+        hid, b = resolved
+        h = b.harness
+        status_opts = {
+            HarnessStatus.DRAFT.value: "Draft",
+            HarnessStatus.REVIEW.value: "Review",
+            HarnessStatus.RELEASED.value: "Released",
+            HarnessStatus.REJECTED.value: "Rejected",
+        }
+        status_dlg = self._status_dlg
+        status_dlg.clear()
+        with status_dlg, ui.card().classes("w-[420px] max-w-[95vw] p-4 gap-3"):
+            with ui.row().classes("w-full items-center justify-between"):
+                ui.label(f"Change Status — {format_drawing_rev_label(h.dwg_no, h.rev)}").classes("font-bold text-sm text-slate-800")
+                ui.button(icon="close", on_click=status_dlg.close).props("flat round dense color=secondary")
+            ui.label(h.title).classes("text-xs text-slate-500")
+            status_sel = (
+                ui.select(status_opts, label="Status", value=h.status.value)
+                .classes("w-full")
+                .props("dense outlined")
+            )
+
+            def _on_save_status() -> None:
+                chosen = str(status_sel.value or h.status.value)
+                status_dlg.close()
+                self.change_harness_status(chosen, hid)
+
+            with ui.row().classes("w-full justify-end gap-2 pt-1"):
+                ui.button("Cancel", on_click=status_dlg.close).props("flat dense color=secondary")
+                ui.button("Save Status", icon="save", on_click=_on_save_status).props("unelevated size=sm color=positive")
+        status_dlg.open()
 
     def delete_harness_by_id(self, harness_id: int | None = None) -> bool:
         """Admin-only backend guard and deletion helper for drawings and templates."""

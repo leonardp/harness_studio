@@ -8,8 +8,10 @@ import inspect
 from pathlib import Path
 from typing import Any
 
-CAT_L1_OPTIONS = ["Standard", "Custom", "Template"]
-CAT_L2_OPTIONS = ["Production", "Development", "Testing"]
+from studio.harness import DraftHarness, HarnessStage, HarnessType
+
+CAT_L1_OPTIONS = [t.value for t in HarnessType]
+CAT_L2_OPTIONS = [s.value for s in HarnessStage]
 MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MiB per uploaded image
 
 
@@ -33,6 +35,7 @@ class RoleCapabilities:
     is_editor: bool
     can_edit_harnesses: bool
     can_attach_images: bool
+    can_change_status: bool
     can_add_catalog: bool
     can_update_catalog: bool
     can_delete_drawings: bool
@@ -46,6 +49,7 @@ class RoleCapabilities:
             is_editor=norm == AppRole.EDITOR,
             can_edit_harnesses=norm in {AppRole.EDITOR, AppRole.ADMIN},
             can_attach_images=norm in {AppRole.EDITOR, AppRole.ADMIN},
+            can_change_status=norm in {AppRole.EDITOR, AppRole.ADMIN},
             can_add_catalog=norm in {AppRole.EDITOR, AppRole.ADMIN},
             can_update_catalog=norm == AppRole.ADMIN,
             can_delete_drawings=norm == AppRole.ADMIN,
@@ -61,7 +65,7 @@ class SessionState:
     harness_id: int | None = None
     conn_id: int | None = None
     wire_id: int | None = None
-    draft_harness: dict[str, Any] | None = None
+    draft_harness: DraftHarness | None = None
     status_msg: str = "Ready"
     conn_img_blob: bytes = b""
     conn_img_mime: str = ""
@@ -75,27 +79,12 @@ class SessionState:
     rev: str = "A"
 
 
-def normalize_cat_l1(val: str | None) -> str:
-    s = (val or "").strip().lower()
-    if s == "custom":
-        return "Custom"
-    if s == "template":
-        return "Template"
-    return "Standard"
+def normalize_cat_l1(val: str | HarnessType | None) -> str:
+    return HarnessType.parse(val).value
 
 
-def is_template_cat_or_dwg(cat_l1: str | None, dwg_no: str | None) -> bool:
-    up = str(dwg_no or "").strip().upper()
-    return normalize_cat_l1(cat_l1) == "Template" or up.startswith("TPL-")
-
-
-def normalize_cat_l2(val: str | None) -> str:
-    s = (val or "").strip().lower()
-    if s in {"test", "testing", "ll"}:
-        return "Testing"
-    if s in {"dev", "development"}:
-        return "Development"
-    return "Production"
+def normalize_cat_l2(val: str | HarnessStage | None) -> str:
+    return HarnessStage.parse(val).value
 
 
 async def resolve_upload_to_bytes(obj: Any) -> bytes:

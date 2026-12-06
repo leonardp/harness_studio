@@ -1,23 +1,24 @@
-"""Pure-Python SVG diagram rendering, report caching, and FastAPI report/search routes."""
+"""Pure-Python SVG diagram rendering, in-memory report/draft caching, and FastAPI routes."""
 
 from __future__ import annotations
 
 from collections import OrderedDict
 import io
-import sqlite3
 from pathlib import Path
 import re
-import zipfile
+import secrets
+import sqlite3
 from typing import Any, Callable
+import zipfile
 
-from studio.catalog import REPORTS_DIR, catalog_connection, load_catalog_maps
+from studio.catalog import catalog_connection, load_catalog_maps
 from studio.diagram import render_harness_diagram_svg
 from studio.harness import (
     HarnessBundle,
     HarnessRepository,
     artifact_bundle_filename_for_harness,
     harness_slug,
-    report_filenames_for_harness,
+    is_viewer_visible_harness,
     validate_harness_bundle,
 )
 from studio.reports import (
@@ -28,33 +29,20 @@ from studio.reports import (
 from studio.search import search_compatible_harnesses_payload
 
 MAX_REPORT_CACHE_ENTRIES = 64
+MAX_DRAFT_PREVIEW_ENTRIES = 32
 _REPORT_HTML_CACHE: OrderedDict[tuple[Any, ...], tuple[str, str, str]] = OrderedDict()
+_DRAFT_PREVIEW_CACHE: OrderedDict[str, str] = OrderedDict()
 _REGISTERED_APPS: set[int] = set()
 _REPORT_FILENAME_RE = re.compile(r"^(continuity|mfg_overview)_(\d+)_.+\.html$")
+_DRAFT_PREVIEW_RE = re.compile(r"^draft_([A-Za-z0-9_-]+)\.html$")
 _ARTIFACT_ZIP_RE = re.compile(r"^artifacts_(\d+)_.+\.zip$")
+_PRIMARY_IMAGE_RE = re.compile(r"^photo_(\d+)\.img$")
 
 
 def clear_report_cache() -> None:
-    """Invalidate the in-memory rendered HTML report cache."""
+    """Invalidate in-memory rendered HTML reports and draft previews."""
     _REPORT_HTML_CACHE.clear()
-
-
-def purge_report_files(reports_dir: Path = REPORTS_DIR) -> int:
-    """Delete generated ATR, manufacturing overview, and draft preview HTML files."""
-    removed = 0
-    for pattern in (
-        "continuity_*.html",
-        "mfg_overview_*.html",
-        "draft_preview_*.html",
-    ):
-        try:
-            for html_file in reports_dir.glob(pattern):
-                html_file.unlink(missing_ok=True)
-                removed += 1
-        except OSError:
-            pass
-    clear_report_cache()
-    return removed
+    _DRAFT_PREVIEW_CACHE.clear()
 
 
 def _bundle_cache_sig(
@@ -67,6 +55,7 @@ def _bundle_cache_sig(
         h.id,
         h.dwg_no,
         h.rev,
+        h.status.value,
         h.legacy_pn,
         h.external_link,
         h.title,
@@ -78,12 +67,13 @@ def _bundle_cache_sig(
         bool(h.hide_unconnected_pins),
         tuple(
             (img.image_path, img.image_mime, img.caption, len(img.image_blob))
-            for img in bundle.effective_images()
+            for img in bundle.images
+            if img.image_blob
         ),
         tuple((ep.designator, ep.connector_id, ep.role.value, ep.sort_order) for ep in bundle.endpoints),
         tuple((c.cable_key, c.wire_id, c.length_m) for c in bundle.cables),
         tuple(
-            (cn.seq, cn.signal_name, cn.from_endpoint, cn.from_pin, cn.cable_key, cn.cable_core, cn.to_endpoint, cn.to_pin, cn.is_active, cn.resistor_ohm, cn.resistor_tol_pct, cn.resistor_power_w, cn.resistor_pn)
+            (cn.seq, cn.signal_name, cn.from_endpoint, cn.from_pin, cn.cable_key, cn.cable_core, cn.to_endpoint, cn.to_pin, cn.resistor_ohm, cn.resistor_tol_pct, cn.resistor_power_w, cn.resistor_pn)
             for cn in bundle.connections
         ),
         tuple((k, v.has_case, v.image_path, v.image_mime, len(v.image_blob)) for k, v in sorted(conns_by_id.items())),
@@ -96,6 +86,7 @@ def _validate_and_render_svg(
     conns_by_id: dict[int, Any],
     wires_by_id: dict[int, Any],
 ) -> tuple[list[Any], str]:
+    """Validate bundle and render its topological SVG diagram."""
     issues = validate_harness_bundle(bundle, conns_by_id, wires_by_id)
     svg_str = render_harness_diagram_svg(bundle, conns_by_id, wires_by_id)
     return issues, svg_str
@@ -106,12 +97,13 @@ def _render_cached_bundle_artifacts(
     conns_by_id: dict[int, Any],
     wires_by_id: dict[int, Any],
 ) -> tuple[str, str, str]:
-    """Return LRU-cached (svg_str, atr_html, mfg_html) for a saved harness bundle."""
+    """Return cached (svg_str, atr_html, mfg_html) for a bundle using a bounded LRU cache."""
     sig = _bundle_cache_sig(bundle, conns_by_id, wires_by_id)
     cached = _REPORT_HTML_CACHE.get(sig)
     if cached is not None:
         _REPORT_HTML_CACHE.move_to_end(sig)
         return cached
+
     issues, svg_str = _validate_and_render_svg(bundle, conns_by_id, wires_by_id)
     atr_html = render_continuity_html_form(
         bundle, conns_by_id, wires_by_id, issues=issues, diagram_svg=svg_str
@@ -121,7 +113,6 @@ def _render_cached_bundle_artifacts(
     )
     result = (svg_str, atr_html, mfg_html)
     _REPORT_HTML_CACHE[sig] = result
-    _REPORT_HTML_CACHE.move_to_end(sig)
     while len(_REPORT_HTML_CACHE) > MAX_REPORT_CACHE_ENTRIES:
         _REPORT_HTML_CACHE.popitem(last=False)
     return result
@@ -131,32 +122,21 @@ def render_harness_reports_html(
     bundle: HarnessBundle,
     conns_by_id: dict[int, Any],
     wires_by_id: dict[int, Any],
-    *,
-    write_files: bool = True,
-    reports_dir: Path = REPORTS_DIR,
 ) -> tuple[str, str]:
-    """Render (atr_html, mfg_html) with signature caching; optionally persist to reports_dir."""
-    h = bundle.harness
+    """Render (atr_html, mfg_html) with bounded in-memory signature caching."""
     _svg_str, atr_html, mfg_html = _render_cached_bundle_artifacts(bundle, conns_by_id, wires_by_id)
-    if write_files and h.id is not None:
-        atr_fname, mfg_fname = report_filenames_for_harness(int(h.id), h.dwg_no, h.rev)
-        reports_dir.mkdir(parents=True, exist_ok=True)
-        (reports_dir / atr_fname).write_text(atr_html, encoding="utf-8")
-        (reports_dir / mfg_fname).write_text(mfg_html, encoding="utf-8")
     return atr_html, mfg_html
 
 
-def render_draft_report_file(
+def store_draft_preview(
     bundle: HarnessBundle,
     conns_by_id: dict[int, Any],
     wires_by_id: dict[int, Any],
     *,
     kind: str,
-    preview_fname: str,
     banner_text: str,
-    reports_dir: Path = REPORTS_DIR,
-) -> Path:
-    """Render an unsaved draft ATR or Manufacturing Overview HTML file to reports_dir."""
+) -> tuple[str, str]:
+    """Render an unsaved draft report into the bounded in-memory preview store and return (url, html)."""
     issues, svg_str = _validate_and_render_svg(bundle, conns_by_id, wires_by_id)
     renderer = render_continuity_html_form if kind == "atr" else render_manufacturing_overview_html
     html_doc = renderer(
@@ -167,19 +147,22 @@ def render_draft_report_file(
         diagram_svg=svg_str,
         draft_banner_text=banner_text,
     )
-    reports_dir.mkdir(parents=True, exist_ok=True)
-    out_file = reports_dir / preview_fname
-    out_file.write_text(html_doc, encoding="utf-8")
-    return out_file
+    token = f"{kind}_{secrets.token_urlsafe(9)}"
+    fname = f"draft_{token}.html"
+    _DRAFT_PREVIEW_CACHE[fname] = html_doc
+    _DRAFT_PREVIEW_CACHE.move_to_end(fname)
+    while len(_DRAFT_PREVIEW_CACHE) > MAX_DRAFT_PREVIEW_ENTRIES:
+        _DRAFT_PREVIEW_CACHE.popitem(last=False)
+    return f"/reports/{fname}", html_doc
 
 
 def render_report_by_filename(
     db_path: Path,
     filename: str,
     *,
-    reports_dir: Path = REPORTS_DIR,
+    released_only: bool = False,
 ) -> str | None:
-    """Resolve and render a /reports/<filename> HTML report on demand (no 404 on cold server)."""
+    """Resolve and render a /reports/<filename> HTML report or in-memory draft preview on demand."""
     safe_name = Path(filename).name
     if safe_name != filename or not safe_name.endswith(".html"):
         return None
@@ -190,19 +173,16 @@ def render_report_by_filename(
         bundle = repo.load_bundle(int(hid_str))
         if bundle is None:
             return None
+        if released_only and not is_viewer_visible_harness(bundle.harness):
+            return None
         conns_by_id, wires_by_id = load_catalog_maps(db_path)
-        atr_html, mfg_html = render_harness_reports_html(
-            bundle,
-            conns_by_id,
-            wires_by_id,
-            write_files=True,
-            reports_dir=reports_dir,
-        )
+        atr_html, mfg_html = render_harness_reports_html(bundle, conns_by_id, wires_by_id)
         return atr_html if kind == "continuity" else mfg_html
 
-    disk_file = reports_dir / safe_name
-    if disk_file.is_file():
-        return disk_file.read_text(encoding="utf-8")
+    if released_only:
+        return None
+    if _DRAFT_PREVIEW_RE.match(safe_name):
+        return _DRAFT_PREVIEW_CACHE.get(safe_name)
     return None
 
 
@@ -258,7 +238,7 @@ def build_harness_artifact_zip_bytes(
         zf.writestr(f"{prefix}_manufacturing_overview.html", mfg_html.encode("utf-8"))
         zf.writestr(f"{prefix}_atr.html", atr_html.encode("utf-8"))
         zf.writestr(f"{prefix}_bom.csv", bom_csv.encode("utf-8"))
-        attached_imgs = bundle.effective_images()
+        attached_imgs = [img for img in bundle.images if img.image_blob]
         if len(attached_imgs) == 1:
             img = attached_imgs[0]
             ext = _photo_extension(img.image_mime, img.image_path)
@@ -273,6 +253,8 @@ def build_harness_artifact_zip_bytes(
 def render_artifact_zip_by_filename(
     db_path: Path,
     filename: str,
+    *,
+    released_only: bool = False,
 ) -> bytes | None:
     """Resolve and build an on-demand /reports/artifacts_<id>_<dwg>_<rev>.zip archive in memory."""
     safe_name = Path(filename).name
@@ -286,9 +268,35 @@ def render_artifact_zip_by_filename(
     bundle = repo.load_bundle(hid)
     if bundle is None:
         return None
+    if released_only and not is_viewer_visible_harness(bundle.harness):
+        return None
     conns_by_id, wires_by_id = load_catalog_maps(db_path)
     _zname, zbytes = build_harness_artifact_zip_bytes(bundle, conns_by_id, wires_by_id)
     return zbytes
+
+
+def render_primary_image_by_filename(
+    db_path: Path,
+    filename: str,
+    *,
+    released_only: bool = False,
+) -> tuple[bytes, str] | None:
+    """Resolve and return (image_bytes, mime_type) for /reports/photo_<id>.img."""
+    safe_name = Path(filename).name
+    if safe_name != filename:
+        return None
+    m = _PRIMARY_IMAGE_RE.match(safe_name)
+    if not m:
+        return None
+    repo = HarnessRepository(db_path)
+    loaded = repo.load_primary_image(int(m.group(1)))
+    if loaded is None:
+        return None
+    harness, img = loaded
+    if released_only and not is_viewer_visible_harness(harness):
+        return None
+    mime = str(img.image_mime or "").strip() or "image/png"
+    return img.image_blob, mime
 
 
 def check_database_health(db_path: Path) -> tuple[bool, str]:
@@ -307,7 +315,7 @@ def register_api_and_report_routes(
     nicegui_app: Any,
     db_path_provider: Callable[[], Path],
     *,
-    reports_dir: Path = REPORTS_DIR,
+    role_provider: Callable[[], str] | None = None,
 ) -> bool:
     """Register GET /healthz, POST /api/harnesses/search, and GET /reports/{filename} once per app."""
     app_key = id(nicegui_app)
@@ -328,19 +336,25 @@ def register_api_and_report_routes(
             return JSONResponse({"status": "error", "detail": detail}, status_code=503)
         return JSONResponse({"status": "ok", "journal_mode": detail})
 
+    def _is_viewer_role() -> bool:
+        return role_provider is not None and str(role_provider() or "").strip().lower() == "viewer"
+
     @nicegui_app.post("/api/harnesses/search")
     def _api_search_harnesses(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         repo = HarnessRepository(db_path_provider())
         try:
-            return search_compatible_harnesses_payload(repo, payload)
+            return search_compatible_harnesses_payload(repo, payload, released_only=_is_viewer_role())
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @nicegui_app.get("/reports/{filename}")
     def _serve_report_on_demand(filename: str) -> Any:
+        viewer_only = _is_viewer_role()
         safe_name = Path(filename).name
         if safe_name == filename and filename.endswith(".zip"):
-            zip_bytes = render_artifact_zip_by_filename(db_path_provider(), filename)
+            zip_bytes = render_artifact_zip_by_filename(
+                db_path_provider(), filename, released_only=viewer_only
+            )
             if zip_bytes is None:
                 raise HTTPException(status_code=404, detail="Artifact bundle not found.")
             return Response(
@@ -348,7 +362,21 @@ def register_api_and_report_routes(
                 media_type="application/zip",
                 headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
             )
-        html_doc = render_report_by_filename(db_path_provider(), filename, reports_dir=reports_dir)
+        if safe_name == filename and filename.endswith(".img"):
+            img_res = render_primary_image_by_filename(
+                db_path_provider(), filename, released_only=viewer_only
+            )
+            if img_res is None:
+                raise HTTPException(status_code=404, detail="Image not found.")
+            img_bytes, img_mime = img_res
+            return Response(
+                content=img_bytes,
+                media_type=img_mime,
+                headers={"Cache-Control": "no-store"},
+            )
+        html_doc = render_report_by_filename(
+            db_path_provider(), filename, released_only=viewer_only
+        )
         if html_doc is None:
             raise HTTPException(status_code=404, detail="Report not found.")
         return HTMLResponse(content=html_doc, headers={"Cache-Control": "no-store"})

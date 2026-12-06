@@ -45,14 +45,20 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
                     title="Control Cable",
                     rev="B",
                     cat_l1="Custom",
-                    cat_l2="Test",
+                    cat_l2="Testing",
                     length_m=0.80,
                 )
             )
-            repo.upsert_endpoint(HarnessEndpoint(harness_id=hid, designator="X1", connector_id=c_id, role=EndpointRole.SOURCE, sort_order=1), pin_nums=["1", "2", "3"])
-            repo.upsert_endpoint(HarnessEndpoint(harness_id=hid, designator="X2", connector_id=c_id, role=EndpointRole.ENDPOINT, sort_order=2), pin_nums=["1", "2", "3"])
+            repo.upsert_endpoint(HarnessEndpoint(harness_id=hid, designator="X1", connector_id=c_id, role=EndpointRole.SOURCE, sort_order=1))
+            repo.upsert_endpoint(HarnessEndpoint(harness_id=hid, designator="X2", connector_id=c_id, role=EndpointRole.ENDPOINT, sort_order=2))
             repo.upsert_cable(HarnessCable(harness_id=hid, cable_key="W1", wire_id=w_id, length_m=0.80, sort_order=1))
-            repo.replace_connections_1to1(hid, 3, cable_key="W1", from_endpoint="X1", to_endpoint="X2")
+            repo.replace_connections(
+                hid,
+                [
+                    HarnessConnection(hid, i, "X1", str(i), str(i), "", "W1", "X2", str(i))
+                    for i in range(1, 4)
+                ],
+            )
 
             conns_map, wires_map = load_catalog_maps(db_file)
             bundle = repo.load_bundle(hid)
@@ -88,10 +94,10 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
                 HarnessCable(id=2, harness_id=1, cable_key="W2", wire_id=1, length_m=0.25),
             ],
             connections=[
-                HarnessConnection(id=1, harness_id=1, seq=1, signal_name="GND", from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="1", to_endpoint="X2", to_pin="1", is_active=True),
-                HarnessConnection(id=2, harness_id=1, seq=2, signal_name="GND", from_endpoint="X2", from_pin="1", cable_key="W2", cable_core="1", to_endpoint="X3", to_pin="1", is_active=True),
-                HarnessConnection(id=3, harness_id=1, seq=3, signal_name="+5V", from_endpoint="X1", from_pin="2", cable_key="W1", cable_core="2", to_endpoint="X2", to_pin="2", is_active=True),
-                HarnessConnection(id=4, harness_id=1, seq=4, signal_name="+5V", from_endpoint="X2", from_pin="2", cable_key="W2", cable_core="2", to_endpoint="X3", to_pin="2", is_active=True),
+                HarnessConnection(id=1, harness_id=1, seq=1, signal_name="GND", from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="1", to_endpoint="X2", to_pin="1"),
+                HarnessConnection(id=2, harness_id=1, seq=2, signal_name="GND", from_endpoint="X2", from_pin="1", cable_key="W2", cable_core="1", to_endpoint="X3", to_pin="1"),
+                HarnessConnection(id=3, harness_id=1, seq=3, signal_name="+5V", from_endpoint="X1", from_pin="2", cable_key="W1", cable_core="2", to_endpoint="X2", to_pin="2"),
+                HarnessConnection(id=4, harness_id=1, seq=4, signal_name="+5V", from_endpoint="X2", from_pin="2", cable_key="W2", cable_core="2", to_endpoint="X3", to_pin="2"),
             ],
         )
         iso_rows = build_collapsed_isolation_rows(bundle, {1: c1}, {1: w1})

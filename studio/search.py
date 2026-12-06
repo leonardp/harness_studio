@@ -10,6 +10,7 @@ from studio.harness import (
     HarnessRepository,
     artifact_bundle_url_for_harness,
     collapse_pin_graph,
+    is_viewer_visible_harness,
     pin_sort_key,
     report_urls_for_harness,
 )
@@ -22,6 +23,7 @@ class PinPairSearchRequest:
     pairs: list[tuple[str, str]] = field(default_factory=list)
     loops: list[tuple[str, str]] = field(default_factory=list)
     exact: bool = False
+    released_only: bool = False
 
 
 @dataclass(slots=True)
@@ -30,6 +32,7 @@ class CompatibleHarnessMatch:
     dwg_no: str
     title: str
     rev: str
+    status: str
     legacy_pn: str
     cat_l1: str
     cat_l2: str
@@ -114,11 +117,8 @@ def _load_connector_views_by_harness(
     edges_by_hid: dict[int, list[tuple[tuple[str, str], tuple[str, str] | None]]] = {}
 
     conn_params: list[Any] = []
-    # Continuity-only search: ignore inactive rows and resistive wire/loop paths
-    conn_clauses: list[str] = [
-        "(resistor_ohm IS NULL OR resistor_ohm <= 0)",
-        "COALESCE(is_active, 1) != 0",
-    ]
+    # Continuity-only search: ignore resistive wire/loop paths
+    conn_clauses: list[str] = ["(resistor_ohm IS NULL OR resistor_ohm <= 0)"]
 
     if harness_ids is not None:
         clean_ids = [int(h) for h in harness_ids]
@@ -350,7 +350,11 @@ def find_compatible_harnesses_by_pairs(
     if not expected_pairs and not expected_loops:
         return []
 
-    harnesses = [h for h in repo.list_harnesses() if h.id is not None]
+    harnesses = [
+        h
+        for h in repo.list_harnesses()
+        if h.id is not None and (not request.released_only or is_viewer_visible_harness(h))
+    ]
     views_by_hid = _load_connector_views_by_harness(
         repo,
         harness_ids=[int(h.id) for h in harnesses if h.id is not None],
@@ -372,6 +376,7 @@ def find_compatible_harnesses_by_pairs(
                     dwg_no=h.dwg_no,
                     title=h.title,
                     rev=h.rev,
+                    status=h.status.value,
                     legacy_pn=h.legacy_pn,
                     cat_l1=h.cat_l1,
                     cat_l2=h.cat_l2,
@@ -446,27 +451,30 @@ def filter_harnesses_by_pin_spec(
     return matched, None
 
 
-def search_compatible_harnesses_payload(repo: HarnessRepository, payload: dict[str, Any]) -> dict[str, Any]:
+def search_compatible_harnesses_payload(
+    repo: HarnessRepository,
+    payload: dict[str, Any],
+    *,
+    released_only: bool = False,
+) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("JSON object body is required.")
     exact = bool(payload.get("exact", False))
 
     pairs: list[tuple[str, str]] = []
-    if "pairs" in payload and payload.get("pairs") is not None:
+    if payload.get("pairs") is not None:
         pairs = parse_pin_pairs_spec(payload.get("pairs"), directed=True)
-    elif "pins" in payload and isinstance(payload.get("pins"), dict):
-        pairs = parse_pin_pairs_spec(payload.get("pins"), directed=True)
 
     loops: list[tuple[str, str]] = []
-    if "loops" in payload and payload.get("loops") is not None:
+    if payload.get("loops") is not None:
         loops = [p for p in parse_pin_pairs_spec(payload.get("loops"), directed=False) if p[0] != p[1]]
 
     if not pairs and not loops:
-        raise ValueError("Provide at least one pin pair in 'pairs'/'pins' or connector loop in 'loops'.")
+        raise ValueError("Provide at least one pin pair in 'pairs' or connector loop in 'loops'.")
 
     found = find_compatible_harnesses_by_pairs(
         repo,
-        PinPairSearchRequest(pairs=pairs, loops=loops, exact=exact),
+        PinPairSearchRequest(pairs=pairs, loops=loops, exact=exact, released_only=released_only),
     )
     return {
         "pairs": [[a, b] for a, b in sorted(set(pairs))],
@@ -478,6 +486,7 @@ def search_compatible_harnesses_payload(repo: HarnessRepository, payload: dict[s
                 "dwg_no": m.dwg_no,
                 "title": m.title,
                 "rev": m.rev,
+                "status": m.status,
                 "legacy_pn": m.legacy_pn,
                 "cat_l1": m.cat_l1,
                 "cat_l2": m.cat_l2,
@@ -495,23 +504,18 @@ def search_compatible_harnesses_payload(repo: HarnessRepository, payload: dict[s
 
 
 def build_pin_pair_graph_svg(
-    pin_links: dict[str, Any] | Sequence[tuple[str, str]],
+    pin_links: Sequence[tuple[str, str]],
     *,
     loops: Sequence[tuple[str, str]] | None = None,
 ) -> str:
     """Render a compact designator-agnostic SVG graph supporting 1-to-N fan-out and side loop arcs."""
-    pairs: list[tuple[str, str]] = []
-    if isinstance(pin_links, dict):
-        for k, v in pin_links.items():
-            for a in expand_pin_tokens(k):
-                for b in expand_pin_tokens(v):
-                    pairs.append((a, b))
-    else:
-        for a, b in (pin_links or []):
-            na, nb = normalize_pin(a), normalize_pin(b)
-            if na and nb:
-                pairs.append((na, nb))
-    pairs = _dedupe_pairs(pairs)
+    pairs = _dedupe_pairs(
+        [
+            (na, nb)
+            for a, b in (pin_links or [])
+            if (na := normalize_pin(a)) and (nb := normalize_pin(b))
+        ]
+    )
 
     clean_loops = _dedupe_pairs(
         [

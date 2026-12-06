@@ -14,7 +14,6 @@ from nicegui import app as nicegui_app, ui
 
 from studio.catalog import (
     DEFAULT_DB_PATH as _CATALOG_DEFAULT_DB_PATH,
-    REPORTS_DIR,
     ensure_catalog_tables,
     load_catalog_maps,
 )
@@ -115,8 +114,7 @@ def _current_db_path() -> Path:
 
 
 # Register REST search & on-demand report routes once at startup (never per page visit).
-REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-register_api_and_report_routes(nicegui_app, _current_db_path, reports_dir=REPORTS_DIR)
+register_api_and_report_routes(nicegui_app, _current_db_path, role_provider=get_app_role)
 
 
 @dataclass
@@ -255,6 +253,7 @@ def main_page() -> StudioController:
                     set_validation_pill=_set_validation_pill,
                     on_harnesses_changed=harnesses_tab.refresh,
                     on_attach_image=harnesses_tab.open_image_attach_modal,
+                    on_change_status=harnesses_tab.open_status_modal,
                     get_selected_harness_id=harnesses_tab.selected_or_active_harness_id,
                 )
 

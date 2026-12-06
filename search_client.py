@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 import requests
 
-from studio.harness import artifact_bundle_url_for_harness, format_drawing_rev_label, report_urls_for_harness
+from studio.harness import format_drawing_rev_label
 from studio.search import parse_quick_pin_spec
 
 SEARCH_ENDPOINT_PATH = "/api/harnesses/search"
@@ -80,16 +80,13 @@ def build_overview_html(
     else:
         rows = []
         for m in matches:
-            hid = m.get("id", "")
             dwg = str(m.get("dwg_no", ""))
             title = str(m.get("title", ""))
             rev = str(m.get("rev", ""))
-            fallback_atr, fallback_mfg = report_urls_for_harness(hid, dwg, rev)
-            fallback_zip = artifact_bundle_url_for_harness(hid, dwg, rev)
 
-            atr_raw = str(m.get("html_url") or fallback_atr)
-            mfg_raw = str(m.get("mfg_url") or fallback_mfg)
-            zip_raw = str(m.get("artifacts_url") or fallback_zip)
+            atr_raw = str(m.get("html_url") or "")
+            mfg_raw = str(m.get("mfg_url") or "")
+            zip_raw = str(m.get("artifacts_url") or "")
             atr_href = html.escape(_resolve_report_url(base_url, atr_raw))
             mfg_href = html.escape(_resolve_report_url(base_url, mfg_raw))
             zip_href = html.escape(_resolve_report_url(base_url, zip_raw))

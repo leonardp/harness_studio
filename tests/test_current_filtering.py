@@ -23,6 +23,7 @@ from studio.harness import (
     HarnessConnection,
     HarnessEndpoint,
     HarnessRepository,
+    pin_signal_lookup,
 )
 
 
@@ -96,13 +97,11 @@ class TestCurrentFilteringAndPinPropagation(unittest.TestCase):
 
         repo = HarnessRepository(self.db_path)
         hid = repo.upsert_harness(Harness(dwg_no="DWG-500", rev="A", title="Current Filter Harness"))
-        ep1_id = repo.upsert_endpoint(
+        repo.upsert_endpoint(
             HarnessEndpoint(harness_id=hid, designator="X1", connector_id=c_low, role=EndpointRole.SOURCE, sort_order=1),
-            pin_nums=["1", "2"],
         )
-        ep2_id = repo.upsert_endpoint(
+        repo.upsert_endpoint(
             HarnessEndpoint(harness_id=hid, designator="X2", connector_id=c_high, role=EndpointRole.ENDPOINT, sort_order=2),
-            pin_nums=["1", "2"],
         )
         repo.upsert_cable(HarnessCable(harness_id=hid, cable_key="W1", wire_id=w_low, sort_order=1))
         repo.replace_connections(
@@ -143,16 +142,16 @@ class TestCurrentFilteringAndPinPropagation(unittest.TestCase):
         ]
         self.assertIn("M_PWR_24V", allowed_high)
 
-        # Propagate selected signal name to both endpoint pin labels
-        repo.set_pin_label(ep1_id, "1", "CAN_H")
-        repo.set_pin_label(ep2_id, "1", "CAN_H")
+        # Pin labels are derived directly from connection signal_name on both endpoints
+        repo.replace_connections(
+            hid,
+            [HarnessConnection(hid, 1, "X1", "1", "1", "CAN_H", "W1", "X2", "1")],
+        )
         loaded = repo.load_bundle(hid)
-        self.assertIsNotNone(loaded)
         assert loaded is not None
-        x1_pin1 = next((pl.signal_name for pl in loaded.pin_labels.get(ep1_id, []) if pl.pin_num == "1"), None)
-        x2_pin1 = next((pl.signal_name for pl in loaded.pin_labels.get(ep2_id, []) if pl.pin_num == "1"), None)
-        self.assertEqual(x1_pin1, "CAN_H")
-        self.assertEqual(x2_pin1, "CAN_H")
+        derived = pin_signal_lookup(loaded)
+        self.assertEqual(derived[("X1", "1")], "CAN_H")
+        self.assertEqual(derived[("X2", "1")], "CAN_H")
 
 
     def test_multiselect_signal_dropdown_populates_text_field_and_persists(self) -> None:
@@ -252,13 +251,11 @@ class TestCurrentFilteringAndPinPropagation(unittest.TestCase):
                 )
                 conn.commit()
             hid = repo.upsert_harness(Harness(dwg_no="DWG-6601", rev="A", title="Row MultiSig Harness"))
-            ep1_id = repo.upsert_endpoint(
+            repo.upsert_endpoint(
                 HarnessEndpoint(harness_id=hid, designator="X1", connector_id=c_id, role=EndpointRole.SOURCE, sort_order=1),
-                pin_nums=["1", "2", "3", "4"],
             )
-            ep2_id = repo.upsert_endpoint(
+            repo.upsert_endpoint(
                 HarnessEndpoint(harness_id=hid, designator="X2", connector_id=c_id, role=EndpointRole.ENDPOINT, sort_order=2),
-                pin_nums=["1", "2", "3", "4"],
             )
             repo.upsert_cable(HarnessCable(harness_id=hid, cable_key="W1", wire_id=w_id, sort_order=1))
             repo.replace_connections(
@@ -314,22 +311,17 @@ class TestCurrentFilteringAndPinPropagation(unittest.TestCase):
                         cable_core="1",
                         to_endpoint="X2",
                         to_pin="1",
-                        is_active=True,
                     )
                 ],
             )
-            repo.set_pin_label(ep1_id, "1", joined_sig)
-            repo.set_pin_label(ep2_id, "1", joined_sig)
 
             reloaded = repo.load_bundle(hid)
-            self.assertIsNotNone(reloaded)
             assert reloaded is not None
             self.assertEqual(len(reloaded.connections), 1)
             self.assertEqual(reloaded.connections[0].signal_name, "CAN_H/AUX_SENSE")
-            x1_lbl = next((pl.signal_name for pl in reloaded.pin_labels.get(ep1_id, []) if pl.pin_num == "1"), None)
-            x2_lbl = next((pl.signal_name for pl in reloaded.pin_labels.get(ep2_id, []) if pl.pin_num == "1"), None)
-            self.assertEqual(x1_lbl, "CAN_H/AUX_SENSE")
-            self.assertEqual(x2_lbl, "CAN_H/AUX_SENSE")
+            derived = pin_signal_lookup(reloaded)
+            self.assertEqual(derived[("X1", "1")], "CAN_H/AUX_SENSE")
+            self.assertEqual(derived[("X2", "1")], "CAN_H/AUX_SENSE")
         finally:
             if prev_db is None:
                 os.environ.pop("HARNESS_DB_PATH", None)

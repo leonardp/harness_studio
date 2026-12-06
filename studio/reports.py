@@ -18,8 +18,10 @@ from studio.harness import (
     format_resistor_summary,
     harness_slug,
     normalize_signal_label,
+    pin_signal_lookup,
     ConnectorSpec,
     HarnessBundle,
+    HarnessStatus,
     ValidationIssue,
     ValidationSeverity,
     WireSpec,
@@ -344,20 +346,6 @@ def compute_max_resistance_ohm(
     return round(threshold, 4)
 
 
-def _pin_label_lookup(bundle: HarnessBundle) -> dict[tuple[str, str], str]:
-    ep_id_to_desig = {ep.id: ep.designator for ep in bundle.endpoints if ep.id is not None}
-    out: dict[tuple[str, str], str] = {}
-    for ep_id, lbls in (bundle.pin_labels or {}).items():
-        desig = ep_id_to_desig.get(ep_id)
-        if not desig:
-            continue
-        for lbl in lbls:
-            sig = normalize_signal_label(lbl.signal_name)
-            if sig:
-                out[(desig, str(lbl.pin_num).strip())] = sig
-    return out
-
-
 def _validation_error_seqs(
     bundle: HarnessBundle,
     conns_map: dict[int, ConnectorSpec],
@@ -479,9 +467,9 @@ def build_continuity_test_rows(
     cable_lookup = {c.cable_key: c for c in bundle.cables}
     has_shield = _bundle_has_shield(bundle, wires_map)
     active_rows = [
-        r for r in sorted(bundle.connections, key=lambda x: (x.seq, x.id or 0)) if r.is_active
+        *sorted(bundle.connections, key=lambda x: (x.seq, x.id or 0)),
     ]
-    pin_labels = _pin_label_lookup(bundle)
+    pin_labels = pin_signal_lookup(bundle)
     isolation_str = _isolation_check_label(len(build_electrical_nets(bundle)), has_shield)
 
     out: list[dict[str, str]] = []
@@ -562,7 +550,7 @@ def build_collapsed_isolation_rows(
     if not nets:
         return []
 
-    pin_labels = _pin_label_lookup(bundle)
+    pin_labels = pin_signal_lookup(bundle)
     isolation_str = _isolation_check_label(len(nets), has_shield)
     out: list[dict[str, str]] = []
     for net_idx, net in enumerate(nets, start=1):
@@ -643,19 +631,60 @@ def _build_signal_group_reference(
     return rows
 
 
-def _build_draft_banner_html(banner_text: str) -> str:
-    txt = html_lib.escape((banner_text or "").strip())
-    if not txt:
+def _build_status_banner_html(status: HarnessStatus, draft_banner_text: str = "") -> str:
+    explicit = str(draft_banner_text or "").strip()
+    if explicit:
+        bg, border, fg, badge_bg, badge_lbl, msg = (
+            "#fef3c7", "#f59e0b", "#78350f", "#f59e0b", "DRAFT", explicit
+        )
+    elif status == HarnessStatus.RELEASED:
         return ""
+    elif status == HarnessStatus.REVIEW:
+        bg, border, fg, badge_bg, badge_lbl, msg = (
+            "#eff6ff", "#3b82f6", "#1e3a8a", "#2563eb", "REVIEW",
+            "STATUS: IN REVIEW — NOT RELEASED FOR PRODUCTION",
+        )
+    elif status == HarnessStatus.REJECTED:
+        bg, border, fg, badge_bg, badge_lbl, msg = (
+            "#fef2f2", "#ef4444", "#991b1b", "#dc2626", "REJECTED",
+            "STATUS: REJECTED — DO NOT BUILD",
+        )
+    else:
+        bg, border, fg, badge_bg, badge_lbl, msg = (
+            "#fef3c7", "#f59e0b", "#78350f", "#f59e0b", "DRAFT",
+            "STATUS: DRAFT — NOT RELEASED FOR PRODUCTION",
+        )
     return (
         '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;'
-        'background:#fef3c7;border:2px solid #f59e0b;color:#78350f;'
+        f'background:{bg};border:2px solid {border};color:{fg};'
         'padding:8px 14px;border-radius:6px;font-weight:700;letter-spacing:0.05em;'
         'text-transform:uppercase;margin-bottom:14px;">'
-        f'<span>{txt}</span>'
-        '<span style="background:#f59e0b;color:#fff;padding:2px 8px;border-radius:4px;font-size:11px;">DRAFT</span>'
+        f'<span>{html_lib.escape(msg)}</span>'
+        f'<span style="background:{badge_bg};color:#fff;padding:2px 8px;border-radius:4px;font-size:11px;">{badge_lbl}</span>'
         '</div>'
     )
+
+
+def _build_report_header_html(h: Any) -> str:
+    esc = html_lib.escape
+    legacy_part = (
+        f' &nbsp;|&nbsp; <strong>Legacy No:</strong> <span class="mono">{esc(h.legacy_pn)}</span>'
+        if h.legacy_pn
+        else ""
+    )
+    return (
+        f'<div><strong>Drawing:</strong> {esc(h.dwg_no)} &nbsp;|&nbsp; '
+        f'<strong>Rev:</strong> {esc(h.rev)} &nbsp;|&nbsp; '
+        f'<strong>Status:</strong> <span class="mono">{esc(h.status.value.upper())}</span>'
+        f'{legacy_part} &nbsp;|&nbsp; <strong>Title:</strong> {esc(h.title)}</div>'
+    )
+
+
+def _build_artifact_zip_link_html(h: Any, draft_banner_text: str) -> str:
+    if h.id is None or draft_banner_text:
+        return ""
+    url = html_lib.escape(artifact_bundle_url_for_harness(int(h.id), h.dwg_no, h.rev))
+    return f'<a class="btn-link btn-secondary" href="{url}" download>Download Artifacts (.zip)</a>'
 
 
 def _build_findings_section_html(
@@ -819,11 +848,7 @@ def render_continuity_html_form(
         else ""
     )
     print_btn = '<button type="button" onclick="window.print()">Print / Save PDF</button>' if include_script else ""
-    atr_zip_btn = (
-        f'<a class="btn-link btn-secondary" href="{esc(artifact_bundle_url_for_harness(int(h.id), h.dwg_no, h.rev))}" download>Download Artifacts (.zip)</a>'
-        if (include_script and h.id is not None and not draft_banner_text)
-        else ""
-    )
+    atr_zip_btn = _build_artifact_zip_link_html(h, draft_banner_text) if include_script else ""
     ref_rows = _build_signal_group_reference(bundle, conns_map, wires_map)
     ref_html = ""
     if ref_rows:
@@ -858,9 +883,9 @@ def render_continuity_html_form(
 {script_tag}</head>
 <body>
   <form class="sheet" onsubmit="return false;">
-    {_build_draft_banner_html(draft_banner_text)}
+    {_build_status_banner_html(h.status, draft_banner_text)}
     <h1>Continuity &amp; Isolation Acceptance Test Form</h1>
-    <div><strong>Drawing:</strong> {esc(h.dwg_no)} &nbsp;|&nbsp; <strong>Rev:</strong> {esc(h.rev)}{(f' &nbsp;|&nbsp; <strong>Legacy No:</strong> <span class="mono">{esc(h.legacy_pn)}</span>' if h.legacy_pn else "")} &nbsp;|&nbsp; <strong>Title:</strong> {esc(h.title)}</div>
+    {_build_report_header_html(h)}
 
     <div class="meta-grid">
       <div class="meta-card"><label>Nominal Length &amp; Tolerance</label><span>{h.length_m:.3f} m (&plusmn;{h.tol_m:.3f} m)</span></div>
@@ -940,7 +965,7 @@ def render_continuity_html_form(
 def _build_harness_photo_section_html(bundle: HarnessBundle) -> str:
     """Render one or more attached reference photos/pictures for a harness."""
     h = bundle.harness
-    images = bundle.effective_images()
+    images = [img for img in bundle.images if img.image_blob]
     rendered: list[tuple[str, str]] = []
     for idx, img in enumerate(images, start=1):
         data_uri = build_image_data_uri(img.image_blob, mime_type=str(img.image_mime or ""))
@@ -995,7 +1020,7 @@ def build_bom_rows(
     h = bundle.harness
     eps = sorted(bundle.endpoints, key=lambda e: (e.sort_order, e.id or 0))
     cables = sorted(bundle.cables, key=lambda c: (c.sort_order, c.id or 0))
-    conns = [c for c in bundle.connections if c.is_active]
+    conns = list(bundle.connections)
 
     bom_items: list[dict[str, str]] = []
     for ep in eps:
@@ -1127,7 +1152,7 @@ def render_manufacturing_overview_html(
     eps = sorted(bundle.endpoints, key=lambda e: (e.sort_order, e.id or 0))
     cables = sorted(bundle.cables, key=lambda c: (c.sort_order, c.id or 0))
     cables_by_key = {cb.cable_key: cb for cb in cables}
-    conns = [c for c in bundle.connections if c.is_active]
+    conns = list(bundle.connections)
 
     conn_ratings: list[float] = []
     for ep in eps:
@@ -1209,9 +1234,9 @@ def render_manufacturing_overview_html(
 </head>
 <body>
   <div class="sheet">
-    {_build_draft_banner_html(draft_banner_text)}
+    {_build_status_banner_html(h.status, draft_banner_text)}
     <h1>Cable &amp; Harness Manufacturing Overview</h1>
-    <div><strong>Drawing:</strong> {esc(h.dwg_no)} &nbsp;|&nbsp; <strong>Rev:</strong> {esc(h.rev)}{(f' &nbsp;|&nbsp; <strong>Legacy No:</strong> <span class="mono">{esc(h.legacy_pn)}</span>' if h.legacy_pn else "")} &nbsp;|&nbsp; <strong>Title:</strong> {esc(h.title)}</div>
+    {_build_report_header_html(h)}
 
     <div class="meta-grid">
       <div class="meta-card"><label>Classification</label><span>{esc(cat_l1)} / {esc(cat_l2)}</span></div>
@@ -1273,7 +1298,7 @@ def render_manufacturing_overview_html(
     <div class="actions">
       <button type="button" onclick="window.print()">Print / Save PDF</button>
       {('<button type="button" class="btn-secondary" onclick="downloadDiagramSvg()">Download SVG</button>' if (diagram_svg and diagram_svg.strip()) else '')}
-      {(f'<a class="btn-link btn-secondary" href="{esc(artifact_bundle_url_for_harness(int(h.id), h.dwg_no, h.rev))}" download>Download Artifacts (.zip)</a>' if (h.id is not None and not draft_banner_text) else '')}
+      {_build_artifact_zip_link_html(h, draft_banner_text)}
     </div>
   </div>
   <script>

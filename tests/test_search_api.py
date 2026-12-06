@@ -26,7 +26,7 @@ from studio.search import (
     find_compatible_harnesses_by_pairs,
     search_compatible_harnesses_payload,
 )
-from studio.report_service import purge_report_files, register_api_and_report_routes, render_report_by_filename
+from studio.report_service import clear_report_cache, register_api_and_report_routes, render_report_by_filename, store_draft_preview
 
 
 class TestHarnessSearchApi(unittest.TestCase):
@@ -42,8 +42,8 @@ class TestHarnessSearchApi(unittest.TestCase):
             conn.commit()
 
         self.hid_a = self.repo.upsert_harness(Harness(dwg_no="DWG-2001", title="Forward Jumper", rev="A"))
-        self.repo.upsert_endpoint(HarnessEndpoint(self.hid_a, "X1", self.cid, EndpointRole.SOURCE, 1), ["1", "2", "3", "4"])
-        self.repo.upsert_endpoint(HarnessEndpoint(self.hid_a, "X2", self.cid, EndpointRole.ENDPOINT, 2), ["1", "2", "3", "4"])
+        self.repo.upsert_endpoint(HarnessEndpoint(self.hid_a, "X1", self.cid, EndpointRole.SOURCE, 1))
+        self.repo.upsert_endpoint(HarnessEndpoint(self.hid_a, "X2", self.cid, EndpointRole.ENDPOINT, 2))
         self.repo.upsert_cable(HarnessCable(self.hid_a, "W1", self.wid, 0.5, sort_order=1))
         self.repo.replace_connections(
             self.hid_a,
@@ -54,8 +54,8 @@ class TestHarnessSearchApi(unittest.TestCase):
         )
 
         self.hid_b = self.repo.upsert_harness(Harness(dwg_no="DWG-2002", title="Reverse Jumper", rev="A"))
-        self.repo.upsert_endpoint(HarnessEndpoint(self.hid_b, "J9", self.cid, EndpointRole.SOURCE, 1), ["1", "2", "3", "4"])
-        self.repo.upsert_endpoint(HarnessEndpoint(self.hid_b, "J1", self.cid, EndpointRole.ENDPOINT, 2), ["1", "2", "3", "4"])
+        self.repo.upsert_endpoint(HarnessEndpoint(self.hid_b, "J9", self.cid, EndpointRole.SOURCE, 1))
+        self.repo.upsert_endpoint(HarnessEndpoint(self.hid_b, "J1", self.cid, EndpointRole.ENDPOINT, 2))
         self.repo.upsert_cable(HarnessCable(self.hid_b, "W1", self.wid, 0.5, sort_order=1))
         self.repo.replace_connections(
             self.hid_b,
@@ -98,33 +98,38 @@ class TestHarnessSearchApi(unittest.TestCase):
         self.assertEqual({h.dwg_no for h in exact_full}, {"DWG-2001", "DWG-2002"})
 
     def test_pin_pair_graph_svg_renders_without_x1_x2(self) -> None:
-        svg = build_pin_pair_graph_svg({"1": "1", "2": "4"})
+        svg = build_pin_pair_graph_svg([("1", "1"), ("2", "4")])
         self.assertIn("<svg", svg)
         self.assertIn("Pin A", svg)
         self.assertIn("Pin B", svg)
         self.assertIn("2↔4", svg)
 
-    def test_on_demand_report_rendering_and_purge(self) -> None:
-        reports_dir = Path(self.tmp.name) / "reports"
+    def test_on_demand_in_memory_report_and_draft_preview(self) -> None:
+        from studio.catalog import load_catalog_maps
+
         resp = search_compatible_harnesses_payload(self.repo, {"pairs": [["1", "1"]]})
         first = resp["matches"][0]
         atr_fname = Path(first["html_url"]).name
         mfg_fname = Path(first["mfg_url"]).name
 
-        atr_html = render_report_by_filename(self.db_path, atr_fname, reports_dir=reports_dir)
-        mfg_html = render_report_by_filename(self.db_path, mfg_fname, reports_dir=reports_dir)
+        atr_html = render_report_by_filename(self.db_path, atr_fname)
+        mfg_html = render_report_by_filename(self.db_path, mfg_fname)
         self.assertIsNotNone(atr_html)
         self.assertIsNotNone(mfg_html)
         self.assertIn("Continuity", atr_html)
         self.assertIn("Manufacturing Overview", mfg_html)
-        self.assertTrue((reports_dir / atr_fname).exists())
-        self.assertTrue((reports_dir / mfg_fname).exists())
 
-        (reports_dir / "draft_preview_mfg.html").write_text("draft", encoding="utf-8")
-        removed = purge_report_files(reports_dir)
-        self.assertGreaterEqual(removed, 3)
-        self.assertFalse((reports_dir / atr_fname).exists())
-        self.assertFalse((reports_dir / mfg_fname).exists())
+        conns_map, wires_map = load_catalog_maps(self.db_path)
+        b = self.repo.load_bundle(self.hid_a)
+        assert b is not None
+        preview_url, preview_html = store_draft_preview(
+            b, conns_map, wires_map, kind="mfg", banner_text="DRAFT PREVIEW"
+        )
+        preview_fname = Path(preview_url).name
+        self.assertEqual(render_report_by_filename(self.db_path, preview_fname), preview_html)
+        self.assertIsNone(render_report_by_filename(self.db_path, preview_fname, released_only=True))
+        clear_report_cache()
+        self.assertIsNone(render_report_by_filename(self.db_path, preview_fname))
 
     def test_register_routes_is_idempotent(self) -> None:
         class _FakeApp:
@@ -182,7 +187,19 @@ class TestHarnessSearchApi(unittest.TestCase):
             "http://127.0.0.1:8080",
             pairs,
             False,
-            {"matches": [{"id": 1, "dwg_no": "DWG-2001", "title": "Forward Jumper", "rev": "A"}]},
+            {
+                "matches": [
+                    {
+                        "id": 1,
+                        "dwg_no": "DWG-2001",
+                        "title": "Forward Jumper",
+                        "rev": "A",
+                        "html_url": "/reports/continuity_1_DWG-2001_A.html",
+                        "mfg_url": "/reports/mfg_overview_1_DWG-2001_A.html",
+                        "artifacts_url": "/reports/artifacts_1_DWG-2001_A.zip",
+                    }
+                ]
+            },
         )
         self.assertIn("continuity_1_DWG-2001_A.html", html_out)
         self.assertIn("mfg_overview_1_DWG-2001_A.html", html_out)
@@ -201,8 +218,8 @@ class TestHarnessSearchApi(unittest.TestCase):
 
     def test_search_distinguishes_inter_connector_pairs_from_loops_and_computes_transitive_reachability(self) -> None:
         hid_c = self.repo.upsert_harness(Harness(dwg_no="DWG-2003", title="Wire + Loop Transitive", rev="A"))
-        self.repo.upsert_endpoint(HarnessEndpoint(hid_c, "X1", self.cid, EndpointRole.SOURCE, 1), ["1", "2", "3", "4"])
-        self.repo.upsert_endpoint(HarnessEndpoint(hid_c, "X2", self.cid, EndpointRole.ENDPOINT, 2), ["1", "2", "3", "4"])
+        self.repo.upsert_endpoint(HarnessEndpoint(hid_c, "X1", self.cid, EndpointRole.SOURCE, 1))
+        self.repo.upsert_endpoint(HarnessEndpoint(hid_c, "X2", self.cid, EndpointRole.ENDPOINT, 2))
         self.repo.upsert_cable(HarnessCable(hid_c, "W1", self.wid, 0.5, sort_order=1))
         self.repo.replace_connections(
             hid_c,
@@ -213,7 +230,7 @@ class TestHarnessSearchApi(unittest.TestCase):
         )
 
         hid_d = self.repo.upsert_harness(Harness(dwg_no="DWG-2004", title="Pure Loopback Plug", rev="A"))
-        self.repo.upsert_endpoint(HarnessEndpoint(hid_d, "X1", self.cid, EndpointRole.SOURCE, 1), ["1", "2", "3", "4"])
+        self.repo.upsert_endpoint(HarnessEndpoint(hid_d, "X1", self.cid, EndpointRole.SOURCE, 1))
         self.repo.replace_connections(
             hid_d,
             [HarnessConnection(hid_d, 1, "X1", "2", "", "PLUG_LOOP", "", "X1", "4")],
@@ -231,14 +248,14 @@ class TestHarnessSearchApi(unittest.TestCase):
         resp_exact_no_loop = search_compatible_harnesses_payload(self.repo, {"pairs": [["2", "2"]], "exact": True})
         self.assertEqual(resp_exact_no_loop["matches"], [])
 
-        svg = build_pin_pair_graph_svg({"1": "1"}, loops=[("2", "4")])
+        svg = build_pin_pair_graph_svg([("1", "1")], loops=[("2", "4")])
         self.assertIn("#d97706", svg)
 
 
     def test_continuity_only_search_ignores_resistive_wires_and_loops(self) -> None:
         hid_r = self.repo.upsert_harness(Harness(dwg_no="DWG-2005", title="Resistive Harness", rev="A"))
-        self.repo.upsert_endpoint(HarnessEndpoint(hid_r, "X1", self.cid, EndpointRole.SOURCE, 1), ["1", "2", "3", "4"])
-        self.repo.upsert_endpoint(HarnessEndpoint(hid_r, "X2", self.cid, EndpointRole.ENDPOINT, 2), ["1", "2", "3", "4"])
+        self.repo.upsert_endpoint(HarnessEndpoint(hid_r, "X1", self.cid, EndpointRole.SOURCE, 1))
+        self.repo.upsert_endpoint(HarnessEndpoint(hid_r, "X2", self.cid, EndpointRole.ENDPOINT, 2))
         self.repo.upsert_cable(HarnessCable(hid_r, "W1", self.wid, 0.5, sort_order=1))
         self.repo.replace_connections(
             hid_r,
@@ -297,8 +314,8 @@ class TestHarnessSearchApi(unittest.TestCase):
 
         # Build a 1-to-N fan-out harness (X1:1 -> X2:2 AND X1:1 -> X2:4)
         hid_fan = self.repo.upsert_harness(Harness(dwg_no="DWG-2010", title="1-to-N Fanout", rev="A"))
-        self.repo.upsert_endpoint(HarnessEndpoint(hid_fan, "X1", self.cid, EndpointRole.SOURCE, 1), ["1", "2", "3", "4"])
-        self.repo.upsert_endpoint(HarnessEndpoint(hid_fan, "X2", self.cid, EndpointRole.ENDPOINT, 2), ["1", "2", "3", "4"])
+        self.repo.upsert_endpoint(HarnessEndpoint(hid_fan, "X1", self.cid, EndpointRole.SOURCE, 1))
+        self.repo.upsert_endpoint(HarnessEndpoint(hid_fan, "X2", self.cid, EndpointRole.ENDPOINT, 2))
         self.repo.upsert_cable(HarnessCable(hid_fan, "W1", self.wid, 0.5, sort_order=1))
         self.repo.replace_connections(
             hid_fan,
@@ -315,7 +332,7 @@ class TestHarnessSearchApi(unittest.TestCase):
         self.assertEqual([h.dwg_no for h in matched], ["DWG-2010"])
 
         # API payload with 1-to-N list in pins dict
-        resp = search_compatible_harnesses_payload(self.repo, {"pins": {"1": ["2", "4"]}, "exact": False})
+        resp = search_compatible_harnesses_payload(self.repo, {"pairs": [["1", "2"], ["1", "4"]], "exact": False})
         self.assertEqual([m["dwg_no"] for m in resp["matches"]], ["DWG-2010"])
 
         # SVG renders both 1-to-N fan-out curves
@@ -440,8 +457,8 @@ class TestHarnessSearchApi(unittest.TestCase):
         # Same-connector loop constraint:
         # Build harness with X1:2->X2:4 and loop on X2:1<->3 (NOT on X1)
         hid_lp = self.repo.upsert_harness(Harness(dwg_no="DWG-2020", title="Asymmetric Loop", rev="A"))
-        self.repo.upsert_endpoint(HarnessEndpoint(hid_lp, "X1", self.cid, EndpointRole.SOURCE, 1), ["1", "2", "3", "4"])
-        self.repo.upsert_endpoint(HarnessEndpoint(hid_lp, "X2", self.cid, EndpointRole.ENDPOINT, 2), ["1", "2", "3", "4"])
+        self.repo.upsert_endpoint(HarnessEndpoint(hid_lp, "X1", self.cid, EndpointRole.SOURCE, 1))
+        self.repo.upsert_endpoint(HarnessEndpoint(hid_lp, "X2", self.cid, EndpointRole.ENDPOINT, 2))
         self.repo.upsert_cable(HarnessCable(hid_lp, "W1", self.wid, 0.5, sort_order=1))
         self.repo.replace_connections(
             hid_lp,
@@ -508,7 +525,7 @@ class TestHarnessSearchApi(unittest.TestCase):
         assert b is not None
         for idx in range(MAX_REPORT_CACHE_ENTRIES + 8):
             b.harness.notes = f"note-{idx}"
-            render_harness_reports_html(b, conns_map, wires_map, write_files=False)
+            render_harness_reports_html(b, conns_map, wires_map)
         self.assertEqual(len(_REPORT_HTML_CACHE), MAX_REPORT_CACHE_ENTRIES)
         clear_report_cache()
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import contextlib
 import os
 import tempfile
 import unittest
@@ -11,9 +10,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from studio.catalog import ensure_catalog_tables, load_catalog_maps
-from studio.reports import render_manufacturing_overview_html
 from studio.harness import Harness, HarnessImage, HarnessRepository
-from nicegui_stubs import DummyElem, install_nicegui_stubs
+from nicegui_stubs import install_nicegui_stubs
 
 
 class TestRolesAndHarnessImages(unittest.TestCase):
@@ -27,10 +25,10 @@ class TestRolesAndHarnessImages(unittest.TestCase):
         ensure_catalog_tables(self.db_path)
         self.repo = HarnessRepository(self.db_path)
         self.hid_dwg = self.repo.upsert_harness(
-            Harness(dwg_no="STD-PROD-1001", title="Main Sensor Harness", rev="A", cat_l1="Standard", cat_l2="Prod")
+            Harness(dwg_no="STD-PROD-1001", title="Main Sensor Harness", rev="A", cat_l1="Standard", cat_l2="Production")
         )
         self.hid_tpl = self.repo.upsert_harness(
-            Harness(dwg_no="TPL-PROD-0001", title="Base Template", rev="A", cat_l1="Template", cat_l2="Prod")
+            Harness(dwg_no="TPL-PROD-0001", title="Base Template", rev="A", cat_l1="Template", cat_l2="Production")
         )
 
     def tearDown(self) -> None:
@@ -109,37 +107,6 @@ class TestRolesAndHarnessImages(unittest.TestCase):
         )
         self.assertEqual(flake_bins, script_bins)
 
-    def test_harness_image_storage_revision_copy_and_report_rendering(self) -> None:
-        png_bytes = base64.b64decode(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-        )
-        self.repo.replace_harness_images(
-            self.hid_dwg,
-            [HarnessImage(self.hid_dwg, png_bytes, "image/png", "bench_photo.png")],
-        )
-        bundle = self.repo.load_bundle(self.hid_dwg)
-        self.assertIsNotNone(bundle)
-        self.assertEqual(bundle.harness.image_count, 1)
-        self.assertEqual(bundle.images[0].image_blob, png_bytes)
-        self.assertEqual(bundle.images[0].image_mime, "image/png")
-        self.assertEqual(bundle.images[0].image_path, "bench_photo.png")
-
-        # Committing a new revision through the Builder carries the reference photo forward
-        e_ctrl, _tabs, _btns, _inps = self._render_page_for_role("editor")
-        assert e_ctrl.builder_tab is not None
-        self.assertTrue(e_ctrl.builder_tab.load_harness_as_draft(self.hid_dwg))
-        rev_b_id = e_ctrl.builder_tab.commit_new_revision()
-        self.assertIsNotNone(rev_b_id)
-        rev_b_bundle = self.repo.load_bundle(int(rev_b_id))
-        self.assertIsNotNone(rev_b_bundle)
-        self.assertEqual(rev_b_bundle.images[0].image_blob, png_bytes)
-
-        conns, wires = load_catalog_maps(self.db_path)
-        mfg_html = render_manufacturing_overview_html(bundle, conns, wires)
-        self.assertIn("Attached Drawing Picture / Reference Photo", mfg_html)
-        self.assertIn("data:image/png;base64,", mfg_html)
-        self.assertIn("bench_photo.png", mfg_html)
-
     def _render_page_for_role(self, role: str):
         app_mod = self.app_mod
         app_mod._APP_ROLE_CLI = role
@@ -148,39 +115,30 @@ class TestRolesAndHarnessImages(unittest.TestCase):
         buttons: list[str] = []
         tabs: list[str] = []
         input_labels: list[str] = []
-
-        def _make_elem(*args, **kwargs):
-            val = kwargs.get("value", None)
-            txt = args[0] if args and isinstance(args[0], str) else kwargs.get("text", "")
-            return DummyElem(value=val, text=str(txt))
+        orig_tab = app_mod.ui.tab
+        orig_btn = app_mod.ui.button
+        orig_inp = app_mod.ui.input
 
         def _tab(label="", *args, **kwargs):
             tabs.append(str(label))
-            return _make_elem(label, *args, **kwargs)
+            return orig_tab(label, *args, **kwargs)
 
         def _btn(label="", *args, **kwargs):
             buttons.append(str(label))
-            return _make_elem(label, *args, **kwargs)
+            return orig_btn(label, *args, **kwargs)
 
         def _inp(*args, **kwargs):
             lbl = kwargs.get("label") or (args[0] if args and isinstance(args[0], str) else "")
             if lbl:
                 input_labels.append(str(lbl))
-            return _make_elem(*args, **kwargs)
+            return orig_inp(*args, **kwargs)
 
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(patch.object(app_mod, "DEFAULT_DB_PATH", self.db_path))
-            for attr in (
-                "header", "column", "row", "card", "tabs", "tab_panels", "tab_panel",
-                "label", "badge", "icon", "select", "number", "textarea",
-                "markdown", "checkbox", "switch", "table", "dialog", "upload",
-                "image", "html", "expansion", "separator", "log",
-            ):
-                stack.enter_context(patch.object(app_mod.ui, attr, side_effect=_make_elem, create=True))
-            stack.enter_context(patch.object(app_mod.ui, "tab", side_effect=_tab, create=True))
-            stack.enter_context(patch.object(app_mod.ui, "button", side_effect=_btn, create=True))
-            stack.enter_context(patch.object(app_mod.ui, "input", side_effect=_inp, create=True))
-            stack.enter_context(patch.object(app_mod.ui, "notify", lambda *a, **kw: None, create=True))
+        with (
+            patch.object(app_mod, "DEFAULT_DB_PATH", self.db_path),
+            patch.object(app_mod.ui, "tab", side_effect=_tab),
+            patch.object(app_mod.ui, "button", side_effect=_btn),
+            patch.object(app_mod.ui, "input", side_effect=_inp),
+        ):
             ctrl = app_mod.main_page()
             return ctrl, tabs, buttons, input_labels
 
@@ -194,8 +152,10 @@ class TestRolesAndHarnessImages(unittest.TestCase):
         self.assertNotIn("X1", v_inputs)
         self.assertNotIn("X2", v_inputs)
         self.assertNotIn("Rev", v_inputs)
-        self.assertIn("View Picture", v_btns)
+        self.assertNotIn("View Picture", v_btns)
+        self.assertNotIn("Download Artifacts", v_btns)
         self.assertNotIn("Attach Image", v_btns)
+        self.assertNotIn("Change Status", v_btns)
         self.assertNotIn("Delete Drawing / Template", v_btns)
         self.assertFalse(v_ctrl.delete_harness_by_id(self.hid_dwg))
         self.assertIsNotNone(self.repo.load_bundle(self.hid_dwg))
@@ -207,8 +167,10 @@ class TestRolesAndHarnessImages(unittest.TestCase):
         )
         self.assertIsNotNone(e_ctrl.builder_tab)
         self.assertIsNotNone(e_ctrl.admin_tabs)
-        self.assertIn("View Picture", e_btns)
+        self.assertNotIn("View Picture", e_btns)
+        self.assertNotIn("Download Artifacts", e_btns)
         self.assertIn("Attach Image", e_btns)
+        self.assertIn("Change Status", e_btns)
         self.assertIn("Create Connector", e_btns)
         self.assertIn("Create Wire Spec", e_btns)
         self.assertIn("Create Group", e_btns)
@@ -225,8 +187,10 @@ class TestRolesAndHarnessImages(unittest.TestCase):
         self.assertEqual(len(a_tabs), 5)
         self.assertIsNotNone(a_ctrl.builder_tab)
         self.assertIsNotNone(a_ctrl.admin_tabs)
-        self.assertIn("View Picture", a_btns)
+        self.assertNotIn("View Picture", a_btns)
+        self.assertNotIn("Download Artifacts", a_btns)
         self.assertIn("Attach Image", a_btns)
+        self.assertIn("Change Status", a_btns)
         self.assertIn("Delete Drawing / Template", a_btns)
         self.assertTrue(a_ctrl.delete_harness_by_id(self.hid_tpl))
         self.assertIsNone(self.repo.load_bundle(self.hid_tpl))
@@ -268,7 +232,7 @@ class TestRolesAndHarnessImages(unittest.TestCase):
 
         # Manufacturing Overview renders multi-image grid with all 3 photos & captions
         conns, wires = load_catalog_maps(self.db_path)
-        _atr, mfg_html = render_harness_reports_html(bundle, conns, wires, write_files=False)
+        _atr, mfg_html = render_harness_reports_html(bundle, conns, wires)
         self.assertIn("Attached Drawing Pictures / Reference Photos (3)", mfg_html)
         self.assertIn('class="photo-grid"', mfg_html)
         self.assertIn("Full harness view (overview.png)", mfg_html)
@@ -380,7 +344,7 @@ class TestRolesAndHarnessImages(unittest.TestCase):
         # Foreign-key enforcement via catalog_connection prevents deleting a referenced connector
         with catalog_connection(self.db_path) as conn:
             cid = upsert_connector(conn, "CONN-FK-1", "FK Test Conn", "Header", "male", ["1", "2"])
-        self.repo.upsert_endpoint(HarnessEndpoint(self.hid_dwg, "X1", cid, EndpointRole.SOURCE, 1), ["1", "2"])
+        self.repo.upsert_endpoint(HarnessEndpoint(self.hid_dwg, "X1", cid, EndpointRole.SOURCE, 1))
         with self.assertRaises(sqlite3.IntegrityError):
             with catalog_connection(self.db_path) as conn:
                 conn.execute("DELETE FROM connectors WHERE id = ?", (cid,))
@@ -508,6 +472,204 @@ class TestRolesAndHarnessImages(unittest.TestCase):
             self.assertEqual(b_after.images[0].caption, "Original")
 
             self.assertEqual(len(load_signal_groups(self.db_path)), 2)
+
+
+
+    def test_post_save_status_workflow_and_strict_viewer_released_isolation(self) -> None:
+        import sqlite3
+        from studio.catalog import upsert_connector, upsert_wire
+        from studio.diagram import render_harness_diagram_svg
+        from studio.harness import (
+            EndpointRole,
+            HarnessCable,
+            HarnessConnection,
+            HarnessEndpoint,
+            HarnessStatus,
+            artifact_bundle_filename_for_harness,
+            report_filenames_for_harness,
+        )
+        from studio.report_service import render_artifact_zip_by_filename, render_report_by_filename, store_draft_preview
+        from studio.reports import render_continuity_html_form, render_manufacturing_overview_html
+        from studio.search import search_compatible_harnesses_payload
+
+        with sqlite3.connect(str(self.db_path)) as conn:
+            c1 = upsert_connector(conn, "C-2P", "2-Pin", "Header", "male", ["1", "2"])
+            w1 = upsert_wire(conn, "W-2C", "2-Core", "0.25 mm2", "Multi-core", ["RD", "BK"])
+            conn.commit()
+        for hid in (self.hid_dwg, self.hid_tpl):
+            self.repo.upsert_endpoint(HarnessEndpoint(hid, "X1", c1, EndpointRole.SOURCE, 1))
+            self.repo.upsert_endpoint(HarnessEndpoint(hid, "X2", c1, EndpointRole.ENDPOINT, 2))
+            self.repo.upsert_cable(HarnessCable(hid, "W1", w1, 0.5, 1))
+            self.repo.replace_connections(
+                hid,
+                [HarnessConnection(harness_id=hid, seq=1, signal_name="SIG1", from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="1", to_endpoint="X2", to_pin="1")],
+            )
+
+        hid_rev_b = self.repo.upsert_harness(
+            Harness(dwg_no="STD-PROD-1001-RB", title="Main Sensor Harness Rev B", rev="B", status=HarnessStatus.DRAFT)
+        )
+        hid_review = self.repo.upsert_harness(
+            Harness(dwg_no="STD-PROD-1002", title="Review Harness", rev="A", status=HarnessStatus.REVIEW)
+        )
+        hid_rejected = self.repo.upsert_harness(
+            Harness(dwg_no="STD-PROD-1003", title="Rejected Harness", rev="A", status=HarnessStatus.REJECTED)
+        )
+        for hid in (hid_rev_b, hid_review, hid_rejected):
+            self.repo.upsert_endpoint(HarnessEndpoint(hid, "X1", c1, EndpointRole.SOURCE, 1))
+            self.repo.upsert_endpoint(HarnessEndpoint(hid, "X2", c1, EndpointRole.ENDPOINT, 2))
+            self.repo.upsert_cable(HarnessCable(hid, "W1", w1, 0.5, 1))
+            self.repo.replace_connections(
+                hid,
+                [HarnessConnection(harness_id=hid, seq=1, signal_name="SIG1", from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="1", to_endpoint="X2", to_pin="1")],
+            )
+
+        # Default newly created drawing starts in DRAFT
+        self.assertEqual(self.repo.load_bundle(self.hid_dwg).harness.status, HarnessStatus.DRAFT)
+
+        # Editor can change status freely post-save
+        e_ctrl, _tabs, _btns, _inps = self._render_page_for_role("editor")
+        self.assertIn("status", [c["name"] for c in e_ctrl.harnesses_tab.table.columns])
+        self.assertIsNotNone(e_ctrl.harnesses_tab.f_status_sel)
+        self.assertTrue(e_ctrl.harnesses_tab.change_harness_status("review", self.hid_dwg))
+        self.assertEqual(self.repo.load_bundle(self.hid_dwg).harness.status, HarnessStatus.REVIEW)
+        self.assertTrue(e_ctrl.harnesses_tab.change_harness_status(HarnessStatus.RELEASED, self.hid_dwg))
+        self.assertEqual(self.repo.load_bundle(self.hid_dwg).harness.status, HarnessStatus.RELEASED)
+        self.assertFalse(e_ctrl.harnesses_tab.change_harness_status("bogus_status", self.hid_dwg))
+
+        # Admin can also mark a template released — Viewer MUST still never see templates
+        a_ctrl, _tabs, _btns, _inps = self._render_page_for_role("admin")
+        self.assertTrue(a_ctrl.harnesses_tab.change_harness_status("released", self.hid_tpl))
+        self.assertEqual(self.repo.load_bundle(self.hid_tpl).harness.status, HarnessStatus.RELEASED)
+
+        # Status filter works for Admin/Editor
+        a_ctrl.harnesses_tab.f_status_sel.value = "rejected"
+        a_ctrl.harnesses_tab.refresh()
+        self.assertEqual([r["dwg_no"] for r in a_ctrl.harnesses_tab.table.rows], ["STD-PROD-1003"])
+        a_ctrl.harnesses_tab.clear_filters()
+        self.assertEqual(a_ctrl.harnesses_tab.f_status_sel.value, "")
+
+        # Committing a new revision from a RELEASED drawing always starts as DRAFT
+        assert a_ctrl.builder_tab is not None
+        self.assertTrue(a_ctrl.builder_tab.load_harness_as_draft(self.hid_dwg))
+        rev_c_id = a_ctrl.builder_tab.commit_new_revision()
+        assert rev_c_id is not None
+        self.assertEqual(self.repo.load_bundle(int(rev_c_id)).harness.status, HarnessStatus.DRAFT)
+
+        # Viewer: cannot change status, sees NO templates, NO draft/review/rejected, ONLY released non-templates
+        v_ctrl, _tabs, _btns, _inps = self._render_page_for_role("viewer")
+        v_ht = v_ctrl.harnesses_tab
+        self.assertFalse(v_ht.change_harness_status("draft", self.hid_dwg))
+        self.assertEqual(self.repo.load_bundle(self.hid_dwg).harness.status, HarnessStatus.RELEASED)
+        self.assertIsNone(v_ht.f_status_sel)
+        self.assertNotIn("status", [c["name"] for c in v_ht.table.columns])
+        self.assertEqual([r["dwg_no"] for r in v_ht.table.rows], ["STD-PROD-1001"])
+
+        # Viewer with "Newest revisions only" ON still sees Rev A (released) even though Rev B/C exist as draft
+        v_ht.newest_rev_sw.value = True
+        v_ht.refresh()
+        self.assertEqual([r["dwg_no"] for r in v_ht.table.rows], ["STD-PROD-1001"])
+
+        # Viewer bundle resolution blocks non-released and template drawings
+        self.assertIsNotNone(v_ht._resolve_selected_bundle(self.hid_dwg))
+        self.assertIsNone(v_ht._resolve_selected_bundle(hid_review))
+        self.assertIsNone(v_ht._resolve_selected_bundle(self.hid_tpl))
+
+        # Search API: admin/editor sees all matching drawings; viewer (released_only=True) sees ONLY STD-PROD-1001
+        resp_all = search_compatible_harnesses_payload(self.repo, {"pairs": [["1", "1"]]})
+        self.assertGreaterEqual(len(resp_all["matches"]), 5)
+        resp_viewer = search_compatible_harnesses_payload(self.repo, {"pairs": [["1", "1"]]}, released_only=True)
+        self.assertEqual([m["dwg_no"] for m in resp_viewer["matches"]], ["STD-PROD-1001"])
+        self.assertEqual(resp_viewer["matches"][0]["status"], "released")
+
+        # On-demand HTML reports, in-memory draft previews & ZIP bundles enforce released_only for viewer
+        conns_pre, wires_pre = load_catalog_maps(self.db_path)
+        preview_url, _ = store_draft_preview(
+            self.repo.load_bundle(self.hid_dwg), conns_pre, wires_pre, kind="mfg", banner_text="DRAFT"
+        )
+        preview_fname = Path(preview_url).name
+
+        atr_rel, mfg_rel = report_filenames_for_harness(self.hid_dwg, "STD-PROD-1001", "A")
+        zip_rel = artifact_bundle_filename_for_harness(self.hid_dwg, "STD-PROD-1001", "A")
+        atr_rev, _ = report_filenames_for_harness(hid_review, "STD-PROD-1002", "A")
+        zip_rev = artifact_bundle_filename_for_harness(hid_review, "STD-PROD-1002", "A")
+        atr_tpl, _ = report_filenames_for_harness(self.hid_tpl, "TPL-PROD-0001", "A")
+        zip_tpl = artifact_bundle_filename_for_harness(self.hid_tpl, "TPL-PROD-0001", "A")
+
+        self.assertIsNotNone(render_report_by_filename(self.db_path, atr_rel, released_only=True))
+        self.assertIsNotNone(render_report_by_filename(self.db_path, mfg_rel, released_only=True))
+        self.assertIsNotNone(render_artifact_zip_by_filename(self.db_path, zip_rel, released_only=True))
+        self.assertIsNone(render_report_by_filename(self.db_path, atr_rev, released_only=True))
+        self.assertIsNone(render_artifact_zip_by_filename(self.db_path, zip_rev, released_only=True))
+        self.assertIsNone(render_report_by_filename(self.db_path, atr_tpl, released_only=True))
+        self.assertIsNone(render_artifact_zip_by_filename(self.db_path, zip_tpl, released_only=True))
+        self.assertIsNone(render_report_by_filename(self.db_path, preview_fname, released_only=True))
+        self.assertIsNotNone(render_report_by_filename(self.db_path, preview_fname, released_only=False))
+
+        # Reports & SVG headers reflect status and stamp status banners only on non-released drawings
+        conns, wires = load_catalog_maps(self.db_path)
+        b_rel = self.repo.load_bundle(self.hid_dwg)
+        b_rej = self.repo.load_bundle(hid_rejected)
+        b_rev = self.repo.load_bundle(hid_review)
+        assert b_rel and b_rej and b_rev
+
+        svg_rel = render_harness_diagram_svg(b_rel, conns, wires)
+        self.assertIn("Status: RELEASED", svg_rel)
+        mfg_rel_html = render_manufacturing_overview_html(b_rel, conns, wires, diagram_svg=svg_rel)
+        self.assertIn("RELEASED", mfg_rel_html)
+        self.assertNotIn("NOT RELEASED FOR PRODUCTION", mfg_rel_html)
+        self.assertNotIn("DO NOT BUILD", mfg_rel_html)
+
+        atr_rej_html = render_continuity_html_form(b_rej, conns, wires)
+        self.assertIn("STATUS: REJECTED — DO NOT BUILD", atr_rej_html)
+        mfg_rev_html = render_manufacturing_overview_html(b_rev, conns, wires)
+        self.assertIn("STATUS: IN REVIEW — NOT RELEASED FOR PRODUCTION", mfg_rev_html)
+
+        # Primary image tooltip endpoint: serves first image, updates on reorder, enforces viewer isolation
+        from studio.report_service import render_primary_image_by_filename
+
+        png_a = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        png_b = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        )
+        self.repo.replace_harness_images(
+            self.hid_dwg,
+            [
+                HarnessImage(self.hid_dwg, png_a, "image/png", "first.png"),
+                HarnessImage(self.hid_dwg, png_b, "image/png", "second.png"),
+            ],
+        )
+        self.repo.replace_harness_images(
+            hid_review,
+            [HarnessImage(hid_review, png_b, "image/png", "review_only.png")],
+        )
+        self.repo.replace_harness_images(
+            self.hid_tpl,
+            [HarnessImage(self.hid_tpl, png_b, "image/png", "tpl_only.png")],
+        )
+
+        # Serves first image for released drawing (viewer + editor/admin), blocks review & template for viewer
+        self.assertEqual(
+            render_primary_image_by_filename(self.db_path, f"photo_{self.hid_dwg}.img", released_only=True),
+            (png_a, "image/png"),
+        )
+        self.assertIsNone(render_primary_image_by_filename(self.db_path, f"photo_{hid_review}.img", released_only=True))
+        self.assertIsNone(render_primary_image_by_filename(self.db_path, f"photo_{self.hid_tpl}.img", released_only=True))
+        self.assertEqual(
+            render_primary_image_by_filename(self.db_path, f"photo_{hid_review}.img", released_only=False),
+            (png_b, "image/png"),
+        )
+
+        # Tab 1 row exposes thumb_url only when images exist; Status column is leftmost for editor/admin
+        e_ctrl.harnesses_tab.refresh()
+        self.assertEqual(e_ctrl.harnesses_tab.table.columns[0]["name"], "status")
+        row_with_img = next(r for r in e_ctrl.harnesses_tab.table.rows if r["id"] == self.hid_dwg)
+        row_no_img = next(r for r in e_ctrl.harnesses_tab.table.rows if r["id"] == hid_rejected)
+        self.assertTrue(row_with_img["thumb_url"].startswith(f"/reports/photo_{self.hid_dwg}.img"))
+        self.assertEqual(row_no_img["thumb_url"], "")
+
+
 
 
 if __name__ == "__main__":

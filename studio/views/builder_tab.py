@@ -5,44 +5,45 @@ from __future__ import annotations
 from dataclasses import dataclass
 import logging
 import re
-import time
 from typing import Any, Callable
 
 from nicegui import ui
 
-from studio.catalog import REPORTS_DIR, load_catalog_maps
+from studio.catalog import load_catalog_maps
 from studio.harness import (
     DEFAULT_EXTERNAL_LINK_BASE_URL,
+    DraftHarness,
     EndpointRole,
     Harness,
     HarnessBundle,
     HarnessCable,
+    HarnessConnection,
     HarnessEndpoint,
     HarnessRepository,
+    HarnessStage,
+    HarnessType,
     ValidationSeverity,
     default_length_tolerance_m,
     extract_drawing_seq,
     format_drawing_rev_label,
+    is_template_cat_or_dwg,
     normalize_alpha_revision,
     strip_revision_suffix,
     validate_harness_bundle,
 )
-from studio.report_service import build_harness_artifact_zip_bytes, render_draft_report_file
+from studio.report_service import build_harness_artifact_zip_bytes, store_draft_preview
 from studio.state import (
     CAT_L1_OPTIONS,
     CAT_L2_OPTIONS,
     SessionState,
-    is_template_cat_or_dwg,
     normalize_cat_l1,
     normalize_cat_l2,
 )
 from studio.views.builder_draft import (
-    bundle_to_draft,
     DEFAULT_REV,
-    draft_connection_to_model,
-    draft_to_bundle,
-    longest_cable_length_m,
+    bundle_to_draft,
     infer_title_and_rev,
+    make_empty_draft,
     next_dwg_for_type,
     rebuild_dwg_with_type_stage,
     reindex_draft_connections,
@@ -88,6 +89,7 @@ def build_builder_tab(
     set_validation_pill: Callable[[str, str], None],
     on_harnesses_changed: Callable[[], None],
     on_attach_image: Callable[[], None],
+    on_change_status: Callable[[], None],
     get_selected_harness_id: Callable[[], int | None],
 ) -> BuilderTabController:
     """Instantiate Tab 2 (Harness Builder) for editor and admin sessions.
@@ -101,9 +103,9 @@ def build_builder_tab(
     db_path = state.db_path
     _loading_form = False
 
-    def _ensure_draft_loaded() -> dict[str, Any] | None:
+    def _ensure_draft_loaded() -> DraftHarness | None:
         """Ensure an existing state.harness_id is snapshotted into state.draft_harness before any read/edit."""
-        if isinstance(state.draft_harness, dict):
+        if state.draft_harness is not None:
             return state.draft_harness
         if state.harness_id is not None:
             loaded = repo.load_bundle(int(state.harness_id))
@@ -112,66 +114,67 @@ def build_builder_tab(
                 return state.draft_harness
         return None
 
-    def _draft_dict() -> dict[str, Any]:
-        d = _ensure_draft_loaded()
-        if not isinstance(d, dict):
-            cat1_now = normalize_cat_l1(str(cat1_sel.value or "Standard"))
-            cat2_now = normalize_cat_l2(str(cat2_sel.value or "Production"))
-            d = {
-                "source_harness_id": None,
-                "dirty": False,
-                "dwg_no": str(state.dwg_no or next_dwg_for_type(repo, cat1_now, cat2_now)),
-                "title": str(title_inp.value or "").strip(),
-                "rev": str(state.rev or DEFAULT_REV),
-                "legacy_pn": str(legacy_pn_inp.value or "").strip(),
-                "external_link": str(external_link_inp.value or "").strip(),
-                "cat_l1": cat1_now,
-                "cat_l2": cat2_now,
-                "length_m": (_init_len := float(len_inp.value if len_inp.value is not None else 0.50)),
-                "tol_m": float(tol_inp.value) if tol_inp.value is not None else default_length_tolerance_m(_init_len),
-                "notes": str(notes_editor.value or "").strip(),
-                "hide_unconnected_pins": bool(hide_nc_pins_sw.value),
-                "endpoints": [],
-                "pin_labels": {},
-                "cables": [],
-                "connections": [],
-            }
-            state.draft_harness = d
-        return d
+    def _get_draft() -> DraftHarness:
+        draft = _ensure_draft_loaded()
+        if draft is None:
+            cat1_now = normalize_cat_l1(str(cat1_sel.value or HarnessType.STANDARD.value))
+            cat2_now = normalize_cat_l2(str(cat2_sel.value or HarnessStage.PRODUCTION.value))
+            init_len = float(len_inp.value if len_inp.value is not None else 0.50)
+            draft = make_empty_draft(
+                dwg_no=str(state.dwg_no or next_dwg_for_type(repo, cat1_now, cat2_now)),
+                rev=str(state.rev or DEFAULT_REV),
+                cat_l1=cat1_now,
+                cat_l2=cat2_now,
+                length_m=init_len,
+                tol_m=float(tol_inp.value) if tol_inp.value is not None else None,
+                title=str(title_inp.value or "").strip(),
+                legacy_pn=str(legacy_pn_inp.value or "").strip(),
+                external_link=str(external_link_inp.value or "").strip(),
+                notes=str(notes_editor.value or "").strip(),
+                hide_unconnected_pins=bool(hide_nc_pins_sw.value),
+            )
+            state.draft_harness = draft
+        return draft
 
     def _notes_text() -> str:
         return str(notes_editor.value or "").strip()
 
     def _sync_draft_meta_from_inputs() -> None:
-        if not isinstance(state.draft_harness, dict):
+        if state.draft_harness is None:
             return
-        d = state.draft_harness
-        d["dwg_no"] = str(state.dwg_no or d.get("dwg_no") or "").strip()
-        d["title"] = str(title_inp.value or "").strip()
-        d["rev"] = str(state.rev or d.get("rev") or "A").strip()
-        d["legacy_pn"] = str(legacy_pn_inp.value or "").strip()
-        d["external_link"] = str(external_link_inp.value or "").strip()
-        d["cat_l1"] = normalize_cat_l1(str(cat1_sel.value or d.get("cat_l1") or "Standard"))
-        d["cat_l2"] = normalize_cat_l2(str(cat2_sel.value or d.get("cat_l2") or "Production"))
-        if d.get("cables"):
-            eff_len = longest_cable_length_m(d.get("cables"), fallback=float(d.get("length_m") or 0.50))
-        else:
-            eff_len = float(len_inp.value if len_inp.value is not None else d.get("length_m", 0.50))
-        d["length_m"] = eff_len
-        d["tol_m"] = float(tol_inp.value) if tol_inp.value is not None else default_length_tolerance_m(eff_len)
-        d["notes"] = _notes_text()
-        d["hide_unconnected_pins"] = bool(hide_nc_pins_sw.value)
+        h = state.draft_harness.bundle.harness
+        h.dwg_no = str(state.dwg_no or h.dwg_no or "").strip()
+        h.title = str(title_inp.value or "").strip()
+        h.rev = str(state.rev or h.rev or DEFAULT_REV).strip()
+        h.legacy_pn = str(legacy_pn_inp.value or "").strip()
+        h.external_link = str(external_link_inp.value or "").strip()
+        h.cat_l1 = normalize_cat_l1(str(cat1_sel.value or h.cat_l1 or HarnessType.STANDARD.value))
+        h.cat_l2 = normalize_cat_l2(str(cat2_sel.value or h.cat_l2 or HarnessStage.PRODUCTION.value))
+        try:
+            parsed_len = round(float(len_inp.value), 4) if len_inp.value is not None and str(len_inp.value).strip() != "" else None
+        except (TypeError, ValueError):
+            parsed_len = None
+        eff_len = parsed_len if (parsed_len is not None and parsed_len > 0) else float(h.length_m or 0.50)
+        h.length_m = eff_len
+        try:
+            parsed_tol = float(tol_inp.value) if tol_inp.value is not None and str(tol_inp.value).strip() != "" else None
+        except (TypeError, ValueError):
+            parsed_tol = None
+        h.tol_m = parsed_tol if (parsed_tol is not None and parsed_tol >= 0) else default_length_tolerance_m(eff_len)
+        h.notes = _notes_text()
+        h.hide_unconnected_pins = bool(hide_nc_pins_sw.value)
 
-    def _update_stage_badge(draft: dict[str, Any] | None) -> None:
-        if not isinstance(draft, dict):
+    def _update_stage_badge(draft: DraftHarness | None) -> None:
+        if draft is None:
             stage_status_badge.text = "No Drawing Loaded"
             stage_status_badge.props("color=slate")
             return
-        src_id = draft.get("source_harness_id")
-        dwg_lbl = format_drawing_rev_label(str(draft.get("dwg_no") or ""), str(draft.get("rev") or ""))
-        if draft.get("dirty"):
+        src_id = draft.source_harness_id
+        h = draft.bundle.harness
+        dwg_lbl = format_drawing_rev_label(h.dwg_no, h.rev)
+        if draft.dirty:
             stage_status_badge.text = (
-                f"Modified Draft (Unsaved — Original Preserved)"
+                "Modified Draft (Unsaved — Original Preserved)"
                 if src_id is not None
                 else "New Draft (Unsaved)"
             )
@@ -184,15 +187,13 @@ def build_builder_tab(
             stage_status_badge.props("color=accent")
 
     def _mark_draft_dirty() -> None:
-        if isinstance(state.draft_harness, dict):
-            state.draft_harness["dirty"] = True
+        if state.draft_harness is not None:
+            state.draft_harness.dirty = True
             _update_stage_badge(state.draft_harness)
 
     def _current_bundle() -> HarnessBundle | None:
         draft = _ensure_draft_loaded()
-        if isinstance(draft, dict):
-            return draft_to_bundle(draft, repo)
-        return None
+        return draft.bundle if draft is not None else None
 
     def _set_builder_dwg_rev(dwg_val: str, rev_val: str) -> None:
         clean_d = str(dwg_val or "").strip()
@@ -242,17 +243,20 @@ def build_builder_tab(
                         ui.button("New Harness", icon="note_add", on_click=lambda: _start_empty_new_harness()).props("unelevated outline size=sm color=primary").classes("h-8 px-2.5 text-xs font-semibold").tooltip("Start an empty new harness draft in the builder")
                         ui.button("New from Template", icon="content_copy", on_click=lambda: _open_new_from_template_dialog(open_builder=False)).props("unelevated outline size=sm color=accent").classes("h-8 px-2.5 text-xs font-semibold").tooltip("Populate a new draft from a template")
                         ui.button("Revert", icon="undo", on_click=lambda: _discard_draft_changes()).props("flat dense size=sm color=slate").classes("h-8 px-2 text-xs font-semibold").tooltip("Discard unsaved draft edits and reload the saved drawing")
-                    with ui.row().classes("items-center gap-1.5 px-2.5 py-1 rounded border border-emerald-200 bg-emerald-50/70"):
-                        ui.label("Preview:").classes("text-[11px] font-semibold uppercase tracking-wide text-slate-600 mr-0.5")
+                    with ui.row().classes("items-center gap-1.5 px-2.5 py-1 rounded border border-sky-200 bg-sky-50/70"):
+                        ui.label("Preview:").classes("text-[11px] font-semibold uppercase tracking-wide text-sky-800 mr-0.5")
                         ui.button("Preview", icon="visibility", on_click=lambda: _open_draft_preview_modal()).props("unelevated size=sm color=secondary").classes("h-8 px-2.5 text-xs font-semibold").tooltip("Preview Manufacturing Overview for the current builder draft")
                         ui.button("Preview ATR", icon="fact_check", on_click=lambda: _open_draft_atr_preview_modal()).props("unelevated size=sm color=accent").classes("h-8 px-2.5 text-xs font-semibold").tooltip("Preview Continuity Acceptance Test Report (ATR) for the current builder draft")
                         ui.button("Export ZIP", icon="folder_zip", on_click=lambda: _download_draft_artifacts_zip()).props("unelevated outline size=sm color=teal").classes("h-8 px-2.5 text-xs font-semibold").tooltip("Download a ZIP bundle (SVG, Overview HTML, ATR HTML, BOM CSV) for the current builder draft")
                         if state.caps.can_attach_images:
                             ui.button("Attach Image", icon="add_photo_alternate", on_click=lambda: on_attach_image()).props("unelevated outline size=sm color=primary").classes("h-8 px-2.5 text-xs font-semibold").tooltip("Attach or update a reference picture on the saved drawing")
-                        ui.separator().props("vertical").classes("h-5 mx-1 bg-emerald-300")
-                        ui.label("Save:").classes("text-[11px] font-semibold uppercase tracking-wide text-emerald-800 mr-0.5")
-                        ui.button("Save as New Drawing", icon="save_as", on_click=lambda: _prompt_save_new_drawing_modal()).props("unelevated size=sm color=positive").classes("h-8 px-2.5 text-xs font-semibold").tooltip("Save the current draft as a brand-new drawing")
-                        ui.button("Save as New Revision", icon="library_add", on_click=lambda: _prompt_new_revision_modal()).props("unelevated size=sm color=primary").classes("h-8 px-2.5 text-xs font-semibold").tooltip("Save the current draft as a new revision without overwriting the original drawing")
+                        if state.caps.can_change_status:
+                            ui.button("Change Status", icon="published_with_changes", on_click=lambda: on_change_status()).props("unelevated outline size=sm color=accent").classes("h-8 px-2.5 text-xs font-semibold").tooltip("Change the status (draft / review / released / rejected) of the saved drawing")
+                    with ui.card().classes("px-2.5 py-1 border border-emerald-300 bg-emerald-50 shadow-none").props("flat bordered"):
+                        with ui.row().classes("items-center gap-1.5"):
+                            ui.label("Save:").classes("text-[11px] font-semibold uppercase tracking-wide text-emerald-800 mr-0.5")
+                            ui.button("Save as New Drawing", icon="save_as", on_click=lambda: _prompt_save_new_drawing_modal()).props("unelevated size=sm color=positive").classes("h-8 px-2.5 text-xs font-semibold").tooltip("Save the current draft as a brand-new drawing")
+                            ui.button("Save as New Revision", icon="library_add", on_click=lambda: _prompt_new_revision_modal()).props("unelevated size=sm color=primary").classes("h-8 px-2.5 text-xs font-semibold").tooltip("Save the current draft as a new revision without overwriting the original drawing")
 
             with ui.row().classes("w-full items-center gap-2 flex-wrap"):
                 title_inp = ui.input("Title").classes("flex-1 min-w-44").props("dense outlined")
@@ -262,7 +266,7 @@ def build_builder_tab(
                     ui.number("Overall Length (m)", step=0.05, min=0.01, format="%.2f")
                     .classes("w-36")
                     .props("dense outlined")
-                    .tooltip("Auto-filled from the longest wire in this harness")
+                    .tooltip("Overall nominal harness length in meters (adjustable independently of wire lengths)")
                 )
                 tol_inp = (
                     ui.number("Length Tol (±m)", step=0.01, min=0.0, format="%.3f")
@@ -315,27 +319,34 @@ def build_builder_tab(
                         _sync_draft_meta_from_inputs()
 
                 def _on_meta_field_edit(_e=None) -> None:
-                    if _loading_form or not isinstance(state.draft_harness, dict):
+                    if _loading_form or state.draft_harness is None:
                         return
                     _sync_draft_meta_from_inputs()
                     _mark_draft_dirty()
 
-                def _on_overall_len_edit(_e=None) -> None:
+                def _on_overall_len_edit(e=None) -> None:
                     nonlocal _loading_form
-                    if _loading_form or not isinstance(state.draft_harness, dict):
+                    if _loading_form or state.draft_harness is None:
                         return
-                    d = state.draft_harness
-                    if len_inp.value is not None and float(len_inp.value) > 0:
-                        new_len = round(float(len_inp.value), 4)
-                        prev_len = float(d.get("length_m") or new_len)
-                        prev_tol = float(d.get("tol_m") if d.get("tol_m") is not None else default_length_tolerance_m(prev_len))
-                        was_default_tol = abs(prev_tol - default_length_tolerance_m(prev_len)) < 1e-4
-                        if was_default_tol:
-                            _loading_form = True
-                            try:
-                                tol_inp.value = default_length_tolerance_m(new_len)
-                            finally:
-                                _loading_form = False
+                    raw_len = getattr(e, "value", None) if e is not None else len_inp.value
+                    if raw_len is None or str(raw_len).strip() == "":
+                        return
+                    try:
+                        new_len = round(float(raw_len), 4)
+                    except (TypeError, ValueError):
+                        return
+                    if new_len <= 0:
+                        return
+                    h = state.draft_harness.bundle.harness
+                    prev_len = float(h.length_m or new_len)
+                    prev_tol = float(h.tol_m)
+                    was_default_tol = abs(prev_tol - default_length_tolerance_m(prev_len)) < 1e-4
+                    if was_default_tol:
+                        _loading_form = True
+                        try:
+                            tol_inp.value = default_length_tolerance_m(new_len)
+                        finally:
+                            _loading_form = False
                     _on_meta_field_edit()
 
                 title_inp.on_value_change(_on_meta_field_edit)
@@ -367,7 +378,7 @@ def build_builder_tab(
 
         pin_table = build_pin_table_section(
             state=state,
-            get_draft_dict=_draft_dict,
+            get_draft=_get_draft,
             sync_draft_meta=_sync_draft_meta_from_inputs,
             mark_draft_dirty=_mark_draft_dirty,
             get_current_bundle=_current_bundle,
@@ -377,12 +388,10 @@ def build_builder_tab(
             set_status=set_status,
         )
 
-    def _apply_draft_mutation(mutate_fn: Callable[[dict[str, Any]], None], status_msg: str, *, sync_length: bool = False) -> None:
+    def _apply_draft_mutation(mutate_fn: Callable[[DraftHarness], None], status_msg: str) -> None:
         _sync_draft_meta_from_inputs()
-        d = _draft_dict()
-        mutate_fn(d)
-        if sync_length:
-            _sync_overall_length_from_cables(d)
+        draft = _get_draft()
+        mutate_fn(draft)
         _mark_draft_dirty()
         set_status(status_msg)
         _refresh_all(reload_form_fields=False)
@@ -416,18 +425,15 @@ def build_builder_tab(
                             inp_el.value = ep_obj.designator
                             return
 
-                        def _do_rename(d: dict[str, Any]) -> None:
-                            for d_ep in d.get("endpoints") or []:
-                                if d_ep.get("designator") == ep_obj.designator:
-                                    d_ep["designator"] = raw_new
-                            for cn in d.get("connections") or []:
-                                if cn.get("from_endpoint") == ep_obj.designator:
-                                    cn["from_endpoint"] = raw_new
-                                if cn.get("to_endpoint") == ep_obj.designator:
-                                    cn["to_endpoint"] = raw_new
-                            pin_lbls = d.get("pin_labels")
-                            if isinstance(pin_lbls, dict) and ep_obj.designator in pin_lbls:
-                                pin_lbls[raw_new] = pin_lbls.pop(ep_obj.designator)
+                        def _do_rename(draft: DraftHarness) -> None:
+                            for d_ep in draft.bundle.endpoints:
+                                if d_ep.designator == ep_obj.designator:
+                                    d_ep.designator = raw_new
+                            for cn in draft.bundle.connections:
+                                if cn.from_endpoint == ep_obj.designator:
+                                    cn.from_endpoint = raw_new
+                                if cn.to_endpoint == ep_obj.designator:
+                                    cn.to_endpoint = raw_new
 
                         _apply_draft_mutation(_do_rename, f"Renamed {ep_obj.designator} -> {raw_new} (unsaved draft)")
 
@@ -452,10 +458,12 @@ def build_builder_tab(
                         new_role = str(e.value)
                         if new_role == ep_obj.role.value:
                             return
-                        _apply_draft_mutation(
-                            lambda d: [d_ep.__setitem__("role", new_role) for d_ep in (d.get("endpoints") or []) if d_ep.get("designator") == ep_obj.designator],
-                            f"{ep_obj.designator} role -> {new_role} (unsaved draft)",
-                        )
+                        def _set_role(draft: DraftHarness) -> None:
+                            for d_ep in draft.bundle.endpoints:
+                                if d_ep.designator == ep_obj.designator:
+                                    d_ep.role = EndpointRole(new_role)
+
+                        _apply_draft_mutation(_set_role, f"{ep_obj.designator} role -> {new_role} (unsaved draft)")
 
                     role_sel.on_value_change(_on_role_change)
 
@@ -465,53 +473,30 @@ def build_builder_tab(
                         cid = int(e.value)
                         if cid not in conns_by_id or cid == ep_obj.connector_id:
                             return
-                        _apply_draft_mutation(
-                            lambda d: [d_ep.__setitem__("connector_id", cid) for d_ep in (d.get("endpoints") or []) if d_ep.get("designator") == ep_obj.designator],
-                            f"Updated {ep_obj.designator} (unsaved draft)",
-                        )
+                        def _set_conn(draft: DraftHarness) -> None:
+                            for d_ep in draft.bundle.endpoints:
+                                if d_ep.designator == ep_obj.designator:
+                                    d_ep.connector_id = cid
+
+                        _apply_draft_mutation(_set_conn, f"Updated {ep_obj.designator} (unsaved draft)")
 
                     sel_ep.on_value_change(_on_ep_conn_change)
 
                     if len(bundle.endpoints) > 1:
                         def _on_remove_ep(ep_obj=ep) -> None:
-                            _sync_draft_meta_from_inputs()
-                            d = _draft_dict()
-                            d["endpoints"] = [
-                                d_ep for d_ep in (d.get("endpoints") or [])
-                                if d_ep.get("designator") != ep_obj.designator
-                            ]
-                            d["connections"] = [
-                                cn for cn in (d.get("connections") or [])
-                                if cn.get("from_endpoint") != ep_obj.designator and cn.get("to_endpoint") != ep_obj.designator
-                            ]
-                            if isinstance(d.get("pin_labels"), dict):
-                                d["pin_labels"].pop(ep_obj.designator, None)
-                            reindex_draft_connections(d)
-                            _mark_draft_dirty()
-                            set_status(f"Removed {ep_obj.designator} (unsaved draft)")
-                            _refresh_all(reload_form_fields=False)
+                            def _do_remove(draft: DraftHarness) -> None:
+                                draft.bundle.endpoints = [
+                                    d_ep for d_ep in draft.bundle.endpoints if d_ep.designator != ep_obj.designator
+                                ]
+                                draft.bundle.connections = [
+                                    cn for cn in draft.bundle.connections
+                                    if cn.from_endpoint != ep_obj.designator and cn.to_endpoint != ep_obj.designator
+                                ]
+                                reindex_draft_connections(draft)
+
+                            _apply_draft_mutation(_do_remove, f"Removed {ep_obj.designator} (unsaved draft)")
 
                         ui.button(icon="close", on_click=_on_remove_ep).props("flat dense round size=xs color=negative").tooltip(f"Remove {ep.designator}")
-
-    def _sync_overall_length_from_cables(d: dict[str, Any]) -> None:
-        """Auto-fill overall length from the longest wire and keep default 10% tolerance synced."""
-        nonlocal _loading_form
-        if not d.get("cables"):
-            return
-        prev_len = float(d.get("length_m") or 0.50)
-        prev_tol = float(d["tol_m"]) if d.get("tol_m") is not None else default_length_tolerance_m(prev_len)
-        was_default_tol = abs(prev_tol - default_length_tolerance_m(prev_len)) < 1e-4
-        new_len = longest_cable_length_m(d.get("cables"), fallback=prev_len)
-        d["length_m"] = new_len
-        if was_default_tol:
-            d["tol_m"] = default_length_tolerance_m(new_len)
-        _loading_form = True
-        try:
-            len_inp.value = new_len
-            if was_default_tol:
-                tol_inp.value = d["tol_m"]
-        finally:
-            _loading_form = False
 
     def _render_cable_selectors(bundle: HarnessBundle) -> None:
         cables_container.clear()
@@ -545,12 +530,14 @@ def build_builder_tab(
                             return
                         if new_wid == cab_obj.wire_id:
                             return
-                        _apply_draft_mutation(
-                            lambda d: [d_cab.__setitem__("wire_id", new_wid) for d_cab in (d.get("cables") or []) if d_cab.get("cable_key") == cab_obj.cable_key],
-                            f"Updated wire {cab_obj.cable_key} (unsaved draft)",
-                        )
+                        def _set_wire(draft: DraftHarness) -> None:
+                            for d_cab in draft.bundle.cables:
+                                if d_cab.cable_key == cab_obj.cable_key:
+                                    d_cab.wire_id = new_wid
 
-                    def _save_cab_len(e=None, cab_obj=cab, l_el=len_w) -> None:
+                        _apply_draft_mutation(_set_wire, f"Updated wire {cab_obj.cable_key} (unsaved draft)")
+
+                    def _save_cab_len(e=None, cab_key=cab.cable_key, l_el=len_w) -> None:
                         raw_len = getattr(e, "value", None) if e is not None else l_el.value
                         if raw_len is None or str(raw_len).strip() == "":
                             return
@@ -560,30 +547,27 @@ def build_builder_tab(
                             return
                         if new_l <= 0:
                             return
-                        cur_l = float(cab_obj.length_m if cab_obj.length_m is not None else bundle.harness.length_m)
+                        draft = _get_draft()
+                        target_cab = next((c for c in draft.bundle.cables if c.cable_key == cab_key), None)
+                        if target_cab is None:
+                            return
+                        cur_l = float(target_cab.length_m if target_cab.length_m is not None else draft.bundle.harness.length_m)
                         if abs(new_l - cur_l) < 1e-6:
                             return
-                        _apply_draft_mutation(
-                            lambda d: [d_cab.__setitem__("length_m", new_l) for d_cab in (d.get("cables") or []) if d_cab.get("cable_key") == cab_obj.cable_key],
-                            f"Updated {cab_obj.cable_key} length -> {new_l:.2f} m (unsaved draft)",
-                            sync_length=True,
-                        )
+                        _sync_draft_meta_from_inputs()
+                        target_cab.length_m = new_l
+                        _mark_draft_dirty()
+                        set_status(f"Updated {cab_key} length -> {new_l:.2f} m (unsaved draft)")
 
                     sel_w.on_value_change(_save_cab_row)
                     len_w.on_value_change(_save_cab_len)
 
                     if len(bundle.cables) > 1:
                         def _on_del_cab(cab_obj=cab) -> None:
-                            _sync_draft_meta_from_inputs()
-                            d = _draft_dict()
-                            d["cables"] = [
-                                d_cab for d_cab in (d.get("cables") or [])
-                                if d_cab.get("cable_key") != cab_obj.cable_key
-                            ]
-                            _sync_overall_length_from_cables(d)
-                            _mark_draft_dirty()
-                            set_status(f"Removed wire {cab_obj.cable_key} (unsaved draft)")
-                            _refresh_all(reload_form_fields=False)
+                            def _do_del(draft: DraftHarness) -> None:
+                                draft.bundle.cables = [c for c in draft.bundle.cables if c.cable_key != cab_obj.cable_key]
+
+                            _apply_draft_mutation(_do_del, f"Removed wire {cab_obj.cable_key} (unsaved draft)")
 
                         ui.button(icon="close", on_click=_on_del_cab).props("flat dense round size=xs color=negative").tooltip(f"Remove {cab.cable_key}")
 
@@ -601,7 +585,7 @@ def build_builder_tab(
             on_harnesses_changed()
             return
 
-        _update_stage_badge(state.draft_harness if isinstance(state.draft_harness, dict) else None)
+        _update_stage_badge(state.draft_harness)
         _render_endpoint_selectors(bundle, conns_by_id)
         _render_cable_selectors(bundle)
         pin_table.sync_quick_add(bundle, conns_by_id, wires_by_id)
@@ -639,8 +623,8 @@ def build_builder_tab(
 
     def _discard_draft_changes() -> bool:
         """Discard unsaved draft edits and reload the source drawing (or clear empty draft)."""
-        draft = state.draft_harness if isinstance(state.draft_harness, dict) else None
-        src_id = draft.get("source_harness_id") if draft else state.harness_id
+        draft = state.draft_harness
+        src_id = draft.source_harness_id if draft is not None else state.harness_id
         if src_id is not None:
             ok = _load_harness_as_draft(int(src_id))
             if ok:
@@ -664,14 +648,15 @@ def build_builder_tab(
         desig = f"X{n}"
         cid = next(iter(state.conn_options))
         _sync_draft_meta_from_inputs()
-        d = _draft_dict()
-        d.setdefault("endpoints", []).append(
-            {
-                "designator": desig,
-                "connector_id": cid,
-                "role": EndpointRole.SOURCE.value if not bundle.endpoints else EndpointRole.BRANCH.value,
-                "sort_order": n,
-            }
+        draft = _get_draft()
+        draft.bundle.endpoints.append(
+            HarnessEndpoint(
+                harness_id=draft.bundle.harness.id,
+                designator=desig,
+                connector_id=cid,
+                role=EndpointRole.SOURCE if not bundle.endpoints else EndpointRole.BRANCH,
+                sort_order=n,
+            )
         )
         _mark_draft_dirty()
         set_status(f"Added connector {desig} (unsaved draft)")
@@ -692,16 +677,16 @@ def build_builder_tab(
         ckey = f"W{n}"
         wid = next(iter(state.wire_options))
         _sync_draft_meta_from_inputs()
-        d = _draft_dict()
-        d.setdefault("cables", []).append(
-            {
-                "cable_key": ckey,
-                "wire_id": wid,
-                "length_m": float(bundle.harness.length_m),
-                "sort_order": n,
-            }
+        draft = _get_draft()
+        draft.bundle.cables.append(
+            HarnessCable(
+                harness_id=draft.bundle.harness.id,
+                cable_key=ckey,
+                wire_id=wid,
+                length_m=float(bundle.harness.length_m),
+                sort_order=n,
+            )
         )
-        _sync_overall_length_from_cables(d)
         _mark_draft_dirty()
         set_status(f"Added cable {ckey} (unsaved draft)")
         ui.notify(f"Added cable {ckey}", type="positive")
@@ -710,52 +695,40 @@ def build_builder_tab(
     def _on_builder_type_stage_change(e=None) -> None:
         if _loading_form:
             return
-        chosen_t = normalize_cat_l1(str(cat1_sel.value or "Standard"))
-        chosen_s = normalize_cat_l2(str(cat2_sel.value or "Production"))
+        chosen_t = normalize_cat_l1(str(cat1_sel.value or HarnessType.STANDARD.value))
+        chosen_s = normalize_cat_l2(str(cat2_sel.value or HarnessStage.PRODUCTION.value))
         cur_dwg = str(state.dwg_no or "").strip()
         cur_rev = str(state.rev or "").strip()
         next_d = rebuild_dwg_with_type_stage(repo, cur_dwg, chosen_t, chosen_s)
-        # Keep alphabetic revision when preserving sequence number; reset to 'A' when crossing into a fresh number
         old_seq = extract_drawing_seq(cur_dwg)
         new_seq = extract_drawing_seq(next_d)
         same_seq = bool(old_seq and new_seq and old_seq[0] == new_seq[0])
-        next_r = normalize_alpha_revision(cur_rev) if same_seq else "A"
+        next_r = normalize_alpha_revision(cur_rev) if same_seq else DEFAULT_REV
         _set_builder_dwg_rev(next_d, next_r)
-        if isinstance(state.draft_harness, dict):
-            d = state.draft_harness
-            d["cat_l1"] = chosen_t
-            d["cat_l2"] = chosen_s
-            d["dwg_no"] = next_d
-            d["rev"] = next_r
+        if state.draft_harness is not None:
+            h = state.draft_harness.bundle.harness
+            h.cat_l1 = chosen_t
+            h.cat_l2 = chosen_s
+            h.dwg_no = next_d
+            h.rev = next_r
             _mark_draft_dirty()
 
     cat1_sel.on_value_change(_on_builder_type_stage_change)
     cat2_sel.on_value_change(_on_builder_type_stage_change)
 
-    def _start_empty_new_harness(*, cat_l1: str = "Standard", cat_l2: str = "Prod", length_m: float = 0.50) -> None:
+    def _start_empty_new_harness(
+        *,
+        cat_l1: str = HarnessType.STANDARD.value,
+        cat_l2: str = HarnessStage.PRODUCTION.value,
+        length_m: float = 0.50,
+    ) -> None:
         norm_cat1 = normalize_cat_l1(cat_l1)
         norm_cat2 = normalize_cat_l2(cat_l2)
         dwg = next_dwg_for_type(repo, norm_cat1, norm_cat2)
         rev = DEFAULT_REV
-        state.draft_harness = {
-            "source_harness_id": None,
-            "dirty": False,
-            "dwg_no": dwg,
-            "title": "",
-            "rev": rev,
-            "legacy_pn": "",
-            "external_link": "",
-            "cat_l1": norm_cat1,
-            "cat_l2": norm_cat2,
-            "length_m": (_eff_empty_len := float(length_m) if length_m and float(length_m) > 0 else 0.50),
-            "tol_m": default_length_tolerance_m(_eff_empty_len),
-            "notes": "",
-            "hide_unconnected_pins": False,
-            "endpoints": [],
-            "pin_labels": {},
-            "cables": [],
-            "connections": [],
-        }
+        state.draft_harness = make_empty_draft(
+            dwg_no=dwg, rev=rev, cat_l1=norm_cat1, cat_l2=norm_cat2, length_m=length_m
+        )
         set_status(f"Started empty new harness draft ({format_drawing_rev_label(dwg, rev)})")
         _refresh_all(reload_form_fields=True)
 
@@ -782,7 +755,7 @@ def build_builder_tab(
     def _create_new_harness(
         *,
         cat_l1: str = "Standard",
-        cat_l2: str = "Prod",
+        cat_l2: str = HarnessStage.PRODUCTION.value,
         length_m: float = 0.50,
         template_id: int | None = None,
         open_builder: bool = True,
@@ -832,7 +805,7 @@ def build_builder_tab(
 
     def _persist_draft_as_new_row(
         *,
-        draft: dict[str, Any],
+        draft: DraftHarness,
         dwg_no: str,
         title: str,
         rev: str,
@@ -840,67 +813,73 @@ def build_builder_tab(
         cat_l2: str,
         length_m: float,
         notes: str,
-        conns_by_id: dict[int, Any],
         copy_image_from_id: int | None = None,
     ) -> int:
-        """Persist the full in-memory draft as a brand-new SQLite harness row without mutating any existing row."""
+        """Persist the full in-memory DraftHarness as a brand-new SQLite row without mutating any existing row."""
         copied_images = []
         if copy_image_from_id is not None:
             src_b = repo.load_bundle(int(copy_image_from_id))
             if src_b is not None:
-                copied_images = src_b.effective_images()
+                copied_images = list(src_b.images)
 
+        dh = draft.bundle.harness
         new_hid = repo.upsert_harness(
             Harness(
                 dwg_no=dwg_no,
                 title=title,
                 rev=rev,
-                legacy_pn=str(draft.get("legacy_pn") or "").strip(),
-                external_link=str(draft.get("external_link") or "").strip(),
+                legacy_pn=(dh.legacy_pn or "").strip(),
+                external_link=(dh.external_link or "").strip(),
                 cat_l1=cat_l1,
                 cat_l2=cat_l2,
                 length_m=length_m,
-                tol_m=float(draft["tol_m"]) if draft.get("tol_m") is not None else default_length_tolerance_m(length_m),
+                tol_m=float(dh.tol_m),
                 notes=notes,
-                hide_unconnected_pins=bool(draft.get("hide_unconnected_pins", False)),
+                hide_unconnected_pins=bool(dh.hide_unconnected_pins),
             )
         )
         if copied_images:
             repo.replace_harness_images(new_hid, copied_images)
 
-        pin_labels_map = draft.get("pin_labels") if isinstance(draft.get("pin_labels"), dict) else {}
-        for idx, ep in enumerate(draft.get("endpoints") or [], start=1):
-            cid = int(ep["connector_id"])
-            c_spec = conns_by_id.get(cid)
-            ep_desig = str(ep.get("designator") or f"X{idx}")
-            ep_id = repo.upsert_endpoint(
+        for idx, ep in enumerate(draft.bundle.endpoints, start=1):
+            repo.upsert_endpoint(
                 HarnessEndpoint(
                     harness_id=new_hid,
-                    designator=ep_desig,
-                    connector_id=cid,
-                    role=EndpointRole(str(ep.get("role") or EndpointRole.BRANCH.value)),
-                    sort_order=int(ep.get("sort_order") or idx),
-                ),
-                pin_nums=c_spec.pins if c_spec else None,
+                    designator=ep.designator or f"X{idx}",
+                    connector_id=int(ep.connector_id),
+                    role=ep.role,
+                    sort_order=int(ep.sort_order or idx),
+                )
             )
-            for p_num, p_sig in (pin_labels_map.get(ep_desig) or {}).items():
-                if str(p_sig or "").strip():
-                    repo.set_pin_label(int(ep_id), str(p_num), str(p_sig))
 
-        for idx, cab in enumerate(draft.get("cables") or [], start=1):
+        for idx, cab in enumerate(draft.bundle.cables, start=1):
             repo.upsert_cable(
                 HarnessCable(
                     harness_id=new_hid,
-                    cable_key=str(cab.get("cable_key") or f"W{idx}"),
-                    wire_id=int(cab["wire_id"]),
-                    length_m=float(cab.get("length_m") if cab.get("length_m") is not None else length_m),
-                    sort_order=int(cab.get("sort_order") or idx),
+                    cable_key=cab.cable_key or f"W{idx}",
+                    wire_id=int(cab.wire_id),
+                    length_m=float(cab.length_m if cab.length_m is not None else length_m),
+                    sort_order=int(cab.sort_order or idx),
                 )
             )
 
         conn_rows_to_save = [
-            draft_connection_to_model(cn, harness_id=new_hid, seq=idx)
-            for idx, cn in enumerate(draft.get("connections") or [], start=1)
+            HarnessConnection(
+                harness_id=new_hid,
+                seq=idx,
+                signal_name=cn.signal_name,
+                from_endpoint=cn.from_endpoint,
+                from_pin=cn.from_pin,
+                cable_key=cn.cable_key,
+                cable_core=cn.cable_core,
+                to_endpoint=cn.to_endpoint,
+                to_pin=cn.to_pin,
+                resistor_ohm=cn.resistor_ohm,
+                resistor_tol_pct=cn.resistor_tol_pct,
+                resistor_power_w=cn.resistor_power_w,
+                resistor_pn=cn.resistor_pn,
+            )
+            for idx, cn in enumerate(draft.bundle.connections, start=1)
         ]
         if conn_rows_to_save:
             repo.replace_connections(new_hid, conn_rows_to_save)
@@ -910,7 +889,7 @@ def build_builder_tab(
     def _commit_new_revision_from_form() -> int | None:
         _sync_draft_meta_from_inputs()
         draft = _ensure_draft_loaded()
-        src_id = draft.get("source_harness_id") if isinstance(draft, dict) else None
+        src_id = draft.source_harness_id if draft is not None else None
         if src_id is None:
             return _save_builder_as_new_drawing()
         src_bundle = repo.load_bundle(int(src_id))
@@ -918,17 +897,17 @@ def build_builder_tab(
             return None
         assert draft is not None
 
-        conns_by_id, _ = load_catalog_maps(db_path)
         base_h = src_bundle.harness
-        norm_cat1 = normalize_cat_l1(str(cat1_sel.value or draft.get("cat_l1") or base_h.cat_l1))
-        norm_cat2 = normalize_cat_l2(str(cat2_sel.value or draft.get("cat_l2") or base_h.cat_l2))
-        entered_title = (str(title_inp.value or "") or str(draft.get("title") or "") or base_h.title).strip() or base_h.title
-        entered_len = float(len_inp.value if len_inp.value is not None else (draft.get("length_m") if draft.get("length_m") is not None else base_h.length_m))
+        dh = draft.bundle.harness
+        norm_cat1 = normalize_cat_l1(str(cat1_sel.value or dh.cat_l1 or base_h.cat_l1))
+        norm_cat2 = normalize_cat_l2(str(cat2_sel.value or dh.cat_l2 or base_h.cat_l2))
+        entered_title = (str(title_inp.value or "") or dh.title or base_h.title).strip() or base_h.title
+        entered_len = float(dh.length_m or base_h.length_m)
         rebuilt_dwg = rebuild_dwg_with_type_stage(repo, base_h.dwg_no, norm_cat1, norm_cat2)
         clean_base_dwg = strip_revision_suffix(rebuilt_dwg)
         target_rev = repo.next_revision_for_base(clean_base_dwg, base_h.rev)
         new_dwg_override = f"{clean_base_dwg}-R{target_rev}"
-        notes_val = _notes_text() or str(draft.get("notes") or base_h.notes or "").strip()
+        notes_val = _notes_text() or (dh.notes or base_h.notes or "").strip()
 
         new_hid = _persist_draft_as_new_row(
             draft=draft,
@@ -939,7 +918,6 @@ def build_builder_tab(
             cat_l2=norm_cat2,
             length_m=entered_len,
             notes=notes_val,
-            conns_by_id=conns_by_id,
             copy_image_from_id=int(src_id),
         )
         _load_harness_as_draft(new_hid)
@@ -952,15 +930,13 @@ def build_builder_tab(
         return new_hid
 
     def _attach_source_images(bundle: HarnessBundle) -> None:
-        if isinstance(state.draft_harness, dict) and state.draft_harness.get("source_harness_id") is not None:
-            src_b = repo.load_bundle(int(state.draft_harness["source_harness_id"]))
-            if src_b is not None:
-                src_imgs = src_b.effective_images()
-                if src_imgs:
-                    bundle.images = src_imgs
-                    bundle.harness.image_count = len(src_imgs)
+        if state.draft_harness is not None and state.draft_harness.source_harness_id is not None:
+            src_b = repo.load_bundle(int(state.draft_harness.source_harness_id))
+            if src_b is not None and src_b.images:
+                bundle.images = list(src_b.images)
+                bundle.harness.image_count = len(src_b.images)
 
-    def _render_and_open_draft_report(*, kind: str, preview_fname: str, banner_text: str, toast_text: str) -> None:
+    def _render_and_open_draft_report(*, kind: str, banner_text: str, toast_text: str) -> None:
         _sync_draft_meta_from_inputs()
         bundle = _current_bundle()
         if bundle is None:
@@ -968,10 +944,9 @@ def build_builder_tab(
             return
         _attach_source_images(bundle)
         conns_by_id, wires_by_id = load_catalog_maps(db_path)
-        render_draft_report_file(
-            bundle, conns_by_id, wires_by_id, kind=kind, preview_fname=preview_fname, banner_text=banner_text, reports_dir=REPORTS_DIR
+        preview_url, _html = store_draft_preview(
+            bundle, conns_by_id, wires_by_id, kind=kind, banner_text=banner_text
         )
-        preview_url = f"/reports/{preview_fname}?t={int(time.time() * 1000)}"
         try:
             ui.run_javascript(f"window.open({preview_url!r}, '_blank');")
         except (AttributeError, RuntimeError, TypeError):
@@ -986,8 +961,8 @@ def build_builder_tab(
             return None
         conns_by_id, wires_by_id = load_catalog_maps(db_path)
         is_dirty_or_new = bool(
-            isinstance(state.draft_harness, dict)
-            and (state.draft_harness.get("dirty") or state.draft_harness.get("source_harness_id") is None)
+            state.draft_harness is not None
+            and (state.draft_harness.dirty or state.draft_harness.source_harness_id is None)
         )
         banner = "DRAFT EXPORT — UNSAVED BUILDER STATE (NOT RELEASED)" if is_dirty_or_new else ""
         _attach_source_images(bundle)
@@ -1005,7 +980,6 @@ def build_builder_tab(
     def _open_draft_preview_modal() -> None:
         _render_and_open_draft_report(
             kind="mfg",
-            preview_fname="draft_preview_mfg.html",
             banner_text="DRAFT PREVIEW — UNSAVED DRAWING (NOT RELEASED)",
             toast_text="Opened draft Manufacturing Overview preview in new tab",
         )
@@ -1013,15 +987,14 @@ def build_builder_tab(
     def _open_draft_atr_preview_modal() -> None:
         _render_and_open_draft_report(
             kind="atr",
-            preview_fname="draft_preview_atr.html",
             banner_text="DRAFT ATR PREVIEW — UNSAVED DRAWING (NOT FOR PRODUCTION SIGN-OFF)",
             toast_text="Opened draft Continuity ATR preview in new tab",
         )
 
     def _prompt_save_new_drawing_modal() -> None:
         bundle = _current_bundle()
-        norm_cat1 = normalize_cat_l1(str(cat1_sel.value or (bundle.harness.cat_l1 if bundle else "Standard")))
-        norm_cat2 = normalize_cat_l2(str(cat2_sel.value or (bundle.harness.cat_l2 if bundle else "Prod")))
+        norm_cat1 = normalize_cat_l1(str(cat1_sel.value or (bundle.harness.cat_l1 if bundle else HarnessType.STANDARD.value)))
+        norm_cat2 = normalize_cat_l2(str(cat2_sel.value or (bundle.harness.cat_l2 if bundle else HarnessStage.PRODUCTION.value)))
         proposed_dwg = next_dwg_for_type(repo, norm_cat1, norm_cat2)
         proposed_rev = DEFAULT_REV
         save_dlg.clear()
@@ -1042,7 +1015,7 @@ def build_builder_tab(
 
     def _prompt_new_revision_modal() -> None:
         draft = _ensure_draft_loaded()
-        src_id = draft.get("source_harness_id") if isinstance(draft, dict) else None
+        src_id = draft.source_harness_id if draft is not None else None
         if src_id is None:
             ui.notify("Save this draft as a new drawing first before creating a revision.", type="warning")
             return
@@ -1080,24 +1053,25 @@ def build_builder_tab(
     def _save_builder_as_new_drawing() -> int | None:
         _sync_draft_meta_from_inputs()
         conns_by_id, wires_by_id = load_catalog_maps(db_path)
-        draft = _draft_dict()
-        norm_cat1 = normalize_cat_l1(str(cat1_sel.value or draft.get("cat_l1") or "Standard"))
-        norm_cat2 = normalize_cat_l2(str(cat2_sel.value or draft.get("cat_l2") or "Prod"))
+        draft = _get_draft()
+        dh = draft.bundle.harness
+        norm_cat1 = normalize_cat_l1(str(cat1_sel.value or dh.cat_l1 or HarnessType.STANDARD.value))
+        norm_cat2 = normalize_cat_l2(str(cat2_sel.value or dh.cat_l2 or HarnessStage.PRODUCTION.value))
         new_dwg = next_dwg_for_type(repo, norm_cat1, norm_cat2)
 
-        eff_len = float(len_inp.value if len_inp.value is not None else (draft.get("length_m") if draft.get("length_m") is not None else 0.50))
+        eff_len = float(dh.length_m or 0.50)
         inferred_title, inferred_rev = infer_title_and_rev(
             title=str(title_inp.value or ""),
             rev=DEFAULT_REV,
             dwg_no=new_dwg,
-            endpoints=list(draft.get("endpoints") or []),
-            cables=list(draft.get("cables") or []),
+            endpoints=draft.bundle.endpoints,
+            cables=draft.bundle.cables,
             conns_by_id=conns_by_id,
             wires_by_id=wires_by_id,
-            fallback_title=str(draft.get("title") or ""),
-            fallback_rev=str(draft.get("rev") or "") or None,
+            fallback_title=dh.title,
+            fallback_rev=dh.rev or None,
         )
-        notes_val = _notes_text() or str(draft.get("notes") or "").strip()
+        notes_val = _notes_text() or (dh.notes or "").strip()
 
         new_hid = _persist_draft_as_new_row(
             draft=draft,
@@ -1108,7 +1082,6 @@ def build_builder_tab(
             cat_l2=norm_cat2,
             length_m=eff_len,
             notes=notes_val,
-            conns_by_id=conns_by_id,
             copy_image_from_id=None,
         )
         _load_harness_as_draft(new_hid)

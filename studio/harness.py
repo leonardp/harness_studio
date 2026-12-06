@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 import struct
+from urllib.parse import quote
 import xml.etree.ElementTree as ET
 from typing import Iterator, Sequence
 
@@ -16,6 +17,64 @@ class EndpointRole(str, Enum):
     SOURCE = "source"
     ENDPOINT = "endpoint"
     BRANCH = "branch"
+
+
+class HarnessType(str, Enum):
+    STANDARD = "Standard"
+    CUSTOM = "Custom"
+    TEMPLATE = "Template"
+
+    @property
+    def dwg_code(self) -> str:
+        return {"Standard": "STD", "Custom": "CC", "Template": "TPL"}[self.value]
+
+    @classmethod
+    def parse(cls, val: str | HarnessType | None) -> HarnessType:
+        if isinstance(val, cls):
+            return val
+        raw = str(val or "").strip().lower()
+        for item in cls:
+            if item.value.lower() == raw:
+                return item
+        return cls.STANDARD
+
+
+class HarnessStage(str, Enum):
+    PRODUCTION = "Production"
+    DEVELOPMENT = "Development"
+    TESTING = "Testing"
+
+    @property
+    def dwg_code(self) -> str:
+        return {"Production": "PROD", "Development": "DEV", "Testing": "LL"}[self.value]
+
+    @classmethod
+    def parse(cls, val: str | HarnessStage | None) -> HarnessStage:
+        if isinstance(val, cls):
+            return val
+        raw = str(val or "").strip().lower()
+        for item in cls:
+            if item.value.lower() == raw:
+                return item
+        return cls.PRODUCTION
+
+
+class HarnessStatus(str, Enum):
+    DRAFT = "draft"
+    REVIEW = "review"
+    RELEASED = "released"
+    REJECTED = "rejected"
+
+
+def normalize_harness_status(val: str | HarnessStatus | None) -> HarnessStatus:
+    """Normalize a drawing status string/enum to a valid HarnessStatus (default: DRAFT)."""
+    if isinstance(val, HarnessStatus):
+        return val
+    raw = str(val or "").strip().lower()
+    for st in HarnessStatus:
+        if st.value == raw:
+            return st
+    return HarnessStatus.DRAFT
 
 
 class ValidationSeverity(str, Enum):
@@ -244,30 +303,7 @@ def probe_image_dimensions(
     return None
 
 
-TYPE_DWG_MAP: dict[str, str] = {
-    "standard": "STD",
-    "custom": "CC",
-    "template": "TPL",
-}
 
-STAGE_DWG_MAP: dict[str, str] = {
-    "production": "PROD",
-    "prod": "PROD",
-    "development": "DEV",
-    "dev": "DEV",
-    "testing": "LL",
-    "test": "LL",
-}
-
-
-def type_code_for_cat_l1(cat_l1: str | None) -> str:
-    key = str(cat_l1 or "Standard").strip().lower()
-    return TYPE_DWG_MAP.get(key, "STD")
-
-
-def stage_code_for_cat_l2(cat_l2: str | None) -> str:
-    key = str(cat_l2 or "Prod").strip().lower()
-    return STAGE_DWG_MAP.get(key, "PROD")
 
 
 _REV_SUFFIX_RE = r"(?:-R[A-Za-z0-9]+)+$"
@@ -308,7 +344,7 @@ def format_drawing_rev_label(dwg_no: str | None, rev: str | None) -> str:
 
 def harness_slug(dwg_no: str, rev: str) -> str:
     """Return a filesystem-safe '<dwg_no>_<rev>' slug for report and artifact filenames."""
-    return f"{dwg_no}_{rev}".replace("/", "_").replace(" ", "_")
+    return f"{dwg_no}_{rev}".replace(" ", "_")
 
 
 def report_filenames_for_harness(harness_id: int | str, dwg_no: str, rev: str) -> tuple[str, str]:
@@ -333,14 +369,21 @@ def artifact_bundle_url_for_harness(harness_id: int | str, dwg_no: str, rev: str
     return f"/reports/{artifact_bundle_filename_for_harness(harness_id, dwg_no, rev)}"
 
 
+def primary_image_url_for_harness(harness_id: int | str, *, version: str | int = "") -> str:
+    """Return canonical on-demand URL for a harness's primary (first) attached image."""
+    base = f"/reports/photo_{harness_id}.img"
+    ver = str(version or "").strip()
+    return f"{base}?v={quote(ver, safe='')}" if ver else base
+
+
 def format_type_stage_drawing_number(
-    cat_l1: str | None,
-    cat_l2: str | None,
+    cat_l1: str | HarnessType | None,
+    cat_l2: str | HarnessStage | None,
     seq_num: int,
     width: int = 4,
 ) -> str:
-    t_code = type_code_for_cat_l1(cat_l1)
-    s_code = stage_code_for_cat_l2(cat_l2)
+    t_code = HarnessType.parse(cat_l1).dwg_code
+    s_code = HarnessStage.parse(cat_l2).dwg_code
     return f"{t_code}-{s_code}-{int(seq_num):0{width}d}"
 
 
@@ -402,10 +445,11 @@ class Harness:
     dwg_no: str
     title: str
     rev: str = "A"
+    status: HarnessStatus = HarnessStatus.DRAFT
     legacy_pn: str = ""
     external_link: str = ""
-    cat_l1: str = "Standard"
-    cat_l2: str = "Prod"
+    cat_l1: str = HarnessType.STANDARD.value
+    cat_l2: str = HarnessStage.PRODUCTION.value
     length_m: float = 0.50
     tol_m: float = 0.05
     notes: str = ""
@@ -413,6 +457,19 @@ class Harness:
     updated_at: str = ""
     image_count: int = 0
     id: int | None = None
+
+
+def is_template_cat_or_dwg(cat_l1: str | None, dwg_no: str | None) -> bool:
+    """Return True if a drawing is a template by category or TPL- prefix."""
+    return (
+        str(cat_l1 or "").strip().lower() == "template"
+        or str(dwg_no or "").strip().upper().startswith("TPL-")
+    )
+
+
+def is_viewer_visible_harness(h: Harness) -> bool:
+    """Return True when a drawing may be seen by Viewer instances (released non-templates only)."""
+    return h.status == HarnessStatus.RELEASED and not is_template_cat_or_dwg(h.cat_l1, h.dwg_no)
 
 
 @dataclass(slots=True)
@@ -451,14 +508,6 @@ class HarnessEndpoint:
 
 
 @dataclass(slots=True)
-class HarnessPinLabel:
-    endpoint_id: int
-    pin_num: str
-    signal_name: str = ""
-    id: int | None = None
-
-
-@dataclass(slots=True)
 class HarnessCable:
     harness_id: int
     cable_key: str
@@ -479,7 +528,6 @@ class HarnessConnection:
     cable_key: str = ""
     to_endpoint: str = ""
     to_pin: str = ""
-    is_active: bool = True
     resistor_ohm: float | None = None
     resistor_tol_pct: float | None = None
     resistor_power_w: float | None = None
@@ -521,14 +569,18 @@ class ElectricalNet:
 class HarnessBundle:
     harness: Harness
     endpoints: list[HarnessEndpoint] = field(default_factory=list)
-    pin_labels: dict[int, list[HarnessPinLabel]] = field(default_factory=dict)
     cables: list[HarnessCable] = field(default_factory=list)
     connections: list[HarnessConnection] = field(default_factory=list)
     images: list[HarnessImage] = field(default_factory=list)
 
-    def effective_images(self) -> list[HarnessImage]:
-        """Return ordered attached images with non-empty image payloads."""
-        return [img for img in self.images if img.image_blob]
+
+@dataclass(slots=True)
+class DraftHarness:
+    """In-memory staged builder copy (never mutates persisted SQLite rows until explicitly saved)."""
+
+    bundle: HarnessBundle
+    source_harness_id: int | None = None
+    dirty: bool = False
 
 
 SCHEMA_SQL = """
@@ -538,11 +590,12 @@ CREATE TABLE IF NOT EXISTS harnesses (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     dwg_no      TEXT NOT NULL UNIQUE,
     title       TEXT NOT NULL,
-    rev         TEXT NOT NULL DEFAULT 'A',
+    rev           TEXT NOT NULL DEFAULT 'A',
+    status        TEXT NOT NULL DEFAULT 'draft',
     legacy_pn     TEXT NOT NULL DEFAULT '',
     external_link TEXT NOT NULL DEFAULT '',
     cat_l1        TEXT NOT NULL DEFAULT 'Standard',
-    cat_l2      TEXT NOT NULL DEFAULT 'Prod',
+    cat_l2        TEXT NOT NULL DEFAULT 'Production',
     length_m    REAL NOT NULL DEFAULT 0.50,
     tol_m       REAL NOT NULL DEFAULT 0.05,
     notes                 TEXT NOT NULL DEFAULT '',
@@ -558,14 +611,6 @@ CREATE TABLE IF NOT EXISTS harness_endpoints (
     role          TEXT NOT NULL DEFAULT 'endpoint',
     sort_order    INTEGER NOT NULL DEFAULT 0,
     UNIQUE(harness_id, designator)
-);
-
-CREATE TABLE IF NOT EXISTS harness_pin_labels (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    endpoint_id   INTEGER NOT NULL REFERENCES harness_endpoints(id) ON DELETE CASCADE,
-    pin_num       TEXT NOT NULL,
-    signal_name   TEXT NOT NULL DEFAULT '',
-    UNIQUE(endpoint_id, pin_num)
 );
 
 CREATE TABLE IF NOT EXISTS harness_cables (
@@ -589,7 +634,6 @@ CREATE TABLE IF NOT EXISTS harness_connections (
     cable_core        TEXT NOT NULL DEFAULT '',
     to_endpoint       TEXT NOT NULL DEFAULT '',
     to_pin            TEXT NOT NULL DEFAULT '',
-    is_active         INTEGER NOT NULL DEFAULT 1,
     resistor_ohm      REAL,
     resistor_tol_pct  REAL,
     resistor_power_w  REAL,
@@ -608,7 +652,6 @@ CREATE TABLE IF NOT EXISTS harness_images (
 );
 
 CREATE INDEX IF NOT EXISTS idx_conn_harness_seq ON harness_connections(harness_id, seq);
-CREATE INDEX IF NOT EXISTS idx_pin_labels_ep ON harness_pin_labels(endpoint_id);
 CREATE INDEX IF NOT EXISTS idx_harness_images_hid ON harness_images(harness_id, sort_order, id);
 """
 
@@ -721,13 +764,27 @@ def collapse_pin_graph(
     return [comp_nodes[r] for r in comp_order]
 
 
+def pin_signal_lookup(bundle: HarnessBundle) -> dict[tuple[str, str], str]:
+    """Derive {(endpoint_designator, pin_num): signal_name} directly from bundle connections."""
+    out: dict[tuple[str, str], str] = {}
+    for cn in sorted(bundle.connections, key=lambda r: (r.seq, r.id or 0)):
+        sig = normalize_signal_label(cn.signal_name)
+        if not sig:
+            continue
+        fe = (cn.from_endpoint or "").strip()
+        fp = str(cn.from_pin or "").strip()
+        te = (cn.to_endpoint or "").strip()
+        tp = str(cn.to_pin or "").strip()
+        if fe and fp:
+            out.setdefault((fe, fp), sig)
+        if te and tp:
+            out.setdefault((te, tp), sig)
+    return out
+
+
 def build_electrical_nets(bundle: HarnessBundle) -> list[ElectricalNet]:
-    """Build DC-coupled electrical nets across all active connections (wires, loops, and resistors)."""
-    active_conns = [
-        r
-        for r in sorted(bundle.connections, key=lambda x: (x.seq, x.id or 0))
-        if r.is_active
-    ]
+    """Build DC-coupled electrical nets across all connections (wires, loops, and resistors)."""
+    active_conns = sorted(bundle.connections, key=lambda x: (x.seq, x.id or 0))
 
     edges: list[tuple[tuple[str, str], tuple[str, str] | None]] = []
     conn_anchors: list[tuple[HarnessConnection, tuple[str, str]]] = []
@@ -786,8 +843,6 @@ def validate_harness_bundle(
         allowed_pins_by_desig[desig] = {str(p).strip() for p in spec.effective_pins()}
 
     for row in sorted(bundle.connections, key=lambda r: (r.seq, r.id or 0)):
-        if not row.is_active:
-            continue
 
         fe = (row.from_endpoint or "").strip()
         fp = str(row.from_pin or "").strip()
@@ -985,7 +1040,7 @@ class HarnessRepository:
         nums: list[int] = []
         for r in rows:
             dwg = str(r["dwg_no"] or "").strip()
-            is_tpl = str(r["cat_l1"] or "").strip().lower() == "template" or dwg.upper().startswith("TPL-")
+            is_tpl = is_template_cat_or_dwg(r["cat_l1"], dwg)
             if is_tpl != templates_only:
                 continue
             parsed = extract_drawing_seq(dwg)
@@ -997,8 +1052,8 @@ class HarnessRepository:
         self,
         width: int = 4,
         *,
-        cat_l1: str = "Standard",
-        cat_l2: str = "Prod",
+        cat_l1: str | HarnessType = HarnessType.STANDARD,
+        cat_l2: str | HarnessStage = HarnessStage.PRODUCTION,
     ) -> str:
         """Compute the next auto-incrementing standard/custom drawing number (>= 1000; numbers < 1000 are templates)."""
         nums = self._collect_drawing_numbers(templates_only=False)
@@ -1009,7 +1064,7 @@ class HarnessRepository:
         self,
         width: int = 4,
         *,
-        cat_l2: str = "Prod",
+        cat_l2: str | HarnessStage = HarnessStage.PRODUCTION,
     ) -> str:
         """Compute the next auto-incrementing template drawing number strictly below 1000 (0001..0999)."""
         used_nums = {n for n in self._collect_drawing_numbers(templates_only=True) if 1 <= n < 1000}
@@ -1020,6 +1075,9 @@ class HarnessRepository:
 
     def upsert_harness(self, harness: Harness) -> int:
         with self.transaction() as conn:
+            status_val = normalize_harness_status(harness.status).value
+            cat_l1_val = HarnessType.parse(harness.cat_l1).value
+            cat_l2_val = HarnessStage.parse(harness.cat_l2).value
             legacy_val = str(harness.legacy_pn or "").strip()
             ext_link_val = str(harness.external_link or "").strip()
             hide_nc_int = 1 if harness.hide_unconnected_pins else 0
@@ -1027,7 +1085,7 @@ class HarnessRepository:
                 conn.execute(
                     """
                     UPDATE harnesses
-                    SET dwg_no = ?, title = ?, rev = ?, legacy_pn = ?, external_link = ?,
+                    SET dwg_no = ?, title = ?, rev = ?, status = ?, legacy_pn = ?, external_link = ?,
                         cat_l1 = ?, cat_l2 = ?, length_m = ?, tol_m = ?, notes = ?,
                         hide_unconnected_pins = ?, updated_at = datetime('now')
                     WHERE id = ?
@@ -1036,10 +1094,11 @@ class HarnessRepository:
                         harness.dwg_no,
                         harness.title,
                         harness.rev,
+                        status_val,
                         legacy_val,
                         ext_link_val,
-                        harness.cat_l1,
-                        harness.cat_l2,
+                        cat_l1_val,
+                        cat_l2_val,
                         harness.length_m,
                         harness.tol_m,
                         harness.notes,
@@ -1052,13 +1111,14 @@ class HarnessRepository:
                 conn.execute(
                     """
                     INSERT INTO harnesses (
-                        dwg_no, title, rev, legacy_pn, external_link, cat_l1, cat_l2,
+                        dwg_no, title, rev, status, legacy_pn, external_link, cat_l1, cat_l2,
                         length_m, tol_m, notes, hide_unconnected_pins
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(dwg_no) DO UPDATE SET
                         title = excluded.title,
                         rev = excluded.rev,
+                        status = excluded.status,
                         legacy_pn = excluded.legacy_pn,
                         external_link = excluded.external_link,
                         cat_l1 = excluded.cat_l1,
@@ -1073,10 +1133,11 @@ class HarnessRepository:
                         harness.dwg_no,
                         harness.title,
                         harness.rev,
+                        status_val,
                         legacy_val,
                         ext_link_val,
-                        harness.cat_l1,
-                        harness.cat_l2,
+                        cat_l1_val,
+                        cat_l2_val,
                         harness.length_m,
                         harness.tol_m,
                         harness.notes,
@@ -1107,10 +1168,11 @@ class HarnessRepository:
             dwg_no=str(r["dwg_no"]),
             title=str(r["title"]),
             rev=str(r["rev"]),
+            status=normalize_harness_status(r["status"]),
             legacy_pn=str(r["legacy_pn"] or ""),
             external_link=str(r["external_link"] or ""),
-            cat_l1=str(r["cat_l1"]),
-            cat_l2=str(r["cat_l2"]),
+            cat_l1=HarnessType.parse(r["cat_l1"]).value,
+            cat_l2=HarnessStage.parse(r["cat_l2"]).value,
             length_m=float(r["length_m"]),
             tol_m=float(r["tol_m"]),
             notes=str(r["notes"] or ""),
@@ -1176,6 +1238,37 @@ class HarnessRepository:
             if r["image_blob"]
         ]
 
+    def load_primary_image(self, harness_id: int) -> tuple[Harness, HarnessImage] | None:
+        """Load the harness metadata and its primary (first) attached image."""
+        hid = int(harness_id)
+        with self.transaction() as conn:
+            h_row = conn.execute("SELECT * FROM harnesses WHERE id = ?", (hid,)).fetchone()
+            if h_row is None:
+                return None
+            img_row = conn.execute(
+                """
+                SELECT * FROM harness_images
+                WHERE harness_id = ?
+                ORDER BY sort_order ASC, id ASC
+                LIMIT 1
+                """,
+                (hid,),
+            ).fetchone()
+            if img_row is None or not img_row["image_blob"]:
+                return None
+            return (
+                self._row_to_harness(h_row),
+                HarnessImage(
+                    id=int(img_row["id"]),
+                    harness_id=int(img_row["harness_id"]),
+                    image_path=str(img_row["image_path"] or ""),
+                    image_mime=str(img_row["image_mime"] or ""),
+                    image_blob=bytes(img_row["image_blob"]),
+                    caption=str(img_row["caption"] or ""),
+                    sort_order=int(img_row["sort_order"]),
+                ),
+            )
+
     def replace_harness_images(
         self,
         harness_id: int,
@@ -1209,13 +1302,23 @@ class HarnessRepository:
             conn.execute("UPDATE harnesses SET updated_at = datetime('now') WHERE id = ?", (hid,))
         return cleaned
 
+    def update_harness_status(self, harness_id: int, status: HarnessStatus | str) -> HarnessStatus | None:
+        """Update the lifecycle status of a saved harness in place."""
+        new_status = status if isinstance(status, HarnessStatus) else HarnessStatus(str(status).strip().lower())
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE harnesses SET status = ?, updated_at = datetime('now') WHERE id = ?",
+                (new_status.value, int(harness_id)),
+            )
+            return new_status if cur.rowcount > 0 else None
+
     def delete_harness(self, harness_id: int) -> bool:
         """Delete a harness or template drawing (and its cascading endpoints/cables/connections)."""
         with self.transaction() as conn:
             cur = conn.execute("DELETE FROM harnesses WHERE id = ?", (int(harness_id),))
             return int(cur.rowcount or 0) > 0
 
-    def upsert_endpoint(self, endpoint: HarnessEndpoint, pin_nums: Sequence[str] | None = None) -> int:
+    def upsert_endpoint(self, endpoint: HarnessEndpoint) -> int:
         role_val = endpoint.role.value if isinstance(endpoint.role, EndpointRole) else str(endpoint.role)
         with self.transaction() as conn:
             conn.execute(
@@ -1235,57 +1338,7 @@ class HarnessRepository:
             ).fetchone()
             ep_id = int(ep_row["id"])
             endpoint.id = ep_id
-
-            if pin_nums is not None:
-                for p in pin_nums:
-                    conn.execute(
-                        """
-                        INSERT INTO harness_pin_labels (endpoint_id, pin_num, signal_name)
-                        VALUES (?, ?, '')
-                        ON CONFLICT(endpoint_id, pin_num) DO NOTHING
-                        """,
-                        (ep_id, str(p)),
-                    )
             return ep_id
-
-    def set_pin_labels(
-        self,
-        harness_id: int,
-        designator: str,
-        labels: dict[str, str],
-    ) -> None:
-        """Replace pin labels for a harness endpoint."""
-        with self.transaction() as conn:
-            row = conn.execute(
-                "SELECT id FROM harness_endpoints WHERE harness_id = ? AND designator = ?",
-                (harness_id, designator),
-            ).fetchone()
-            if not row:
-                return
-            ep_id = int(row[0])
-            conn.execute("DELETE FROM harness_pin_labels WHERE endpoint_id = ?", (ep_id,))
-            for pin_num, sig in labels.items():
-                clean_pin = str(pin_num).strip()
-                clean_sig = str(sig).strip()
-                if not clean_pin:
-                    continue
-                conn.execute(
-                    "INSERT INTO harness_pin_labels (endpoint_id, pin_num, signal_name) VALUES (?, ?, ?)",
-                    (ep_id, clean_pin, clean_sig),
-                )
-
-    def set_pin_label(self, endpoint_id: int, pin_num: str, signal_name: str) -> None:
-        clean_pin = str(pin_num).strip()
-        clean_sig = signal_name.strip()
-        with self.transaction() as conn:
-            conn.execute(
-                """
-                INSERT INTO harness_pin_labels (endpoint_id, pin_num, signal_name)
-                VALUES (?, ?, ?)
-                ON CONFLICT(endpoint_id, pin_num) DO UPDATE SET signal_name = excluded.signal_name
-                """,
-                (endpoint_id, clean_pin, clean_sig),
-            )
 
     def upsert_cable(self, cable: HarnessCable) -> int:
         with self.transaction() as conn:
@@ -1325,10 +1378,10 @@ class HarnessRepository:
                     """
                     INSERT INTO harness_connections (
                         harness_id, seq, signal_name, from_endpoint, from_pin,
-                        cable_key, cable_core, to_endpoint, to_pin, is_active,
+                        cable_key, cable_core, to_endpoint, to_pin,
                         resistor_ohm, resistor_tol_pct, resistor_power_w, resistor_pn
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         harness_id,
@@ -1340,7 +1393,6 @@ class HarnessRepository:
                         str(r.cable_core),
                         r.to_endpoint,
                         str(r.to_pin),
-                        1 if r.is_active else 0,
                         r.resistor_ohm,
                         r.resistor_tol_pct,
                         r.resistor_power_w,
@@ -1349,37 +1401,12 @@ class HarnessRepository:
                 )
         return self.list_connections(harness_id)
 
-    def replace_connections_1to1(
-        self,
-        harness_id: int,
-        pin_count: int,
-        cable_key: str = "W1",
-        from_endpoint: str = "X1",
-        to_endpoint: str = "X2",
-    ) -> list[HarnessConnection]:
-        rows_to_insert = [
-            HarnessConnection(
-                harness_id=harness_id,
-                seq=idx,
-                signal_name="",
-                from_endpoint=from_endpoint,
-                from_pin=str(idx),
-                cable_key=cable_key,
-                cable_core=str(idx),
-                to_endpoint=to_endpoint,
-                to_pin=str(idx) if to_endpoint else "",
-                is_active=True,
-            )
-            for idx in range(1, max(0, pin_count) + 1)
-        ]
-        return self.replace_connections(harness_id, rows_to_insert)
-
     def list_connections(self, harness_id: int) -> list[HarnessConnection]:
         with self.transaction() as conn:
             rows = conn.execute(
                 """
                 SELECT id, harness_id, seq, signal_name, from_endpoint, from_pin,
-                       cable_key, cable_core, to_endpoint, to_pin, is_active,
+                       cable_key, cable_core, to_endpoint, to_pin,
                        resistor_ohm, resistor_tol_pct, resistor_power_w, resistor_pn
                 FROM harness_connections
                 WHERE harness_id = ?
@@ -1399,7 +1426,6 @@ class HarnessRepository:
                 cable_core=str(r["cable_core"]),
                 to_endpoint=str(r["to_endpoint"] or ""),
                 to_pin=str(r["to_pin"] or ""),
-                is_active=bool(r["is_active"]),
                 resistor_ohm=float(r["resistor_ohm"]) if r["resistor_ohm"] is not None else None,
                 resistor_tol_pct=float(r["resistor_tol_pct"]) if r["resistor_tol_pct"] is not None else None,
                 resistor_power_w=float(r["resistor_power_w"]) if r["resistor_power_w"] is not None else None,
@@ -1433,23 +1459,6 @@ class HarnessRepository:
                 for r in ep_rows
             ]
 
-            pin_labels: dict[int, list[HarnessPinLabel]] = {}
-            for ep in endpoints:
-                assert ep.id is not None
-                p_rows = conn.execute(
-                    "SELECT * FROM harness_pin_labels WHERE endpoint_id = ? ORDER BY id ASC",
-                    (ep.id,),
-                ).fetchall()
-                pin_labels[ep.id] = [
-                    HarnessPinLabel(
-                        id=int(pr["id"]),
-                        endpoint_id=int(pr["endpoint_id"]),
-                        pin_num=str(pr["pin_num"]),
-                        signal_name=str(pr["signal_name"] or ""),
-                    )
-                    for pr in p_rows
-                ]
-
             cab_rows = conn.execute(
                 "SELECT * FROM harness_cables WHERE harness_id = ? ORDER BY sort_order ASC, id ASC",
                 (harness_id,),
@@ -1472,7 +1481,6 @@ class HarnessRepository:
         return HarnessBundle(
             harness=harness,
             endpoints=endpoints,
-            pin_labels=pin_labels,
             cables=cables,
             connections=connections,
             images=images,

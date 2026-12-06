@@ -11,7 +11,7 @@ python bootstrap.py
 python bootstrap.py --reset
 
 # 2. Launch with the desired role (headless by default: show=False, reload=False; pass --reload for local dev)
-python app.py --role viewer --port 8081   # Tab 1 read-only + Connector/Newest-Rev/Pin-Pair Search + Gallery + Artifacts
+python app.py --role viewer --port 8081   # Tab 1 read-only (released non-templates only) + Pin-Pair Search + Gallery + Artifacts
 python app.py --role editor --port 8082   # All 5 tabs, add-only (add harnesses/revisions/images/connectors/wires/signals; no update/delete)
 python app.py --role admin  --port 8083   # All 5 tabs with full Add / Update / Delete
 

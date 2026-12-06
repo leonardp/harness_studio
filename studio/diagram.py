@@ -283,19 +283,11 @@ def _build_diagram_inputs(
     """Phase 1: collect sorted endpoints, cables, pin labels, pins, cable cores, and connector loops."""
     endpoints = sorted(bundle.endpoints, key=lambda e: (e.sort_order, e.id or 0))
     cables = sorted(bundle.cables, key=lambda c: (c.sort_order, c.id or 0))
-    all_active = [c for c in sorted(bundle.connections, key=lambda r: (r.seq, r.id or 0)) if c.is_active]
+    all_active = sorted(bundle.connections, key=lambda r: (r.seq, r.id or 0))
     loops = [c for c in all_active if c.is_loop]
     active_conns = [c for c in all_active if not c.is_loop]
 
-    labels_by_ep: dict[str, dict[str, str]] = {}
-    for ep in endpoints:
-        lbl_map: dict[str, str] = {}
-        if ep.id is not None:
-            for pl in bundle.pin_labels.get(ep.id, []):
-                clean = normalize_signal_label(pl.signal_name)
-                if clean:
-                    lbl_map[str(pl.pin_num).strip()] = clean
-        labels_by_ep[ep.designator] = lbl_map
+    labels_by_ep: dict[str, dict[str, str]] = {ep.designator: {} for ep in endpoints}
     for cn in all_active:
         sig = normalize_signal_label(cn.signal_name)
         if not sig:
@@ -870,7 +862,7 @@ def _render_svg_layers(
         f'<text x="18" y="25" font-size="14" font-weight="700" fill="#0f172a">'
         f'{_esc(h.dwg_no)} (Rev {_esc(h.rev)})' + (f' [Legacy: {_esc(h.legacy_pn)}]' if h.legacy_pn else '') + f' — {_esc(h.title)}</text>',
         f'<text x="18" y="45" font-size="11" fill="#475569">'
-        f'Length: {h.length_m:.2f} m (±{h.tol_m:.2f} m) · '
+        f'Status: {_esc(h.status.value.upper())} · Length: {h.length_m:.2f} m (±{h.tol_m:.2f} m) · '
         f'Connectors: {len(inp.endpoints)} · Cables: {len(inp.cables)} · '
         f'Nets: {len(inp.active_conns)} · Loops: {len(inp.loops)}'
         + (f' · Resistors: {res_count}' if res_count else '')

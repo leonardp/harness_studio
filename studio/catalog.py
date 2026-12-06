@@ -11,7 +11,6 @@ from typing import Any, Iterator, Sequence
 
 from studio.harness import ConnectorSpec, WireSpec, build_image_data_uri, configure_sqlite_connection
 
-REPORTS_DIR = Path(os.environ.get("HARNESS_REPORTS_DIR", ".")).expanduser()
 DEFAULT_DB_PATH = Path(os.environ.get("HARNESS_DB_PATH", "./harness_studio.db")).expanduser()
 
 

@@ -33,7 +33,6 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
         hid = repo.upsert_harness(Harness(dwg_no="DWG-2001", rev="A", title="SVG Test Harness"))
         repo.upsert_endpoint(
             HarnessEndpoint(harness_id=hid, designator="X1", connector_id=c1, role=EndpointRole.SOURCE, sort_order=1),
-            ["1", "2"],
         )
         repo.upsert_cable(HarnessCable(harness_id=hid, cable_key="W1", wire_id=w1, sort_order=1))
         repo.replace_connections(
@@ -344,9 +343,9 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
 
             # Report cache invalidates when hide_unconnected_pins toggles
             clear_report_cache()
-            _atr1, mfg1 = render_harness_reports_html(reloaded, conns_map, wires_map, write_files=False)
+            _atr1, mfg1 = render_harness_reports_html(reloaded, conns_map, wires_map)
             reloaded.harness.hide_unconnected_pins = False
-            _atr2, mfg2 = render_harness_reports_html(reloaded, conns_map, wires_map, write_files=False)
+            _atr2, mfg2 = render_harness_reports_html(reloaded, conns_map, wires_map)
             self.assertNotEqual(mfg1, mfg2)
 
 

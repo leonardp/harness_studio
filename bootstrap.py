@@ -10,7 +10,6 @@ from typing import Any
 
 from studio.catalog import (
     DEFAULT_DB_PATH,
-    REPORTS_DIR,
     catalog_connection,
     ensure_catalog_tables,
     upsert_connector,
@@ -25,7 +24,6 @@ from studio.harness import (
     HarnessEndpoint,
     HarnessRepository,
 )
-from studio.report_service import purge_report_files
 
 _STARTER_CONNECTORS: dict[str, tuple[str, str, str, list[str], float, bool]] = {
     "CONN-DE9-M": ("D-Sub DE-9 Male (Plug)", "D-Sub", "male", [str(i) for i in range(1, 10)], 3.0, False),
@@ -174,7 +172,7 @@ def populate_template_harnesses(db_path: Path = DEFAULT_DB_PATH) -> dict[str, in
             title="Template — Multi-Connector Daisy-Chain Harness (X1–X6)",
             rev="A",
             cat_l1="Template",
-            cat_l2="Prod",
+            cat_l2="Production",
             length_m=0.20,
             tol_m=0.02,
             notes="X1..X6 Molex KK 254 female [GND, +5V, TX, RX] daisy-chained via W1..W5 (0.25 mm2, 0.2 m, [BK, RD, YE, BU])",
@@ -189,9 +187,7 @@ def populate_template_harnesses(db_path: Path = DEFAULT_DB_PATH) -> dict[str, in
         )
         repo.upsert_endpoint(
             HarnessEndpoint(harness_id=h1_id, designator=des, connector_id=kk254_4f, role=role, sort_order=idx),
-            pin_nums=["1", "2", "3", "4"],
         )
-        repo.set_pin_labels(h1_id, des, {"1": "GND", "2": "+5V", "3": "TX", "4": "RX"})
     daisy_cables = [f"W{i}" for i in range(1, len(daisy_designators))]
     for seg_idx, cab_key in enumerate(daisy_cables, start=1):
         repo.upsert_cable(
@@ -233,20 +229,17 @@ def populate_template_harnesses(db_path: Path = DEFAULT_DB_PATH) -> dict[str, in
             title="Template — D-Sub DE-9 Male-to-Female Extension Cable (0.5 m)",
             rev="A",
             cat_l1="Template",
-            cat_l2="Prod",
+            cat_l2="Production",
             length_m=0.50,
             tol_m=0.05,
             notes="Straight 1:1 D-Sub DE-9 male (X1) to female (X2) extension cable, 0.5 m",
         )
     )
-    de9_pins = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
     repo.upsert_endpoint(
         HarnessEndpoint(harness_id=h2_id, designator="X1", connector_id=de9_m, role=EndpointRole.SOURCE, sort_order=1),
-        pin_nums=de9_pins,
     )
     repo.upsert_endpoint(
         HarnessEndpoint(harness_id=h2_id, designator="X2", connector_id=de9_f, role=EndpointRole.ENDPOINT, sort_order=2),
-        pin_nums=de9_pins,
     )
     repo.upsert_cable(
         HarnessCable(
@@ -257,7 +250,22 @@ def populate_template_harnesses(db_path: Path = DEFAULT_DB_PATH) -> dict[str, in
             sort_order=1,
         )
     )
-    repo.replace_connections_1to1(h2_id, 9, cable_key="W1", from_endpoint="X1", to_endpoint="X2")
+    repo.replace_connections(
+        h2_id,
+        [
+            HarnessConnection(
+                harness_id=h2_id,
+                seq=i,
+                from_endpoint="X1",
+                from_pin=str(i),
+                cable_key="W1",
+                cable_core=str(i),
+                to_endpoint="X2",
+                to_pin=str(i),
+            )
+            for i in range(1, 10)
+        ],
+    )
     created[dwg2] = h2_id
 
     # 3. Template 3 (< 1000): Split bundle — single DE-9 on left (X1: pin 1 CAN_H, pin 2 CAN_L, pin 6 12V, pin 7 GND)
@@ -269,7 +277,7 @@ def populate_template_harnesses(db_path: Path = DEFAULT_DB_PATH) -> dict[str, in
             title="Template — DE-9 to Banana & DE-9 Split Bundle",
             rev="A",
             cat_l1="Template",
-            cat_l2="Prod",
+            cat_l2="Production",
             length_m=0.50,
             tol_m=0.05,
             notes="Single DE-9 on left (X1: 1=CAN_H, 2=CAN_L, 6=12V, 7=GND) -> 4-wire bundle (W1) -> Red Banana (X2: 12V), Black Banana (X3: GND), DE-9 F (X4: 7=CAN_H, 2=CAN_L)",
@@ -277,24 +285,16 @@ def populate_template_harnesses(db_path: Path = DEFAULT_DB_PATH) -> dict[str, in
     )
     repo.upsert_endpoint(
         HarnessEndpoint(harness_id=h3_id, designator="X1", connector_id=de9_m, role=EndpointRole.SOURCE, sort_order=1),
-        pin_nums=de9_pins,
     )
     repo.upsert_endpoint(
         HarnessEndpoint(harness_id=h3_id, designator="X2", connector_id=banana_red, role=EndpointRole.ENDPOINT, sort_order=2),
-        pin_nums=["1"],
     )
     repo.upsert_endpoint(
         HarnessEndpoint(harness_id=h3_id, designator="X3", connector_id=banana_bk, role=EndpointRole.ENDPOINT, sort_order=3),
-        pin_nums=["1"],
     )
     repo.upsert_endpoint(
         HarnessEndpoint(harness_id=h3_id, designator="X4", connector_id=de9_f, role=EndpointRole.ENDPOINT, sort_order=4),
-        pin_nums=de9_pins,
     )
-    repo.set_pin_labels(h3_id, "X1", {"1": "CAN_H", "2": "CAN_L", "6": "12V", "7": "GND"})
-    repo.set_pin_labels(h3_id, "X2", {"1": "12V"})
-    repo.set_pin_labels(h3_id, "X3", {"1": "GND"})
-    repo.set_pin_labels(h3_id, "X4", {"2": "CAN_L", "7": "CAN_H"})
 
     repo.upsert_cable(
         HarnessCable(
@@ -376,8 +376,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         summary = bootstrap_all(args.db, reset=bool(args.reset))
-        if args.reset:
-            purge_report_files(REPORTS_DIR)
     except FileExistsError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
