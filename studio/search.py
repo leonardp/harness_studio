@@ -12,6 +12,7 @@ from studio.harness import (
     collapse_pin_graph,
     is_viewer_visible_harness,
     pin_sort_key,
+    primary_image_url_for_harness,
     report_urls_for_harness,
 )
 
@@ -43,6 +44,8 @@ class CompatibleHarnessMatch:
     mfg_url: str
     artifacts_url: str = ""
     matched_connectors: list[str] = field(default_factory=list)
+    image_count: int = 0
+    primary_image_url: str = ""
 
 
 def normalize_pin(value: Any) -> str:
@@ -379,6 +382,12 @@ def find_compatible_harnesses_by_pairs(
         if matched_eps:
             first_pairs, first_loops = ep_views[matched_eps[0]]
             atr_url, mfg_url = report_urls_for_harness(hid, h.dwg_no, h.rev)
+            img_count = int(h.image_count or 0)
+            primary_img_url = (
+                primary_image_url_for_harness(hid, version=h.updated_at or img_count)
+                if img_count > 0
+                else ""
+            )
             matches.append(
                 CompatibleHarnessMatch(
                     id=hid,
@@ -396,6 +405,8 @@ def find_compatible_harnesses_by_pairs(
                     mfg_url=mfg_url,
                     artifacts_url=artifact_bundle_url_for_harness(hid, h.dwg_no, h.rev),
                     matched_connectors=matched_eps,
+                    image_count=img_count,
+                    primary_image_url=primary_img_url,
                 )
             )
     return matches
@@ -469,6 +480,7 @@ def search_compatible_harnesses_payload(
     if not isinstance(payload, dict):
         raise ValueError("JSON object body is required.")
     exact = bool(payload.get("exact", False))
+    eff_released_only = bool(released_only) or bool(payload.get("released_only", False))
 
     pairs: list[tuple[str, str]] = []
     if payload.get("pairs") is not None:
@@ -483,12 +495,13 @@ def search_compatible_harnesses_payload(
 
     found = find_compatible_harnesses_by_pairs(
         repo,
-        PinPairSearchRequest(pairs=pairs, loops=loops, exact=exact, released_only=released_only),
+        PinPairSearchRequest(pairs=pairs, loops=loops, exact=exact, released_only=eff_released_only),
     )
     return {
         "pairs": [[a, b] for a, b in sorted(set(pairs))],
         "loops": [[a, b] for a, b in sorted(set(loops))],
         "exact": exact,
+        "released_only": eff_released_only,
         "matches": [
             {
                 "id": m.id,
@@ -503,6 +516,8 @@ def search_compatible_harnesses_payload(
                 "pin_pairs": [[a, b] for a, b in m.pin_pairs],
                 "loops": [[a, b] for a, b in m.loops],
                 "matched_connectors": list(m.matched_connectors),
+                "image_count": m.image_count,
+                "primary_image_url": m.primary_image_url,
                 "html_url": m.html_url,
                 "mfg_url": m.mfg_url,
                 "artifacts_url": m.artifacts_url,

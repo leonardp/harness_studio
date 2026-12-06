@@ -1,4 +1,4 @@
-"""Query /api/harnesses/search with CLI pairs/loops and emit a minimal HTML table with report links."""
+"""Query /api/harnesses/search with CLI pairs/loops and emit an HTML table with preview photos and report links."""
 
 from __future__ import annotations
 
@@ -71,9 +71,12 @@ def build_overview_html(
     data: dict,
     *,
     loops: list[list[str]] | None = None,
+    released_only: bool | None = None,
 ) -> str:
     matches = data.get("matches") or []
     mode_lbl = "Exact" if exact else "Subset"
+    eff_released_only = bool(data.get("released_only", True)) if released_only is None else bool(released_only)
+    scope_lbl = "Released only" if eff_released_only else "All (incl. drafts/templates)"
     loops_list = loops or []
     if not matches:
         body = "<p>No matching harnesses.</p>"
@@ -87,24 +90,38 @@ def build_overview_html(
             atr_raw = str(m.get("html_url") or "")
             mfg_raw = str(m.get("mfg_url") or "")
             zip_raw = str(m.get("artifacts_url") or "")
+            img_raw = str(m.get("primary_image_url") or m.get("thumb_url") or "").strip()
             atr_href = html.escape(_resolve_report_url(base_url, atr_raw))
             mfg_href = html.escape(_resolve_report_url(base_url, mfg_raw))
             zip_href = html.escape(_resolve_report_url(base_url, zip_raw))
 
             dwg_rev = format_drawing_rev_label(dwg, rev)
+            if img_raw:
+                img_href = html.escape(_resolve_report_url(base_url, img_raw))
+                pic_cell = (
+                    f"<td style='text-align:center;'>"
+                    f"<a href='{img_href}' target='_blank' rel='noopener noreferrer'>"
+                    f"<img src='{img_href}' alt='{html.escape(dwg_rev)}' "
+                    f"style='max-width:140px;max-height:90px;object-fit:contain;display:block;margin:0 auto;border-radius:4px;border:1px solid #cbd5e1;' />"
+                    f"</a></td>"
+                )
+            else:
+                pic_cell = "<td style='text-align:center;color:#94a3b8;'>—</td>"
+
             rows.append(
                 "<tr>"
                 f"<td>{html.escape(dwg_rev)}</td>"
                 f"<td>{html.escape(title)}</td>"
-                f"<td><a href='{mfg_href}' target='_blank'>Manufacturing Overview</a></td>"
-                f"<td><a href='{atr_href}' target='_blank'>ATR Report</a></td>"
+                f"{pic_cell}"
+                f"<td><a href='{mfg_href}' target='_blank' rel='noopener noreferrer'>Manufacturing Overview</a></td>"
+                f"<td><a href='{atr_href}' target='_blank' rel='noopener noreferrer'>ATR Report</a></td>"
                 f"<td><a href='{zip_href}' download>Download .zip</a></td>"
                 "</tr>"
             )
         body = (
             "<table border='1' cellpadding='6' cellspacing='0' style='border-collapse:collapse;width:100%;'>"
             "<thead><tr>"
-            "<th>Drawing / Rev</th><th>Title</th><th>Manufacturing Overview</th><th>ATR</th><th>Artifacts</th>"
+            "<th>Drawing / Rev</th><th>Title</th><th>Picture</th><th>Manufacturing Overview</th><th>ATR</th><th>Artifacts</th>"
             "</tr></thead>"
             f"<tbody>{''.join(rows)}</tbody>"
             "</table>"
@@ -112,7 +129,7 @@ def build_overview_html(
     loop_str = f", loops={html.escape(str(loops_list))}" if loops_list else ""
     return (
         "<!doctype html><html><body style='font-family:sans-serif;'>"
-        f"<h3>Matched Harnesses ({len(matches)}) — mode={mode_lbl}, pairs={html.escape(str(pairs))}{loop_str}</h3>"
+        f"<h3>Matched Harnesses ({len(matches)}) — mode={mode_lbl}, scope={html.escape(scope_lbl)}, pairs={html.escape(str(pairs))}{loop_str}</h3>"
         f"{body}</body></html>"
     )
 
@@ -123,6 +140,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-l", "--loop", action="append", default=[], help="Connector loop jumper like 4:6 (repeatable)")
     ap.add_argument("-u", "--url", default=DEFAULT_URL, help=f"Server URL or host:port (default: {DEFAULT_URL})")
     ap.add_argument("--exact", action="store_true", help="Require exact set of pin pairs and loops instead of subset")
+    ap.add_argument(
+        "--all",
+        "--include-unreleased",
+        dest="include_all",
+        action="store_true",
+        help="Include draft/review/rejected drawings and templates (default: released non-template drawings only)",
+    )
     ap.add_argument("-o", "--output", default="matched_mfg_overviews.html", help="Output HTML file")
     args = ap.parse_args(argv)
 
@@ -131,16 +155,17 @@ def main(argv: list[str] | None = None) -> int:
     if not pairs and not loops:
         ap.error("Provide at least one pin pair (e.g. 1:1) or --loop (e.g. --loop 4:6).")
 
+    released_only = not bool(args.include_all)
     base_url = normalize_base_url(args.url)
     resp = requests.post(
         f"{base_url}{SEARCH_ENDPOINT_PATH}",
-        json={"pairs": pairs, "loops": loops, "exact": args.exact},
+        json={"pairs": pairs, "loops": loops, "exact": args.exact, "released_only": released_only},
         timeout=10,
     )
     resp.raise_for_status()
     payload = resp.json()
     Path(args.output).write_text(
-        build_overview_html(base_url, pairs, args.exact, payload, loops=loops),
+        build_overview_html(base_url, pairs, args.exact, payload, loops=loops, released_only=released_only),
         encoding="utf-8",
     )
     print(f"Wrote {args.output} ({len(payload.get('matches') or [])} match(es))")

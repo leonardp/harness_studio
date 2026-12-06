@@ -529,6 +529,87 @@ class TestHarnessSearchApi(unittest.TestCase):
         self.assertEqual(len(_REPORT_HTML_CACHE), MAX_REPORT_CACHE_ENTRIES)
         clear_report_cache()
 
+    def test_search_client_primary_picture_and_released_only_default(self) -> None:
+        from unittest import mock
+        import search_client
+        from studio.harness import HarnessStatus
+
+        sample_png = (
+            b"\x89PNG\r\n\x1a\n"
+            b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+            b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
+            b"\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        # Mark hid_a as released non-template with a photo; keep hid_b as draft without photo; add a released template
+        self.repo.update_harness_status(self.hid_a, HarnessStatus.RELEASED)
+        self.repo.replace_harness_images(self.hid_a, [HarnessImage(self.hid_a, sample_png, "image/png", "first.png")])
+
+        hid_tpl = self.repo.upsert_harness(
+            Harness(dwg_no="TPL-PROD-0099", title="Released Template", rev="A", cat_l1="Template", status=HarnessStatus.RELEASED)
+        )
+        self.repo.upsert_endpoint(HarnessEndpoint(hid_tpl, "X1", self.cid, EndpointRole.SOURCE, 1))
+        self.repo.upsert_endpoint(HarnessEndpoint(hid_tpl, "X2", self.cid, EndpointRole.ENDPOINT, 2))
+        self.repo.upsert_cable(HarnessCable(hid_tpl, "W1", self.wid, 0.5, sort_order=1))
+        self.repo.replace_connections(
+            hid_tpl,
+            [HarnessConnection(hid_tpl, 1, "X1", "1", "1", "SIG1", "W1", "X2", "1")],
+        )
+
+        # Payload released_only=True returns ONLY released non-template (hid_a) and includes primary_image_url
+        rel_resp = search_compatible_harnesses_payload(self.repo, {"pairs": [["1", "1"]], "released_only": True})
+        self.assertTrue(rel_resp["released_only"])
+        self.assertEqual([m["dwg_no"] for m in rel_resp["matches"]], ["DWG-2001"])
+        self.assertEqual(rel_resp["matches"][0]["image_count"], 1)
+        self.assertTrue(rel_resp["matches"][0]["primary_image_url"].startswith(f"/reports/photo_{self.hid_a}.img"))
+
+        # Server-enforced released_only=True cannot be bypassed by client payload released_only=False
+        viewer_resp = search_compatible_harnesses_payload(
+            self.repo, {"pairs": [["1", "1"]], "released_only": False}, released_only=True
+        )
+        self.assertTrue(viewer_resp["released_only"])
+        self.assertEqual([m["dwg_no"] for m in viewer_resp["matches"]], ["DWG-2001"])
+
+        # All-scope payload returns released, draft, and template; hid_b has no photo
+        all_resp = search_compatible_harnesses_payload(self.repo, {"pairs": [["1", "1"]], "released_only": False})
+        self.assertFalse(all_resp["released_only"])
+        self.assertEqual({m["dwg_no"] for m in all_resp["matches"]}, {"DWG-2001", "DWG-2002", "TPL-PROD-0099"})
+        match_b = next(m for m in all_resp["matches"] if m["id"] == self.hid_b)
+        self.assertEqual(match_b["image_count"], 0)
+        self.assertEqual(match_b["primary_image_url"], "")
+
+        # search_client.main defaults to released_only=True and emits the first picture in HTML; --all sets released_only=False
+        sent_payloads: list[dict] = []
+
+        def _fake_post(_url, *, json=None, timeout=None):
+            sent_payloads.append(dict(json or {}))
+            res_data = search_compatible_harnesses_payload(self.repo, json or {})
+            resp_obj = mock.MagicMock()
+            resp_obj.json.return_value = res_data
+            resp_obj.raise_for_status.return_value = None
+            return resp_obj
+
+        out_default = Path(self.tmp.name) / "default_out.html"
+        out_all = Path(self.tmp.name) / "all_out.html"
+        with mock.patch.object(search_client.requests, "post", side_effect=_fake_post):
+            self.assertEqual(search_client.main(["1:1", "-u", "127.0.0.1:8080", "-o", str(out_default)]), 0)
+            self.assertEqual(search_client.main(["1:1", "--all", "-u", "127.0.0.1:8080", "-o", str(out_all)]), 0)
+
+        self.assertTrue(sent_payloads[0]["released_only"])
+        self.assertFalse(sent_payloads[1]["released_only"])
+
+        default_html = out_default.read_text(encoding="utf-8")
+        self.assertIn("<th>Picture</th>", default_html)
+        self.assertIn(f"<img src='http://127.0.0.1:8080/reports/photo_{self.hid_a}.img", default_html)
+        self.assertIn("DWG-2001-RA", default_html)
+        self.assertNotIn("DWG-2002-RA", default_html)
+        self.assertNotIn("TPL-PROD-0099", default_html)
+
+        all_html = out_all.read_text(encoding="utf-8")
+        self.assertIn("DWG-2001-RA", all_html)
+        self.assertIn("DWG-2002-RA", all_html)
+        self.assertIn("TPL-PROD-0099", all_html)
+        self.assertIn("—</td>", all_html)
+
 
 if __name__ == "__main__":
     unittest.main()

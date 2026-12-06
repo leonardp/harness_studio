@@ -107,7 +107,7 @@ Trigger downloads from the **Download Artifacts (.zip)** / **Download SVG** butt
 
 ## 3. Continuity Pin-Pair & Loop Search CLI (`search_client.py`)
 
-`search_client.py` queries `POST /api/harnesses/search` over HTTP and writes a standalone HTML table listing matched harnesses with direct links to their **Manufacturing Overview**, **ATR Report**, and **Artifacts (`Download .zip`)** bundle (all rendered on demand by the server).
+`search_client.py` queries `POST /api/harnesses/search` over HTTP and writes a standalone HTML table listing matched harnesses with their **first attached picture** thumbnail plus direct links to their **Manufacturing Overview**, **ATR Report**, and **Artifacts (`Download .zip`)** bundle (all rendered on demand by the server). By default, `search_client.py` searches **released non-template drawings only** (pass `--all` / `--include-unreleased` on editor/admin servers to include drafts, review/rejected drawings, and templates; viewer servers always enforce released non-templates only).
 
 Search is **continuity-only** and evaluated from a **single connector's perspective**: resistive wires and terminating resistors are ignored so a resistor never matches a dead-short wire or plain jumper loop. Plain connections and loops are collapsed via Union-Find into per-connector views (`local_pin : remote_pin` directed pairs plus loops on that same connector). A harness matches if **at least one** connector satisfies the entire query from its own perspective (for example, on `TPL-PROD-0003`, `1:6` matches via `X2` and `6:1` matches via `X1`, while `1:6 6:1` does not match because no single connector sees both):
 
@@ -122,19 +122,17 @@ Search is **continuity-only** and evaluated from a **single connector's perspect
 | `-l`, `--loop` | `[]` | Repeatable intra-connector continuity loop jumper (`4:6`) |
 | `-u`, `--url` | `http://127.0.0.1:8080` | Server URL or `host:port` (`http://` is added automatically if omitted) |
 | `--exact` | `False` | Require an exact match with no extra continuity nets or loops on the matched connector |
+| `--all`, `--include-unreleased` | `False` | Include draft/review/rejected drawings and templates (default: released non-template drawings only) |
 | `-o`, `--output` | `matched_mfg_overviews.html` | Output HTML filename |
 
 ### Examples
 
 ```bash
-# Subset match on D-Sub DE-9 extension TPL-PROD-0002 (matches TPL-PROD-0002)
+# Subset match on released non-template drawings (default)
 python search_client.py 1:1 -o subset_1_1.html
 
-# Exact match on 1:1 only (omits TPL-PROD-0002 because it also connects pins 2..9)
-python search_client.py 1:1 --exact -o exact_1_1.html
-
-# Exact match with all 9 straight-through DE-9 pairs (matches TPL-PROD-0002)
-python search_client.py 1..9 --exact -o exact_de9_full.html
+# Include templates & unreleased drafts (e.g. to match starter template TPL-PROD-0002 on an editor/admin server)
+python search_client.py 1..9 --exact --all -o exact_de9_full.html
 
 # Query a viewer instance running on port 8081
 python search_client.py 1:1 2:4 -u 127.0.0.1:8081 -o custom_matches.html
@@ -148,14 +146,14 @@ python search_client.py --loop 4:6 --loop 7:8 --exact -u 127.0.0.1:8081 -o loopb
 
 ### Direct REST API Equivalent
 
-Each match object includes `matched_connectors` (the connector designator(s) satisfying the query), `pin_pairs`, `loops`, `html_url`, `mfg_url`, and `artifacts_url`:
+Each match object includes `matched_connectors` (the connector designator(s) satisfying the query), `pin_pairs`, `loops`, `image_count`, `primary_image_url`, `html_url`, `mfg_url`, and `artifacts_url`:
 
 ```python
 import requests
 
 resp = requests.post(
     "http://127.0.0.1:8081/api/harnesses/search",
-    json={"pairs": [["1", "1"], ["1", "2"], ["2", "4"]], "loops": [["4", "6"]], "exact": False},
+    json={"pairs": [["1", "1"], ["1", "2"], ["2", "4"]], "loops": [["4", "6"]], "exact": False, "released_only": True},
     timeout=10,
 )
 resp.raise_for_status()
