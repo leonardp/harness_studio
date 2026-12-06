@@ -483,29 +483,6 @@ class TestBuilderAndHarnessesUI(unittest.TestCase):
         self.assertEqual([h.dwg_no for h in newest], ["STD-PROD-1000-RAA", "TPL-PROD-0001-RB", "STD-PROD-1001"])
 
         install_nicegui_stubs()
-        ui_mod = sys.modules["nicegui"].ui
-        created_tables = []
-        created_tabs = []
-        orig_table = ui_mod.table
-        orig_tabs = ui_mod.tabs
-
-        def _cap_table(*a, **kw):
-            el = orig_table(*a, **kw)
-            el._events = {}
-            orig_on = el.on
-
-            def _rec_on(ev_name, handler, *_oa, **_okw):
-                el._events[ev_name] = handler
-                return orig_on(ev_name, handler, *_oa, **_okw)
-
-            el.on = _rec_on
-            created_tables.append(el)
-            return el
-
-        def _cap_tabs(*a, **kw):
-            el = orig_tabs(*a, **kw)
-            created_tabs.append(el)
-            return el
 
         with tempfile.TemporaryDirectory() as tmp:
             db_file = Path(tmp) / "v178_ui.db"
@@ -520,49 +497,44 @@ class TestBuilderAndHarnessesUI(unittest.TestCase):
 
             import app as app_mod
 
-            ui_mod.table = _cap_table
-            ui_mod.tabs = _cap_tabs
-            try:
-                with mock.patch.object(app_mod, "DEFAULT_DB_PATH", db_file):
-                    ctrl = app_mod.main_page()
-                    ht = ctrl.harnesses_tab
-                    top_tabs_el = created_tabs[0]
-                    initial_tab = top_tabs_el.value
+            with mock.patch.object(app_mod, "DEFAULT_DB_PATH", db_file):
+                ctrl = app_mod.main_page()
+                ht = ctrl.harnesses_tab
+                assert ctrl.builder_tab is not None and ctrl.builder_tab.view is not None
+                assert ctrl.admin_tabs is not None and ctrl.admin_tabs.catalog_view is not None
+                top_tabs_el = ctrl.builder_tab.view.top_tabs
+                initial_tab = top_tabs_el.value
 
-                    # By default, all 5 rows (including Rev A, B, C of TPL-PROD-0001) are shown
-                    self.assertEqual(len(ht.table.rows), 5)
+                # By default, all 5 rows (including Rev A, B, C of TPL-PROD-0001) are shown
+                self.assertEqual(len(ht.table.rows), 5)
 
-                    # Toggle "Newest revisions only" ON -> only Rev C for TPL-PROD-0001 plus TPL-PROD-0002 & 0003
-                    ht.newest_rev_sw.value = True
-                    ht.refresh()
-                    shown_dwgs = {r["dwg_no"] for r in ht.table.rows}
-                    self.assertEqual(shown_dwgs, {"TPL-PROD-0001-RC", "TPL-PROD-0002", "TPL-PROD-0003"})
+                # Toggle "Newest revisions only" ON -> only Rev C for TPL-PROD-0001 plus TPL-PROD-0002 & 0003
+                ht.newest_rev_sw.value = True
+                ht.refresh()
+                shown_dwgs = {r["dwg_no"] for r in ht.table.rows}
+                self.assertEqual(shown_dwgs, {"TPL-PROD-0001-RC", "TPL-PROD-0002", "TPL-PROD-0003"})
 
-                    # clear_filters resets the toggle and shows all 5 rows again
-                    ht.clear_filters()
-                    self.assertFalse(ht.newest_rev_sw.value)
-                    self.assertEqual(len(ht.table.rows), 5)
+                # clear_filters resets the toggle and shows all 5 rows again
+                ht.clear_filters()
+                self.assertFalse(ht.newest_rev_sw.value)
+                self.assertEqual(len(ht.table.rows), 5)
 
-                    # Clicking a row in Tab 1 selects that harness but does NOT switch to Builder tab
-                    row_click_cb = ht.table._events.get("row-click")
-                    self.assertIsNotNone(row_click_cb)
-                    row_click_cb(types.SimpleNamespace(args={"row": {"id": tpl2_id}}))
-                    self.assertEqual(ctrl.state.harness_id, tpl2_id)
-                    self.assertEqual(top_tabs_el.value, initial_tab)
+                # Clicking a row in Tab 1 selects that harness but does NOT switch to Builder tab
+                self.assertIn("row-click", ht.table._events)
+                ht.table.emit("row-click", types.SimpleNamespace(args={"row": {"id": tpl2_id}}))
+                self.assertEqual(ctrl.state.harness_id, tpl2_id)
+                self.assertEqual(top_tabs_el.value, initial_tab)
 
-                    # Tab 3 (Connectors) and Tab 4 (Wires) tables put Name first and PN/Alt PN last
-                    conn_tbl = next(t for t in created_tables if any(c["name"] == "conn_type" for c in t.columns))
-                    wire_tbl = next(t for t in created_tables if any(c["name"] == "gauge" for c in t.columns))
-                    conn_col_names = [c["name"] for c in conn_tbl.columns]
-                    wire_col_names = [c["name"] for c in wire_tbl.columns]
-                    self.assertEqual(conn_col_names[0], "name")
-                    self.assertEqual(conn_col_names[-2:], ["part_number", "alt_part_numbers_str"])
-                    self.assertEqual(wire_col_names[0], "name")
-                    self.assertEqual(wire_col_names[-2:], ["part_number", "alt_part_numbers_str"])
-                    self.assertNotEqual(tpl1_id, tpl2_id)
-            finally:
-                ui_mod.table = orig_table
-                ui_mod.tabs = orig_tabs
+                # Tab 3 (Connectors) and Tab 4 (Wires) tables put Name first and PN/Alt PN last
+                conn_tbl = ctrl.admin_tabs.catalog_view.conn_table
+                wire_tbl = ctrl.admin_tabs.catalog_view.wire_table
+                conn_col_names = [c["name"] for c in conn_tbl.columns]
+                wire_col_names = [c["name"] for c in wire_tbl.columns]
+                self.assertEqual(conn_col_names[0], "name")
+                self.assertEqual(conn_col_names[-2:], ["part_number", "alt_part_numbers_str"])
+                self.assertEqual(wire_col_names[0], "name")
+                self.assertEqual(wire_col_names[-2:], ["part_number", "alt_part_numbers_str"])
+                self.assertNotEqual(tpl1_id, tpl2_id)
 
     def test_clearing_signal_on_template_clears_labels_in_preview_and_saved_drawing(self):
         import sys

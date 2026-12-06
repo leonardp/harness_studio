@@ -12,7 +12,7 @@ from studio.views.admin_signals_tab import build_admin_signals_tab
 
 @dataclass
 class AdminTabsController:
-    """Public hooks exposed by the admin-only catalog & signals tabs."""
+    """Public hooks exposed by Tabs 3-5 (Connectors, Wires & Signals)."""
 
     refresh_catalog_ui: Callable[[], None]
     start_new_connector: Callable[[], None]
@@ -20,6 +20,8 @@ class AdminTabsController:
     start_new_wire: Callable[[], None]
     save_wire: Callable[..., None]
     clear_filters: Callable[[], None]
+    catalog_view: Any = None
+    signals_view: Any = None
 
 
 def build_admin_tabs(
@@ -69,4 +71,6 @@ def build_admin_tabs(
         start_new_wire=cat_ctrl.start_new_wire,
         save_wire=cat_ctrl.save_wire,
         clear_filters=_clear_all_admin_filters,
+        catalog_view=cat_ctrl.view,
+        signals_view=sig_ctrl.view,
     )

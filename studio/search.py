@@ -58,6 +58,24 @@ def canonical_pin_pair(pin_a: Any, pin_b: Any) -> tuple[str, str] | None:
     return (a, b) if a <= b else (b, a)
 
 
+_PIN_RANGE_RE = re.compile(r"^(\d+)\s*(?:\.\.|-)\s*(\d+)$")
+_MAX_PIN_RANGE_SPAN = 256
+
+
+def _expand_numeric_pin_range(text: str, *, strict_max: bool = False) -> list[str] | None:
+    """Expand a numeric pin range like '1..4' or '4-1', or return None if text is not a range."""
+    m_range = _PIN_RANGE_RE.match(text)
+    if not m_range:
+        return None
+    a, b = int(m_range.group(1)), int(m_range.group(2))
+    if abs(b - a) > _MAX_PIN_RANGE_SPAN:
+        if strict_max:
+            raise ValueError(f"Pin range {text!r} is too large.")
+        return None
+    step = 1 if b >= a else -1
+    return [str(n) for n in range(a, b + step, step)]
+
+
 def expand_pin_tokens(raw: Any) -> list[str]:
     """Expand a pin string/list such as '2,4,6' or '1..4' into a deduplicated list of pin strings."""
     if raw is None:
@@ -77,16 +95,12 @@ def expand_pin_tokens(raw: Any) -> list[str]:
         part = chunk.strip()
         if not part:
             continue
-        m_range = re.match(r"^(\d+)\s*(?:\.\.|-)\s*(\d+)$", part)
-        if m_range:
-            a, b = int(m_range.group(1)), int(m_range.group(2))
-            if abs(b - a) <= 256:
-                step = 1 if b >= a else -1
-                for n in range(a, b + step, step):
-                    s = str(n)
-                    if s not in out:
-                        out.append(s)
-                continue
+        expanded = _expand_numeric_pin_range(part)
+        if expanded is not None:
+            for s in expanded:
+                if s not in out:
+                    out.append(s)
+            continue
         if part not in out:
             out.append(part)
     return out
@@ -277,14 +291,9 @@ def parse_quick_pin_spec(raw_text: str | None) -> tuple[list[tuple[str, str]], l
                     pairs.append((a, b))
             continue
 
-        m_straight = re.match(r"^(\d+)\s*(?:\.\.|-)\s*(\d+)$", tok)
-        if m_straight:
-            a, b = int(m_straight.group(1)), int(m_straight.group(2))
-            if abs(b - a) > 256:
-                raise ValueError(f"Pin range {tok!r} is too large.")
-            step = 1 if b >= a else -1
-            for n in range(a, b + step, step):
-                s = str(n)
+        straight_pins = _expand_numeric_pin_range(tok, strict_max=True)
+        if straight_pins is not None:
+            for s in straight_pins:
                 pairs.append((s, s))
             continue
 

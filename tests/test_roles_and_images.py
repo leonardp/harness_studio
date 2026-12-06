@@ -34,10 +34,7 @@ class TestRolesAndHarnessImages(unittest.TestCase):
     def tearDown(self) -> None:
         app_mod = self.app_mod
         os.environ.pop(app_mod.APP_ROLE_ENV, None)
-        app_mod._APP_ROLE_CLI = None
-        app_mod._CLI_PORT = None
-        app_mod._CLI_HOST = None
-        app_mod._CLI_RELOAD = False
+        app_mod.reset_app_config()
         self.tmp_dir.cleanup()
 
     def test_cli_role_and_port_parsing(self) -> None:
@@ -46,20 +43,20 @@ class TestRolesAndHarnessImages(unittest.TestCase):
         self.assertEqual(role, "editor")
         self.assertEqual(rem, [])
         self.assertEqual(app_mod.get_app_role(), "editor")
-        self.assertEqual(app_mod._CLI_PORT, 8082)
-        self.assertEqual(app_mod._CLI_HOST, "127.0.0.1")
+        self.assertEqual(app_mod.get_app_config().port, 8082)
+        self.assertEqual(app_mod.get_app_config().host, "127.0.0.1")
 
         role_v, rem_v = app_mod.parse_cli_args(["--role=viewer", "--port", "8081"])
         self.assertEqual(role_v, "viewer")
         self.assertEqual(rem_v, [])
         self.assertEqual(app_mod.get_app_role(), "viewer")
-        self.assertEqual(app_mod._CLI_PORT, 8081)
+        self.assertEqual(app_mod.get_app_config().port, 8081)
 
         role_a, rem_a = app_mod.parse_cli_args(["--role", "admin", "--port", "8083"])
         self.assertEqual(role_a, "admin")
         self.assertEqual(rem_a, [])
         self.assertEqual(app_mod.get_app_role(), "admin")
-        self.assertEqual(app_mod._CLI_PORT, 8083)
+        self.assertEqual(app_mod.get_app_config().port, 8083)
 
 
     def test_console_entrypoints_and_flake_manifest_parity(self) -> None:
@@ -109,7 +106,7 @@ class TestRolesAndHarnessImages(unittest.TestCase):
 
     def _render_page_for_role(self, role: str):
         app_mod = self.app_mod
-        app_mod._APP_ROLE_CLI = role
+        app_mod.get_app_config().role = role
         os.environ[app_mod.APP_ROLE_ENV] = role
 
         buttons: list[str] = []
@@ -264,7 +261,7 @@ class TestRolesAndHarnessImages(unittest.TestCase):
 
         # HarnessesTab multi-upload modal: upload 2nd image via UI callback & save
         app_mod = self.app_mod
-        app_mod._APP_ROLE_CLI = "editor"
+        app_mod.get_app_config().role = "editor"
         os.environ[app_mod.APP_ROLE_ENV] = "editor"
         uploaded_cbs = []
         created_btns = []
@@ -350,7 +347,7 @@ class TestRolesAndHarnessImages(unittest.TestCase):
                 conn.execute("DELETE FROM connectors WHERE id = ?", (cid,))
 
         # Oversized upload in HarnessesTab modal is rejected cleanly; delete emits audit log
-        app_mod._APP_ROLE_CLI = "admin"
+        app_mod.get_app_config().role = "admin"
         os.environ[app_mod.APP_ROLE_ENV] = "admin"
         uploaded_cbs = []
         orig_upload = app_mod.ui.upload
@@ -435,7 +432,7 @@ class TestRolesAndHarnessImages(unittest.TestCase):
 
         # In Editor UI, image modal shows no Remove All and preserves existing image while appending new upload
         app_mod = self.app_mod
-        app_mod._APP_ROLE_CLI = "editor"
+        app_mod.get_app_config().role = "editor"
         os.environ[app_mod.APP_ROLE_ENV] = "editor"
         uploaded_cbs = []
         created_btns = []

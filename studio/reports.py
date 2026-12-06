@@ -5,9 +5,12 @@ from __future__ import annotations
 import csv
 import html as html_lib
 import io
+import json
 import math
 import re
 from typing import Any, Sequence
+
+import markdown2
 
 from studio.harness import (
     artifact_bundle_url_for_harness,
@@ -21,6 +24,7 @@ from studio.harness import (
     pin_signal_lookup,
     ConnectorSpec,
     HarnessBundle,
+    HarnessConnection,
     HarnessStatus,
     ValidationIssue,
     ValidationSeverity,
@@ -105,204 +109,57 @@ _BASE_REPORT_CSS = """    body { font-family: system-ui, -apple-system, sans-ser
 
 
 
-_MD_SAFE_URL_RE = re.compile(r"^(?:https?://|mailto:|/|#)", re.IGNORECASE)
-_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
-_MD_UL_RE = re.compile(r"^\s*[-*+]\s+(.*)$")
-_MD_OL_RE = re.compile(r"^\s*\d+[.)]\s+(.*)$")
-_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-_MD_HR_RE = re.compile(r"^\s*(?:---+|\*\*\*+|___+)\s*$")
+_MD_SAFE_URL_RE = re.compile(r"^(?:https?://|mailto:|/|#\S)", re.IGNORECASE)
+_MD_ANCHOR_RE = re.compile(r"<a\b([^>]*)>(.*?)</a>", re.IGNORECASE | re.DOTALL)
+_MD_HREF_RE = re.compile(r"""href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+MARKDOWN2_EXTRAS = [
+    "fenced-code-blocks",
+    "tables",
+    "strike",
+    "task_list",
+    "code-friendly",
+    "break-on-newline",
+]
 
 
-def _render_markdown_inline(raw_text: str) -> str:
-    """Render inline Markdown safely (HTML-escaped first; preserves snake_case identifiers like CAN_H)."""
-    code_spans: list[str] = []
+def _sanitize_markdown_links(rendered: str) -> str:
+    """Strip unsafe/neutralized link schemes and harden external http(s) links."""
 
-    def _stash_code(m: re.Match[str]) -> str:
-        idx = len(code_spans)
-        code_spans.append(f"<code>{m.group(1)}</code>")
-        return f"\x00CODE{idx}\x00"
-
-    escaped = html_lib.escape(raw_text)
-    escaped = re.sub(r"`([^`]+)`", _stash_code, escaped)
-
-    link_spans: list[str] = []
-
-    def _stash_link(m: re.Match[str]) -> str:
-        lbl = m.group(1)
-        url_unesc = html_lib.unescape(m.group(2)).strip()
-        if not _MD_SAFE_URL_RE.match(url_unesc):
-            return f"{lbl} ({m.group(2)})"
-        idx = len(link_spans)
-        link_spans.append(
-            f'<a href="{html_lib.escape(url_unesc, quote=True)}" target="_blank" rel="noopener noreferrer">{lbl}</a>'
+    def _replace_anchor(m: re.Match[str]) -> str:
+        attrs, inner = m.group(1), m.group(2)
+        m_href = _MD_HREF_RE.search(attrs)
+        if not m_href:
+            return inner
+        raw_href = (
+            m_href.group(1)
+            if m_href.group(1) is not None
+            else (m_href.group(2) if m_href.group(2) is not None else (m_href.group(3) or ""))
         )
-        return f"\x00LINK{idx}\x00"
+        decoded = html_lib.unescape(raw_href).strip()
+        scheme_check = re.sub(r"[\x00-\x20]+", "", decoded)
+        if not _MD_SAFE_URL_RE.match(scheme_check):
+            return inner
+        safe_href = html_lib.escape(decoded, quote=True)
+        if scheme_check.lower().startswith(("http://", "https://")):
+            return f'<a href="{safe_href}" target="_blank" rel="noopener noreferrer">{inner}</a>'
+        return f'<a href="{safe_href}">{inner}</a>'
 
-    escaped = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", _stash_link, escaped)
-    escaped = re.sub(r"\*\*\*(.+?)\*\*\*", r"<strong><em>\1</em></strong>", escaped)
-    escaped = re.sub(r"(?<!\w)___(.+?)___(?!\w)", r"<strong><em>\1</em></strong>", escaped)
-    escaped = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escaped)
-    escaped = re.sub(r"(?<!\w)__(.+?)__(?!\w)", r"<strong>\1</strong>", escaped)
-    escaped = re.sub(r"~~(.+?)~~", r"<del>\1</del>", escaped)
-    escaped = re.sub(r"(?<!\*)\*([^\s*](?:.*?[^\s*])?)\*(?!\*)", r"<em>\1</em>", escaped)
-    escaped = re.sub(r"(?<!\w)_([^\s_](?:.*?[^\s_])?)_(?!\w)", r"<em>\1</em>", escaped)
-
-    for idx, link_html in enumerate(link_spans):
-        escaped = escaped.replace(f"\x00LINK{idx}\x00", link_html)
-    for idx, code_html in enumerate(code_spans):
-        escaped = escaped.replace(f"\x00CODE{idx}\x00", code_html)
-    return escaped
-
-
-def _split_md_table_row(line: str) -> list[str]:
-    stripped = line.strip()
-    if stripped.startswith("|"):
-        stripped = stripped[1:]
-    if stripped.endswith("|"):
-        stripped = stripped[:-1]
-    return [cell.strip() for cell in stripped.split("|")]
+    return _MD_ANCHOR_RE.sub(_replace_anchor, rendered)
 
 
 def render_markdown_html(text: str | None) -> str:
-    """Convert Markdown text into safe HTML (uses NiceGUI's markdown2 when installed, else stdlib fallback)."""
+    """Convert Markdown text into XSS-safe HTML using markdown2."""
     src = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not src:
         return ""
-    try:
-        import markdown2  # type: ignore[import-not-found]
-    except ImportError:
-        markdown2 = None
-    if markdown2 is not None:
-        rendered = str(
-            markdown2.markdown(
-                src,
-                safe_mode="escape",
-                extras=["fenced-code-blocks", "tables", "strike", "task_list", "code-friendly", "break-on-newline"],
-            )
-        ).strip()
-        rendered = re.sub(r'href\s*=\s*"\s*(?:javascript|vbscript|data):[^"]*"', 'href="#"', rendered, flags=re.IGNORECASE)
-        return rendered
-
-    lines = src.split("\n")
-    blocks: list[str] = []
-    i = 0
-    n = len(lines)
-
-    while i < n:
-        line = lines[i]
-        stripped = line.strip()
-        if not stripped:
-            i += 1
-            continue
-
-        # Fenced code block
-        if stripped.startswith("```"):
-            code_lines: list[str] = []
-            i += 1
-            while i < n and not lines[i].strip().startswith("```"):
-                code_lines.append(lines[i])
-                i += 1
-            if i < n:
-                i += 1
-            blocks.append(f"<pre><code>{html_lib.escape(chr(10).join(code_lines))}</code></pre>")
-            continue
-
-        # Horizontal rule
-        if _MD_HR_RE.match(line):
-            blocks.append("<hr />")
-            i += 1
-            continue
-
-        # Heading
-        m_h = _MD_HEADING_RE.match(stripped)
-        if m_h:
-            lvl = len(m_h.group(1))
-            blocks.append(f"<h{lvl}>{_render_markdown_inline(m_h.group(2))}</h{lvl}>")
-            i += 1
-            continue
-
-        # Blockquote
-        if stripped.startswith(">"):
-            quote_lines: list[str] = []
-            while i < n and lines[i].strip().startswith(">"):
-                quote_lines.append(re.sub(r"^\s*>\s?", "", lines[i]))
-                i += 1
-            inner = "<br />".join(_render_markdown_inline(ql) for ql in quote_lines)
-            blocks.append(f"<blockquote>{inner}</blockquote>")
-            continue
-
-        # GFM pipe table
-        if "|" in line and i + 1 < n and _MD_TABLE_SEP_RE.match(lines[i + 1]):
-            headers = _split_md_table_row(line)
-            i += 2
-            body_rows: list[list[str]] = []
-            while i < n and lines[i].strip() and "|" in lines[i]:
-                body_rows.append(_split_md_table_row(lines[i]))
-                i += 1
-            ths = "".join(f"<th>{_render_markdown_inline(c)}</th>" for c in headers)
-            trs = "".join(
-                "<tr>" + "".join(f"<td>{_render_markdown_inline(c)}</td>" for c in r) + "</tr>"
-                for r in body_rows
-            )
-            blocks.append(f"<table><thead><tr>{ths}</tr></thead><tbody>{trs}</tbody></table>")
-            continue
-
-        # Unordered list (including [ ] / [x] task items)
-        if _MD_UL_RE.match(line):
-            items: list[str] = []
-            while i < n:
-                m_u = _MD_UL_RE.match(lines[i])
-                if not m_u:
-                    break
-                body = m_u.group(1)
-                m_chk = re.match(r"^\[([ xX])\]\s+(.*)$", body)
-                if m_chk:
-                    checked = " checked" if m_chk.group(1).lower() == "x" else ""
-                    items.append(
-                        f'<li style="list-style:none;margin-left:-16px;">'
-                        f'<input type="checkbox" disabled{checked} style="margin-right:5px;" />'
-                        f'{_render_markdown_inline(m_chk.group(2))}</li>'
-                    )
-                else:
-                    items.append(f"<li>{_render_markdown_inline(body)}</li>")
-                i += 1
-            blocks.append(f"<ul>{''.join(items)}</ul>")
-            continue
-
-        # Ordered list
-        if _MD_OL_RE.match(line):
-            items = []
-            while i < n:
-                m_o = _MD_OL_RE.match(lines[i])
-                if not m_o:
-                    break
-                items.append(f"<li>{_render_markdown_inline(m_o.group(1))}</li>")
-                i += 1
-            blocks.append(f"<ol>{''.join(items)}</ol>")
-            continue
-
-        # Paragraph (collect consecutive plain lines)
-        para_lines: list[str] = []
-        while i < n:
-            cur = lines[i]
-            cur_s = cur.strip()
-            if (
-                not cur_s
-                or cur_s.startswith("```")
-                or cur_s.startswith(">")
-                or _MD_HR_RE.match(cur)
-                or _MD_HEADING_RE.match(cur_s)
-                or _MD_UL_RE.match(cur)
-                or _MD_OL_RE.match(cur)
-                or ("|" in cur and i + 1 < n and _MD_TABLE_SEP_RE.match(lines[i + 1]))
-            ):
-                break
-            para_lines.append(_render_markdown_inline(cur_s))
-            i += 1
-        if para_lines:
-            blocks.append(f"<p>{'<br />'.join(para_lines)}</p>")
-
-    return "\n".join(blocks)
+    rendered = str(
+        markdown2.markdown(
+            src,
+            safe_mode="escape",
+            extras=MARKDOWN2_EXTRAS,
+        )
+    ).strip()
+    return _sanitize_markdown_links(rendered)
 
 
 def _parse_gauge_area_mm2(gauge: str) -> float | None:
@@ -458,11 +315,13 @@ def build_continuity_test_rows(
     connectors_by_id: dict[int, ConnectorSpec] | None = None,
     wires_by_id: dict[int, WireSpec] | None = None,
     base_max_resistance_ohm: float = DEFAULT_MAX_RESISTANCE_OHM,
+    *,
+    error_seqs: set[int] | None = None,
 ) -> list[dict[str, str]]:
     """Build structured continuity & 1-to-all-others isolation rows across cables and 1:1 connector loops."""
     conns_map = connectors_by_id or {}
     wires_map = wires_by_id or {}
-    error_seqs = _validation_error_seqs(bundle, conns_map, wires_map)
+    err_seqs = _validation_error_seqs(bundle, conns_map, wires_map) if error_seqs is None else error_seqs
 
     cable_lookup = {c.cable_key: c for c in bundle.cables}
     has_shield = _bundle_has_shield(bundle, wires_map)
@@ -511,6 +370,7 @@ def build_continuity_test_rows(
             min_r_ohm = 0.0
             max_r_ohm = wire_max_r
 
+        dmm_unit, dmm_mult = _dmm_range_unit_and_mult(max_r_ohm)
         out.append(
             {
                 "dwg_no": bundle.harness.dwg_no,
@@ -527,10 +387,10 @@ def build_continuity_test_rows(
                 "max_resistance_ohm": f"{max_r_ohm:.4f}",
                 "min_resistance_dmm": format_dmm_resistance(min_r_ohm),
                 "max_resistance_dmm": format_dmm_resistance(max_r_ohm),
-                "dmm_unit": _dmm_range_unit_and_mult(max_r_ohm)[0],
-                "dmm_mult": str(_dmm_range_unit_and_mult(max_r_ohm)[1]),
+                "dmm_unit": dmm_unit,
+                "dmm_mult": str(dmm_mult),
                 "isolation_check": isolation_str,
-                "verdict": "FAIL (CHECK VALIDATION)" if row.seq in error_seqs else "PENDING / PASS",
+                "verdict": "FAIL (CHECK VALIDATION)" if row.seq in err_seqs else "PENDING",
             }
         )
     return out
@@ -540,11 +400,13 @@ def build_collapsed_isolation_rows(
     bundle: HarnessBundle,
     connectors_by_id: dict[int, ConnectorSpec] | None = None,
     wires_by_id: dict[int, WireSpec] | None = None,
+    *,
+    error_seqs: set[int] | None = None,
 ) -> list[dict[str, str]]:
     """Collapse multi-segment wires and 1:1 connector loops into distinct electrical nets for isolation testing."""
     conns_map = connectors_by_id or {}
     wires_map = wires_by_id or {}
-    error_seqs = _validation_error_seqs(bundle, conns_map, wires_map)
+    err_seqs = _validation_error_seqs(bundle, conns_map, wires_map) if error_seqs is None else error_seqs
     has_shield = _bundle_has_shield(bundle, wires_map)
     nets = build_electrical_nets(bundle)
     if not nets:
@@ -566,7 +428,7 @@ def build_collapsed_isolation_rows(
                 if lbl and lbl not in sig_names:
                     sig_names.append(lbl)
 
-        has_err = any(r.seq in error_seqs for r in net.connections)
+        has_err = any(r.seq in err_seqs for r in net.connections)
         has_res = any(r.has_resistor for r in net.connections)
         nodes_str = ", ".join(pins_in_net) + (" [DC-coupled via resistor]" if has_res else "")
         out.append(
@@ -579,7 +441,7 @@ def build_collapsed_isolation_rows(
                 "net_nodes": nodes_str,
                 "segment_count": str(len(net.connections)),
                 "isolation_check": isolation_str,
-                "verdict": "FAIL (CHECK VALIDATION)" if has_err else "PENDING / PASS",
+                "verdict": "FAIL (CHECK VALIDATION)" if has_err else "PENDING",
             }
         )
     return out
@@ -604,7 +466,7 @@ def _build_signal_group_reference(
             ep_rating_map[ep.designator] = float(c.rated_current_a)
 
     rows: list[dict[str, str]] = []
-    for conn in bundle.connections:
+    for conn in sorted(bundle.connections, key=lambda r: (r.seq, r.id or 0)):
         sig = normalize_signal_label(conn.signal_name)
         parts = [p.strip() for p in sig.split("/") if p.strip()]
         ratings = [
@@ -616,7 +478,7 @@ def _build_signal_group_reference(
             )
             if v is not None
         ]
-        eff_a = f"{max(ratings):g} A" if ratings else "N/A"
+        eff_a = f"{min(ratings):g} A" if ratings else "N/A"
         if len(parts) > 1 or "/" in sig or "GEN_" in sig.upper() or "SPARE" in sig.upper():
             rows.append(
                 {
@@ -723,11 +585,15 @@ def render_continuity_html_form(
     conns_map = connectors_by_id or {}
     wires_map = wires_by_id or {}
     found_issues = _resolve_validation_issues(bundle, conns_map, wires_map, issues)
+    error_seqs = {
+        i.seq for i in found_issues if i.severity == ValidationSeverity.ERROR and i.seq is not None
+    }
     test_rows = build_continuity_test_rows(
         bundle,
         conns_map,
-        wires_by_id,
+        wires_map,
         base_max_resistance_ohm=base_max_resistance_ohm,
+        error_seqs=error_seqs,
     )
     h = bundle.harness
     esc = html_lib.escape
@@ -740,13 +606,13 @@ def render_continuity_html_form(
     iso_row_trs: list[str] = []
     for r in test_rows:
         is_fail = r["verdict"].startswith("FAIL")
-        default_status = "FAIL" if is_fail else "PASS"
-        pass_sel = " selected" if default_status == "PASS" else ""
+        default_status = "FAIL" if is_fail else "PENDING"
+        pending_sel = " selected" if default_status == "PENDING" else ""
         fail_sel = " selected" if default_status == "FAIL" else ""
         row_cls = ' class="row-fail"' if is_fail else ""
         cont_row_trs.append(
             f"""
-            <tr{row_cls} data-min-r="{esc(r['min_resistance_ohm'])}" data-max-r="{esc(r['max_resistance_ohm'])}" data-default-mult="{esc(r['dmm_mult'])}">
+            <tr{row_cls} data-min-r="{esc(r['min_resistance_ohm'])}" data-max-r="{esc(r['max_resistance_ohm'])}" data-default-mult="{esc(r['dmm_mult'])}" data-default-verdict="{default_status}">
               <td class="num">{esc(r['seq'])}</td>
               <td><strong>{esc(r['signal'])}</strong></td>
               <td>{esc(r['test_type'])}</td>
@@ -760,23 +626,26 @@ def render_continuity_html_form(
               <td class="num"><input type="text" inputmode="decimal" name="meas_r_{esc(r['seq'])}" class="inp-r" placeholder="{esc(r['dmm_unit'])}"{on_inp_attr} /></td>
               <td>
                 <select name="verdict_{esc(r['seq'])}" class="sel-verdict">
-                  <option value="PASS"{pass_sel}>PASS</option>
+                  <option value="PENDING"{pending_sel}>PENDING</option>
+                  <option value="PASS">PASS</option>
                   <option value="FAIL"{fail_sel}>FAIL</option>
-                  <option value="HOLD">HOLD</option>
                 </select>
               </td>
             </tr>
             """
         )
-    collapsed_iso_rows = build_collapsed_isolation_rows(bundle, conns_map, wires_map)
+    collapsed_iso_rows = build_collapsed_isolation_rows(
+        bundle, conns_map, wires_map, error_seqs=error_seqs
+    )
     for ir in collapsed_iso_rows:
         i_is_fail = ir["verdict"].startswith("FAIL")
+        i_default_status = "FAIL" if i_is_fail else "PENDING"
         i_row_cls = ' class="row-fail"' if i_is_fail else ""
-        i_pass_sel = "" if i_is_fail else " selected"
-        i_fail_sel = " selected" if i_is_fail else ""
+        i_pending_sel = " selected" if i_default_status == "PENDING" else ""
+        i_fail_sel = " selected" if i_default_status == "FAIL" else ""
         iso_row_trs.append(
             f"""
-            <tr{i_row_cls} data-min-iso="{DEFAULT_MIN_INSULATION_MOHM}">
+            <tr{i_row_cls} data-min-iso="{DEFAULT_MIN_INSULATION_MOHM}" data-default-verdict="{i_default_status}">
               <td class="num">{esc(ir['seq'])}</td>
               <td><strong>{esc(ir['signal'])}</strong></td>
               <td class="mono"><strong>{esc(ir['probe_pin'])}</strong> <span style="color:#64748b">({esc(ir['net_nodes'])})</span></td>
@@ -785,9 +654,9 @@ def render_continuity_html_form(
               <td class="num"><input type="number" step="0.1" min="0" name="meas_iso_{esc(ir['seq'])}" class="inp-iso" placeholder="M&Omega;"{on_iso_attr} /></td>
               <td>
                 <select name="iso_verdict_{esc(ir['seq'])}" class="sel-verdict">
-                  <option value="PASS"{i_pass_sel}>PASS</option>
+                  <option value="PENDING"{i_pending_sel}>PENDING</option>
+                  <option value="PASS">PASS</option>
                   <option value="FAIL"{i_fail_sel}>FAIL</option>
-                  <option value="HOLD">HOLD</option>
                 </select>
               </td>
             </tr>
@@ -804,28 +673,41 @@ def render_continuity_html_form(
       const infix = s.match(/^(\d+)\s*([rRkKmM])\s*(\d+)$/);
       if (infix) {
         const base = parseFloat(infix[1] + '.' + infix[3]);
-        const u = infix[2].toLowerCase();
-        return base * (u === 'k' ? 1e3 : (u === 'm' ? 1e6 : 1));
+        const u = infix[2];
+        if (u === 'k' || u === 'K') return base * 1e3;
+        if (u === 'm') return base * 1e-3;
+        if (u === 'M') return base * 1e6;
+        return base;
       }
-      const m = s.match(/^(\d+(?:\.\d+)?)\s*([kKmMrRΩω]|mΩ|kΩ|MΩ|ohm|ohms)?$/i);
+      const m = s.match(/^(\d+(?:\.\d+)?)\s*([kKmM](?:[Ωω]|ohms?)?|[rRΩω]|ohms?)?$/i);
       if (!m) return NaN;
       const num = parseFloat(m[1]);
       const unit = (m[2] || '').trim();
       if (!unit) return num * (defaultMult || 1);
-      if (unit === 'mΩ') return num * 1e-3;
-      const ch = unit[0].toLowerCase();
-      if (ch === 'k') return num * 1e3;
-      if (ch === 'm') return num * 1e6;
+      const first = unit[0];
+      if (first === 'k' || first === 'K') return num * 1e3;
+      if (first === 'm') return num * 1e-3;
+      if (first === 'M') return num * 1e6;
       return num;
+    }
+    function resetRowVerdict(tr, sel) {
+      const fallback = tr.dataset.defaultVerdict || 'PENDING';
+      sel.value = fallback;
+      tr.classList.toggle('row-fail', fallback === 'FAIL');
     }
     function evalRow(inp) {
       const tr = inp.closest('tr');
+      const sel = tr.querySelector('.sel-verdict');
+      if (!sel) return;
+      if (!String(inp.value || '').trim()) {
+        resetRowVerdict(tr, sel);
+        return;
+      }
       const minR = parseFloat(tr.dataset.minR || '0');
       const maxR = parseFloat(tr.dataset.maxR || '0.1');
       const mult = parseFloat(tr.dataset.defaultMult || '1');
       const val = parseDmmResistance(inp.value, mult);
-      const sel = tr.querySelector('.sel-verdict');
-      if (!isNaN(val) && sel) {
+      if (!isNaN(val)) {
         const ok = val >= minR && val <= maxR;
         sel.value = ok ? 'PASS' : 'FAIL';
         tr.classList.toggle('row-fail', !ok);
@@ -833,10 +715,15 @@ def render_continuity_html_form(
     }
     function evalIsoRow(inp) {
       const tr = inp.closest('tr');
+      const sel = tr.querySelector('.sel-verdict');
+      if (!sel) return;
+      if (!String(inp.value || '').trim()) {
+        resetRowVerdict(tr, sel);
+        return;
+      }
       const minIso = parseFloat(tr.dataset.minIso || '50');
       const val = parseFloat(inp.value);
-      const sel = tr.querySelector('.sel-verdict');
-      if (!isNaN(val) && sel) {
+      if (!isNaN(val)) {
         const ok = val >= minIso;
         sel.value = ok ? 'PASS' : 'FAIL';
         tr.classList.toggle('row-fail', !ok);
@@ -1020,7 +907,7 @@ def build_bom_rows(
     h = bundle.harness
     eps = sorted(bundle.endpoints, key=lambda e: (e.sort_order, e.id or 0))
     cables = sorted(bundle.cables, key=lambda c: (c.sort_order, c.id or 0))
-    conns = list(bundle.connections)
+    conns = sorted(bundle.connections, key=lambda r: (r.seq, r.id or 0))
 
     bom_items: list[dict[str, str]] = []
     for ep in eps:
@@ -1149,25 +1036,9 @@ def render_manufacturing_overview_html(
     h = bundle.harness
     esc = html_lib.escape
 
-    eps = sorted(bundle.endpoints, key=lambda e: (e.sort_order, e.id or 0))
     cables = sorted(bundle.cables, key=lambda c: (c.sort_order, c.id or 0))
     cables_by_key = {cb.cable_key: cb for cb in cables}
-    conns = list(bundle.connections)
-
-    conn_ratings: list[float] = []
-    for ep in eps:
-        cspec = conns_map.get(ep.connector_id)
-        if cspec and cspec.rated_current_a is not None:
-            conn_ratings.append(float(cspec.rated_current_a))
-
-    wire_ratings: list[float] = []
-    for cb in cables:
-        wspec = wires_map.get(cb.wire_id)
-        if wspec and wspec.rated_current_a is not None:
-            wire_ratings.append(float(wspec.rated_current_a))
-
-    all_ratings = conn_ratings + wire_ratings
-    max_rated_a = f"{max(all_ratings):g} A" if all_ratings else "N/A"
+    conns = sorted(bundle.connections, key=lambda r: (r.seq, r.id or 0))
 
     bom_items = build_bom_rows(bundle, conns_map, wires_map)
 
@@ -1194,7 +1065,6 @@ def render_manufacturing_overview_html(
             return s
         return f"LOOP_{c.from_endpoint}_{c.from_pin}_{c.to_pin}" if c.is_loop else f"NET_{c.seq}"
 
-    loop_count = sum(1 for c in conns if c.is_loop)
     wire_row_parts: list[str] = []
     for c in conns:
         wspec, gauge_s, eff_len = _resolve_connection_wire_meta(c, cables_by_key, wires_map, h.length_m)
@@ -1227,6 +1097,7 @@ def render_manufacturing_overview_html(
   <title>Cable Manufacturing Overview — {esc(h.dwg_no)} (Rev {esc(h.rev)})</title>
   <style>
 {_BASE_REPORT_CSS}
+    .meta-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
     .meta-card span {{ font-size: 13px; font-weight: 600; display: block; }}
     .alert-panel {{ border: 1px solid #fcd34d; background: #fffbeb; color: #78350f; padding: 10px 14px; border-radius: 6px; margin-bottom: 14px; }}
     table {{ margin-bottom: 12px; }}
@@ -1241,8 +1112,6 @@ def render_manufacturing_overview_html(
     <div class="meta-grid">
       <div class="meta-card"><label>Classification</label><span>{esc(cat_l1)} / {esc(cat_l2)}</span></div>
       <div class="meta-card"><label>Nominal Length &amp; Tolerance</label><span>{h.length_m:.3f} m (&plusmn;{h.tol_m:.3f} m)</span></div>
-      <div class="meta-card"><label>Max Rated Current</label><span>{esc(max_rated_a)}</span></div>
-      <div class="meta-card"><label>Endpoints / Cables / Nets / Loops</label><span>{len(eps)} / {len(cables)} / {len(conns) - loop_count} / {loop_count}</span></div>
     </div>
 
     <div class="meta-card" style="margin-bottom:14px;"><label>Manufacturing &amp; Assembly Notes</label><div class="md-notes">{render_markdown_html(h.notes or "Standard harness fabrication and continuity check.")}</div></div>
@@ -1309,7 +1178,7 @@ def render_manufacturing_overview_html(
       const blob = new Blob([src], {{ type: 'image/svg+xml;charset=utf-8' }});
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = '{esc(harness_slug(h.dwg_no, h.rev))}_diagram.svg';
+      a.download = {json.dumps(f"{harness_slug(h.dwg_no, h.rev)}_diagram.svg")};
       document.body.appendChild(a);
       a.click();
       a.remove();

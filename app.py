@@ -25,39 +25,40 @@ from studio.views.admin_tabs import AdminTabsController, build_admin_tabs
 from studio.views.builder_tab import BuilderTabController, build_builder_tab
 from studio.views.harnesses_tab import HarnessesTab
 
-DEFAULT_DB_PATH = Path(os.environ.get("HARNESS_DB_PATH", str(_CATALOG_DEFAULT_DB_PATH))).expanduser()
+_IMPORT_DEFAULT_DB_PATH = Path(os.environ.get("HARNESS_DB_PATH", str(_CATALOG_DEFAULT_DB_PATH))).expanduser()
+DEFAULT_DB_PATH = _IMPORT_DEFAULT_DB_PATH
 APP_ROLE_ENV = "HARNESS_STUDIO_ROLE"
 logger = logging.getLogger("harness_studio")
-_APP_ROLE_CLI: str | None = None
-_CLI_PORT: int | None = None
-_CLI_HOST: str | None = None
-_CLI_RELOAD: bool = False
 VALID_APP_ROLES = ("viewer", "editor", "admin")
 
 
-def get_app_role() -> str:
-    """Return active launch role: 'viewer', 'editor', or 'admin' (default)."""
-    if _APP_ROLE_CLI in VALID_APP_ROLES:
-        return str(_APP_ROLE_CLI)
-    argv = sys.argv[1:]
-    for idx, tok in enumerate(argv):
-        if tok == "--role" and idx + 1 < len(argv):
-            cand = str(argv[idx + 1]).strip().lower()
-            if cand in VALID_APP_ROLES:
-                return cand
-        elif tok.startswith("--role="):
-            cand = tok.split("=", 1)[1].strip().lower()
-            if cand in VALID_APP_ROLES:
-                return cand
-    env_role = str(os.environ.get(APP_ROLE_ENV, "") or "").strip().lower()
-    if env_role in VALID_APP_ROLES:
-        return env_role
-    return "admin"
+@dataclass
+class AppConfig:
+    """Process-level launch configuration populated from CLI args and environment."""
+
+    role: str | None = None
+    port: int | None = None
+    host: str | None = None
+    reload: bool = False
 
 
-def parse_cli_args(argv: list[str] | None = None) -> tuple[str, list[str]]:
-    """Parse --role {viewer,editor,admin}, --port, --host, and --reload while forwarding remaining args."""
-    global _APP_ROLE_CLI, _CLI_PORT, _CLI_HOST, _CLI_RELOAD
+_APP_CONFIG = AppConfig()
+
+
+def get_app_config() -> AppConfig:
+    """Return the active process launch configuration."""
+    return _APP_CONFIG
+
+
+def reset_app_config() -> None:
+    """Reset process launch configuration to defaults (primarily for tests)."""
+    _APP_CONFIG.role = None
+    _APP_CONFIG.port = None
+    _APP_CONFIG.host = None
+    _APP_CONFIG.reload = False
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument(
         "--role",
@@ -83,15 +84,44 @@ def parse_cli_args(argv: list[str] | None = None) -> tuple[str, list[str]]:
         default=False,
         help="Enable NiceGUI auto-reload for local development (disabled by default for production).",
     )
-    known, remaining = parser.parse_known_args(argv)
-    _CLI_PORT = known.port
-    _CLI_HOST = known.host
-    _CLI_RELOAD = bool(known.reload)
+    return parser
+
+
+def _parse_role_from_argv(argv: list[str]) -> str | None:
+    """Extract a valid --role flag from argv using the shared argparse definition."""
+    try:
+        known, _remaining = _build_cli_parser().parse_known_args(argv)
+    except SystemExit:
+        return None
+    cand = str(known.role or "").strip().lower()
+    return cand if cand in VALID_APP_ROLES else None
+
+
+def get_app_role() -> str:
+    """Return active launch role: 'viewer', 'editor', or 'admin' (default)."""
+    if _APP_CONFIG.role in VALID_APP_ROLES:
+        return str(_APP_CONFIG.role)
+    argv_role = _parse_role_from_argv(sys.argv[1:])
+    if argv_role in VALID_APP_ROLES:
+        return argv_role
+    env_role = str(os.environ.get(APP_ROLE_ENV, "") or "").strip().lower()
+    if env_role in VALID_APP_ROLES:
+        return env_role
+    return "admin"
+
+
+def parse_cli_args(argv: list[str] | None = None) -> tuple[str, list[str]]:
+    """Parse --role {viewer,editor,admin}, --port, --host, and --reload while forwarding remaining args."""
+    known, remaining = _build_cli_parser().parse_known_args(argv)
+    _APP_CONFIG.port = known.port
+    _APP_CONFIG.host = known.host
+    _APP_CONFIG.reload = bool(known.reload)
     role_val = str(known.role or "").strip().lower()
     if role_val in VALID_APP_ROLES:
         os.environ[APP_ROLE_ENV] = role_val
-        _APP_ROLE_CLI = role_val
+        _APP_CONFIG.role = role_val
         return role_val, remaining
+    _APP_CONFIG.role = None
     return get_app_role(), remaining
 
 
@@ -100,17 +130,20 @@ def build_run_kwargs() -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "title": f"Harness Studio ({get_app_role().title()})",
         "show": False,
-        "reload": bool(_CLI_RELOAD),
+        "reload": bool(_APP_CONFIG.reload),
     }
-    if _CLI_PORT is not None:
-        kwargs["port"] = int(_CLI_PORT)
-    if _CLI_HOST:
-        kwargs["host"] = str(_CLI_HOST)
+    if _APP_CONFIG.port is not None:
+        kwargs["port"] = int(_APP_CONFIG.port)
+    if _APP_CONFIG.host:
+        kwargs["host"] = str(_APP_CONFIG.host)
     return kwargs
 
 
 def _current_db_path() -> Path:
-    return DEFAULT_DB_PATH
+    if DEFAULT_DB_PATH != _IMPORT_DEFAULT_DB_PATH:
+        return DEFAULT_DB_PATH
+    env_db = str(os.environ.get("HARNESS_DB_PATH", "") or "").strip()
+    return Path(env_db).expanduser() if env_db else DEFAULT_DB_PATH
 
 
 # Register REST search & on-demand report routes once at startup (never per page visit).
@@ -150,7 +183,7 @@ def _load_catalog_option_labels(db_path: Path) -> tuple[dict[int, str], dict[int
 
 @ui.page("/")
 def main_page() -> StudioController:
-    db_path = DEFAULT_DB_PATH
+    db_path = _current_db_path()
     ensure_catalog_tables(db_path)
     repo = HarnessRepository(db_path)
 
@@ -286,7 +319,6 @@ def main_page() -> StudioController:
 
 def main(argv: list[str] | None = None, *, default_role: str | None = None) -> None:
     """CLI entrypoint launching Harness Studio with optional role preset."""
-    global _APP_ROLE_CLI
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -297,13 +329,13 @@ def main(argv: list[str] | None = None, *, default_role: str | None = None) -> N
     ):
         raw_argv = ["--role", default_role, *raw_argv]
     role_val, forwarded_args = parse_cli_args(raw_argv)
-    _APP_ROLE_CLI = role_val
+    _APP_CONFIG.role = role_val
     sys.argv = [sys.argv[0], *forwarded_args]
     run_kwargs = build_run_kwargs()
     logger.info(
         "startup role=%s db=%s host=%s port=%s reload=%s",
         get_app_role(),
-        DEFAULT_DB_PATH,
+        _current_db_path(),
         run_kwargs.get("host", "default"),
         run_kwargs.get("port", "default"),
         run_kwargs["reload"],

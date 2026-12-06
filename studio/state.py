@@ -39,6 +39,7 @@ class RoleCapabilities:
     can_add_catalog: bool
     can_update_catalog: bool
     can_delete_drawings: bool
+    can_delete_catalog: bool
 
     @classmethod
     def for_role(cls, role: str | AppRole) -> RoleCapabilities:
@@ -53,6 +54,7 @@ class RoleCapabilities:
             can_add_catalog=norm in {AppRole.EDITOR, AppRole.ADMIN},
             can_update_catalog=norm == AppRole.ADMIN,
             can_delete_drawings=norm == AppRole.ADMIN,
+            can_delete_catalog=norm == AppRole.ADMIN,
         )
 
 

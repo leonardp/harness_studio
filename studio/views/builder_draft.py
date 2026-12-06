@@ -75,12 +75,11 @@ def format_multi_signal_tokens(raw_val: Any) -> str:
 
 
 def reindex_draft_connections(draft: DraftHarness) -> None:
-    """Renumber draft.bundle.connections sequentially (1..N) and ensure non-null negative IDs."""
+    """Renumber draft.bundle.connections sequentially (1..N) with unique negative draft IDs."""
     conns = draft.bundle.connections
     for idx, cn in enumerate(conns, start=1):
         cn.seq = idx
-        if cn.id is None:
-            cn.id = -idx
+        cn.id = -idx
 
 
 def make_empty_draft(
@@ -126,6 +125,7 @@ def bundle_to_draft(bundle: HarnessBundle) -> DraftHarness:
     """Snapshot a persisted HarnessBundle into an editable in-memory DraftHarness (never mutates DB)."""
     h = bundle.harness
     src_id = int(h.id) if h.id is not None else None
+    child_hid = src_id if src_id is not None else 0
     cloned_h = replace(
         h,
         id=src_id,
@@ -133,21 +133,21 @@ def bundle_to_draft(bundle: HarnessBundle) -> DraftHarness:
         cat_l2=HarnessStage.parse(h.cat_l2).value,
     )
     eps = [
-        replace(ep, id=idx, harness_id=src_id, sort_order=ep.sort_order or idx)
+        replace(ep, id=idx, harness_id=child_hid, sort_order=ep.sort_order or idx)
         for idx, ep in enumerate(sorted(bundle.endpoints, key=lambda e: (e.sort_order, e.id or 0)), start=1)
     ]
     cabs = [
         replace(
             c,
             id=idx,
-            harness_id=src_id,
+            harness_id=child_hid,
             length_m=float(c.length_m if c.length_m is not None else h.length_m),
             sort_order=c.sort_order or idx,
         )
         for idx, c in enumerate(sorted(bundle.cables, key=lambda w: (w.sort_order, w.id or 0)), start=1)
     ]
     conns = [
-        replace(cn, id=-idx, harness_id=src_id if src_id is not None else 0, seq=idx)
+        replace(cn, id=-idx, harness_id=child_hid, seq=idx)
         for idx, cn in enumerate(sorted(bundle.connections, key=lambda r: (r.seq, r.id or 0)), start=1)
     ]
     return DraftHarness(
@@ -321,6 +321,31 @@ def cores_for_cable(bundle: HarnessBundle, cable_key: str, wires_by_id: dict[int
     return cores
 
 
+def physical_cores_for_cable(
+    bundle: HarnessBundle,
+    cable_key: str,
+    wires_by_id: dict[int, Any],
+    *,
+    current_token: str = "",
+) -> list[str]:
+    """Return non-overlapping physical conductor tokens for auto-stepping (never mixing numbers and color aliases)."""
+    cab = next((c for c in bundle.cables if c.cable_key == cable_key), None)
+    if cab is None:
+        return ["1", "2", "3", "4"]
+    wspec = wires_by_id.get(cab.wire_id)
+    if wspec is None:
+        return ["1", "2", "3", "4"]
+    color_tokens: list[str] = []
+    for col in wspec.colors:
+        tok = str(col).strip().upper()
+        if tok and tok not in color_tokens:
+            color_tokens.append(tok)
+    cur = str(current_token or "").strip().upper()
+    if cur and cur in color_tokens:
+        return color_tokens
+    return [str(i) for i in range(1, wspec.core_count + 1)]
+
+
 def next_pin_token(cur_val: str, valid_pins: list[str]) -> str:
     """Advance to the next pin token within valid_pins (clamping to the last pin so selects stay valid)."""
     cur = str(cur_val or "").strip()
@@ -335,16 +360,10 @@ def next_pin_token(cur_val: str, valid_pins: list[str]) -> str:
 
 
 def parse_pin_range(spec_str: str, fallback_pins: list[str]) -> list[str]:
+    from studio.search import expand_pin_tokens
+
     s = (spec_str or "").strip()
     if not s:
         return fallback_pins
-    if ".." in s:
-        parts = s.split("..", 1)
-        try:
-            a, b = int(parts[0].strip()), int(parts[1].strip())
-            step = 1 if b >= a else -1
-            return [str(x) for x in range(a, b + step, step)]
-        except ValueError:
-            pass
-    tokens = [tok.strip() for tok in s.split(",") if tok.strip()]
+    tokens = expand_pin_tokens(s)
     return tokens if tokens else fallback_pins

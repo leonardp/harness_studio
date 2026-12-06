@@ -7,9 +7,17 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import threading
 from typing import Any, Iterator, Sequence
 
-from studio.harness import ConnectorSpec, WireSpec, build_image_data_uri, configure_sqlite_connection
+from studio.harness import (
+    ConnectorSpec,
+    WireSpec,
+    build_image_data_uri,
+    normalize_int_ids,
+    sqlite_schema_cache_key,
+    sqlite_transaction,
+)
 
 DEFAULT_DB_PATH = Path(os.environ.get("HARNESS_DB_PATH", "./harness_studio.db")).expanduser()
 
@@ -46,22 +54,50 @@ def normalize_numeric_pins(pins: list[str] | None, pin_count: int) -> list[str]:
     return [str(i) for i in sorted(valid_nums)]
 
 
+def normalize_pin_labels(pins: list[str] | None, pin_count: int) -> list[str]:
+    """Normalize custom pin labels (preserving non-numeric labels like T, R, S) or default to '1'..'N'."""
+    count = max(1, int(pin_count))
+    if not pins:
+        return [str(i) for i in range(1, count + 1)]
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for p in pins:
+        tok = str(p).strip()
+        if tok and tok not in seen:
+            seen.add(tok)
+            cleaned.append(tok)
+    if not cleaned:
+        return [str(i) for i in range(1, count + 1)]
+    return cleaned
+
+
 @contextmanager
-def catalog_connection(db_path: Path = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connection]:
+def catalog_connection(
+    db_path: Path = DEFAULT_DB_PATH,
+    *,
+    immediate: bool = False,
+) -> Iterator[sqlite3.Connection]:
     """Open a SQLite connection with WAL mode, foreign keys, busy timeout, and clean commit/close."""
-    conn = sqlite3.connect(str(db_path), timeout=10.0)
-    configure_sqlite_connection(conn)
-    try:
+    with sqlite_transaction(db_path, immediate=immediate) as conn:
         yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+
+
+_CATALOG_SCHEMA_LOCK = threading.Lock()
+_INITIALIZED_CATALOG_SCHEMAS: set[tuple[str, int, int, int]] = set()
+
+
+def clear_catalog_schema_cache() -> None:
+    """Reset the in-process catalog DDL initialization cache."""
+    with _CATALOG_SCHEMA_LOCK:
+        _INITIALIZED_CATALOG_SCHEMAS.clear()
 
 
 def ensure_catalog_tables(db_path: Path = DEFAULT_DB_PATH) -> None:
+    key = sqlite_schema_cache_key(db_path)
+    if key is not None:
+        with _CATALOG_SCHEMA_LOCK:
+            if key in _INITIALIZED_CATALOG_SCHEMAS:
+                return
     with catalog_connection(db_path) as conn:
         conn.execute(
             """
@@ -132,6 +168,11 @@ def ensure_catalog_tables(db_path: Path = DEFAULT_DB_PATH) -> None:
             """
         )
         conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    post_key = sqlite_schema_cache_key(db_path)
+    if post_key is not None:
+        with _CATALOG_SCHEMA_LOCK:
+            _INITIALIZED_CATALOG_SCHEMAS.add(post_key)
 
 
 def _normalize_blob_and_mime(
@@ -180,6 +221,90 @@ def _resolve_catalog_image(
     return _normalize_blob_and_mime(eff_blob, eff_mime, image_path)
 
 
+def _upsert_catalog_record(
+    conn: sqlite3.Connection,
+    *,
+    table: str,
+    entity_singular: str,
+    entity_plural: str,
+    part_number: str,
+    record_id: int | None,
+    allow_update: bool,
+    image_path: str,
+    image_blob: bytes | bytearray | memoryview | None,
+    image_mime: str,
+    columns: Sequence[tuple[str, Any]],
+) -> int:
+    """Shared insert/update implementation for catalog tables keyed by unique part_number."""
+    pn = part_number.strip()
+    if record_id is not None and not allow_update:
+        raise ValueError(f"Only admins can update existing {entity_plural}.")
+    if record_id is None and not allow_update:
+        if conn.execute(f"SELECT id FROM {table} WHERE part_number = ?", (pn,)).fetchone() is not None:
+            raise ValueError(
+                f"{entity_singular} Part Number '{pn}' already exists; only admins can update existing {entity_plural}."
+            )
+    db_blob, mime_val, img_val = _resolve_catalog_image(conn, table, record_id, image_path, image_blob, image_mime)
+    field_cols = [
+        ("part_number", pn),
+        *columns,
+        ("image_path", img_val),
+        ("image_blob", db_blob),
+        ("image_mime", mime_val),
+    ]
+    col_names = [name for name, _ in field_cols]
+    col_values = [val for _, val in field_cols]
+
+    if record_id is not None:
+        set_clause = ", ".join(f"{name} = ?" for name in col_names)
+        try:
+            cur = conn.execute(
+                f"UPDATE {table} SET {set_clause} WHERE id = ?",
+                (*col_values, int(record_id)),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(f"{entity_singular} Part Number '{pn}' already exists on another record.") from exc
+        if cur.rowcount > 0:
+            return int(record_id)
+        raise ValueError(f"{entity_singular} #{record_id} not found.")
+
+    placeholders = ", ".join("?" for _ in col_names)
+    conflict_updates = ", ".join(
+        f"{name} = excluded.{name}" for name in col_names if name != "part_number"
+    )
+    conn.execute(
+        f"INSERT INTO {table} ({', '.join(col_names)}) VALUES ({placeholders}) "
+        f"ON CONFLICT(part_number) DO UPDATE SET {conflict_updates}",
+        col_values,
+    )
+    row = conn.execute(f"SELECT id FROM {table} WHERE part_number = ?", (pn,)).fetchone()
+    return int(row[0])
+
+
+def _delete_catalog_record(
+    db_path: Path,
+    *,
+    table: str,
+    ref_table: str,
+    ref_col: str,
+    record_id: int,
+    in_use_msg: str,
+) -> None:
+    """Delete a catalog row after verifying no harness references it."""
+    ensure_catalog_tables(db_path)
+    try:
+        with catalog_connection(db_path) as conn:
+            in_use = conn.execute(
+                f"SELECT COUNT(*) FROM {ref_table} WHERE {ref_col} = ?",
+                (int(record_id),),
+            ).fetchone()[0]
+            if in_use:
+                raise ValueError(in_use_msg)
+            conn.execute(f"DELETE FROM {table} WHERE id = ?", (int(record_id),))
+    except sqlite3.IntegrityError as exc:
+        raise ValueError(in_use_msg) from exc
+
+
 def upsert_connector(
     conn: sqlite3.Connection,
     part_number: str,
@@ -196,66 +321,29 @@ def upsert_connector(
     has_case: bool = False,
     allow_update: bool = True,
 ) -> int:
-    pn = part_number.strip()
-    if connector_id is not None and not allow_update:
-        raise ValueError("Only admins can update existing connectors.")
-    if connector_id is None and not allow_update:
-        if conn.execute("SELECT id FROM connectors WHERE part_number = ?", (pn,)).fetchone() is not None:
-            raise ValueError(f"Connector Part Number '{pn}' already exists; only admins can update existing connectors.")
-    alts = parse_alt_part_numbers(alt_part_numbers)
-    alts_json = json.dumps(alts)
-    pins_json = json.dumps(pins)
-    cur_rating = max(0.0, float(rated_current_a))
-    has_case_int = 1 if has_case else 0
-    db_blob, mime_val, img_val = _resolve_catalog_image(conn, "connectors", connector_id, image_path, image_blob, image_mime)
-
-    if connector_id is not None:
-        try:
-            cur = conn.execute(
-                """
-                UPDATE connectors
-                SET part_number = ?,
-                    alt_part_numbers_json = ?,
-                    name = ?,
-                    conn_type = ?,
-                    subtype = ?,
-                    pin_count = ?,
-                    pins_json = ?,
-                    rated_current_a = ?,
-                    image_path = ?,
-                    image_blob = ?,
-                    image_mime = ?,
-                    has_case = ?
-                WHERE id = ?
-                """,
-                (pn, alts_json, name, conn_type, subtype, len(pins), pins_json, cur_rating, img_val, db_blob, mime_val, has_case_int, int(connector_id)),
-            )
-        except sqlite3.IntegrityError as exc:
-            raise ValueError(f"Connector Part Number '{pn}' already exists on another record.") from exc
-        if cur.rowcount > 0:
-            return int(connector_id)
-
-    conn.execute(
-        """
-        INSERT INTO connectors (part_number, alt_part_numbers_json, name, conn_type, subtype, pin_count, pins_json, rated_current_a, image_path, image_blob, image_mime, has_case)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(part_number) DO UPDATE SET
-            alt_part_numbers_json = excluded.alt_part_numbers_json,
-            name = excluded.name,
-            conn_type = excluded.conn_type,
-            subtype = excluded.subtype,
-            pin_count = excluded.pin_count,
-            pins_json = excluded.pins_json,
-            rated_current_a = excluded.rated_current_a,
-            image_path = excluded.image_path,
-            image_blob = excluded.image_blob,
-            image_mime = excluded.image_mime,
-            has_case = excluded.has_case
-        """,
-        (pn, alts_json, name, conn_type, subtype, len(pins), pins_json, cur_rating, img_val, db_blob, mime_val, has_case_int),
+    alts_json = json.dumps(parse_alt_part_numbers(alt_part_numbers))
+    return _upsert_catalog_record(
+        conn,
+        table="connectors",
+        entity_singular="Connector",
+        entity_plural="connectors",
+        part_number=part_number,
+        record_id=connector_id,
+        allow_update=allow_update,
+        image_path=image_path,
+        image_blob=image_blob,
+        image_mime=image_mime,
+        columns=(
+            ("alt_part_numbers_json", alts_json),
+            ("name", name),
+            ("conn_type", conn_type),
+            ("subtype", subtype),
+            ("pin_count", len(pins)),
+            ("pins_json", json.dumps(pins)),
+            ("rated_current_a", max(0.0, float(rated_current_a))),
+            ("has_case", 1 if has_case else 0),
+        ),
     )
-    row = conn.execute("SELECT id FROM connectors WHERE part_number = ?", (pn,)).fetchone()
-    return int(row[0])
 
 
 def upsert_wire(
@@ -274,64 +362,128 @@ def upsert_wire(
     has_shield: bool = False,
     allow_update: bool = True,
 ) -> int:
-    pn = part_number.strip()
-    if wire_id is not None and not allow_update:
-        raise ValueError("Only admins can update existing wires.")
-    if wire_id is None and not allow_update:
-        if conn.execute("SELECT id FROM wires WHERE part_number = ?", (pn,)).fetchone() is not None:
-            raise ValueError(f"Wire Part Number '{pn}' already exists; only admins can update existing wires.")
-    alts = parse_alt_part_numbers(alt_part_numbers)
-    alts_json = json.dumps(alts)
-    cols_json = json.dumps(colors)
-    cur_rating = max(0.0, float(rated_current_a))
-    has_shield_int = 1 if has_shield else 0
-    db_blob, mime_val, img_val = _resolve_catalog_image(conn, "wires", wire_id, image_path, image_blob, image_mime)
-
-    if wire_id is not None:
-        try:
-            cur = conn.execute(
-                """
-                UPDATE wires
-                SET part_number = ?,
-                    alt_part_numbers_json = ?,
-                    name = ?,
-                    gauge = ?,
-                    wire_type = ?,
-                    colors_json = ?,
-                    rated_current_a = ?,
-                    image_path = ?,
-                    image_blob = ?,
-                    image_mime = ?,
-                    has_shield = ?
-                WHERE id = ?
-                """,
-                (pn, alts_json, name, gauge, wire_type, cols_json, cur_rating, img_val, db_blob, mime_val, has_shield_int, int(wire_id)),
-            )
-        except sqlite3.IntegrityError as exc:
-            raise ValueError(f"Wire Part Number '{pn}' already exists on another record.") from exc
-        if cur.rowcount > 0:
-            return int(wire_id)
-
-    conn.execute(
-        """
-        INSERT INTO wires (part_number, alt_part_numbers_json, name, gauge, wire_type, colors_json, rated_current_a, image_path, image_blob, image_mime, has_shield)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(part_number) DO UPDATE SET
-            alt_part_numbers_json = excluded.alt_part_numbers_json,
-            name = excluded.name,
-            gauge = excluded.gauge,
-            wire_type = excluded.wire_type,
-            colors_json = excluded.colors_json,
-            rated_current_a = excluded.rated_current_a,
-            image_path = excluded.image_path,
-            image_blob = excluded.image_blob,
-            image_mime = excluded.image_mime,
-            has_shield = excluded.has_shield
-        """,
-        (pn, alts_json, name, gauge, wire_type, cols_json, cur_rating, img_val, db_blob, mime_val, has_shield_int),
+    alts_json = json.dumps(parse_alt_part_numbers(alt_part_numbers))
+    return _upsert_catalog_record(
+        conn,
+        table="wires",
+        entity_singular="Wire",
+        entity_plural="wires",
+        part_number=part_number,
+        record_id=wire_id,
+        allow_update=allow_update,
+        image_path=image_path,
+        image_blob=image_blob,
+        image_mime=image_mime,
+        columns=(
+            ("alt_part_numbers_json", alts_json),
+            ("name", name),
+            ("gauge", gauge),
+            ("wire_type", wire_type),
+            ("colors_json", json.dumps(colors)),
+            ("rated_current_a", max(0.0, float(rated_current_a))),
+            ("has_shield", 1 if has_shield else 0),
+        ),
     )
-    row = conn.execute("SELECT id FROM wires WHERE part_number = ?", (pn,)).fetchone()
-    return int(row[0])
+
+
+def save_connector(
+    db_path: Path,
+    part_number: str,
+    name: str,
+    conn_type: str,
+    subtype: str,
+    pins: list[str],
+    *,
+    alt_part_numbers: list[str] | str | None = None,
+    connector_id: int | None = None,
+    rated_current_a: float = 3.0,
+    image_path: str = "",
+    image_blob: bytes | bytearray | memoryview | None = None,
+    image_mime: str = "",
+    has_case: bool = False,
+    allow_update: bool = True,
+) -> int:
+    """Create or update a connector in a managed transaction."""
+    ensure_catalog_tables(db_path)
+    with catalog_connection(db_path) as conn:
+        return upsert_connector(
+            conn,
+            part_number,
+            name,
+            conn_type,
+            subtype,
+            pins,
+            alt_part_numbers=alt_part_numbers,
+            connector_id=connector_id,
+            rated_current_a=rated_current_a,
+            image_path=image_path,
+            image_blob=image_blob,
+            image_mime=image_mime,
+            has_case=has_case,
+            allow_update=allow_update,
+        )
+
+
+def save_wire(
+    db_path: Path,
+    part_number: str,
+    name: str,
+    gauge: str,
+    wire_type: str,
+    colors: list[str],
+    *,
+    alt_part_numbers: list[str] | str | None = None,
+    wire_id: int | None = None,
+    rated_current_a: float = 3.0,
+    image_path: str = "",
+    image_blob: bytes | bytearray | memoryview | None = None,
+    image_mime: str = "",
+    has_shield: bool = False,
+    allow_update: bool = True,
+) -> int:
+    """Create or update a wire spec in a managed transaction."""
+    ensure_catalog_tables(db_path)
+    with catalog_connection(db_path) as conn:
+        return upsert_wire(
+            conn,
+            part_number,
+            name,
+            gauge,
+            wire_type,
+            colors,
+            alt_part_numbers=alt_part_numbers,
+            wire_id=wire_id,
+            rated_current_a=rated_current_a,
+            image_path=image_path,
+            image_blob=image_blob,
+            image_mime=image_mime,
+            has_shield=has_shield,
+            allow_update=allow_update,
+        )
+
+
+def delete_connector(db_path: Path, connector_id: int) -> None:
+    """Delete a connector if it is not referenced by any harness endpoint."""
+    _delete_catalog_record(
+        db_path,
+        table="connectors",
+        ref_table="harness_endpoints",
+        ref_col="connector_id",
+        record_id=connector_id,
+        in_use_msg="Connector is referenced by one or more harness endpoints.",
+    )
+
+
+def delete_wire(db_path: Path, wire_id: int) -> None:
+    """Delete a wire spec if it is not referenced by any harness cable."""
+    _delete_catalog_record(
+        db_path,
+        table="wires",
+        ref_table="harness_cables",
+        ref_col="wire_id",
+        record_id=wire_id,
+        in_use_msg="Wire spec is referenced by one or more harness cables.",
+    )
 
 
 def load_catalog_maps(
@@ -540,7 +692,6 @@ def upsert_signal_group(
                     "INSERT OR IGNORE INTO signal_group_members (signal_id, group_id) VALUES (?, ?)",
                     (sid, gid),
                 )
-        conn.commit()
     return gid
 
 
@@ -555,7 +706,7 @@ def _validate_signal_current_in_group(
         (int(group_id),),
     ).fetchone()
     if row is None:
-        return
+        raise ValueError(f"Signal group #{group_id} not found.")
     gname, max_a = str(row[0]), float(row[1])
     if cur_val > max_a + 1e-6:
         raise ValueError(
@@ -567,22 +718,10 @@ def _normalize_group_id_list(
     group_id: int | None,
     group_ids: Sequence[int] | None,
 ) -> list[int]:
-    raw: list[int] = []
-    if group_ids is not None:
-        for g in group_ids:
-            try:
-                gi = int(g)
-                if gi > 0 and gi not in raw:
-                    raw.append(gi)
-            except (TypeError, ValueError):
-                continue
-    if group_id is not None:
-        try:
-            gi = int(group_id)
-            if gi > 0 and gi not in raw:
-                raw.insert(0, gi)
-        except (TypeError, ValueError):
-            pass
+    raw = normalize_int_ids(list(group_ids) if group_ids is not None else [], positive_only=True)
+    for gi in normalize_int_ids(group_id, positive_only=True):
+        if gi not in raw:
+            raw.insert(0, gi)
     return raw
 
 
@@ -633,7 +772,6 @@ def add_signal_to_group(
                 "INSERT OR IGNORE INTO signal_group_members (signal_id, group_id) VALUES (?, ?)",
                 (sid, gid),
             )
-        conn.commit()
     return sid
 
 
@@ -694,7 +832,6 @@ def update_signal_definition(
                 "INSERT OR IGNORE INTO signal_group_members (signal_id, group_id) VALUES (?, ?)",
                 (int(signal_id), gid),
             )
-        conn.commit()
 
 
 def delete_signal_definition(db_path: Path, signal_id: int) -> None:
@@ -702,7 +839,6 @@ def delete_signal_definition(db_path: Path, signal_id: int) -> None:
     ensure_catalog_tables(db_path)
     with catalog_connection(db_path) as conn:
         conn.execute("DELETE FROM signal_definitions WHERE id = ?", (int(signal_id),))
-        conn.commit()
 
 
 def delete_signal_group(db_path: Path, group_id: int) -> None:
@@ -713,4 +849,3 @@ def delete_signal_group(db_path: Path, group_id: int) -> None:
         conn.execute(
             "DELETE FROM signal_definitions WHERE id NOT IN (SELECT DISTINCT signal_id FROM signal_group_members)"
         )
-        conn.commit()

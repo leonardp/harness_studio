@@ -15,8 +15,10 @@ from studio.harness import (
     HarnessConnection,
     HarnessEndpoint,
     WireSpec,
+    build_electrical_nets,
     format_resistance_ohm,
     normalize_signal_label,
+    pin_signal_lookup,
     pin_sort_key,
     probe_image_dimensions,
     resolve_image_src,
@@ -131,25 +133,34 @@ def _esc(val: object) -> str:
     return html_lib.escape(str(val or ""), quote=True)
 
 
-def _color_tokens_for_core(
+def _resolve_core_color_tokens(
     core_tok: str,
     wire_spec: WireSpec | None,
-) -> list[str]:
-    """Resolve 1 or 2 IEC color codes for a cable core token (by color name or 1-based index)."""
+) -> tuple[list[str], bool]:
+    """Resolve 1 or 2 IEC color codes for a cable core token and whether it matched a known color."""
     raw = str(core_tok or "").strip().upper()
     if raw in ("SHIELD", "SHLD"):
-        return ["SHIELD"]
+        return ["SHIELD"], True
     parts = [p.strip() for p in raw.replace("-", "/").split("/") if p.strip()]
     if parts and all(p in _WIRE_COLOR_HEX for p in parts):
-        return parts[:2]
+        return parts[:2], True
     if wire_spec is not None and wire_spec.colors and raw.isdigit():
         idx = int(raw) - 1
         if 0 <= idx < len(wire_spec.colors):
             col_entry = str(wire_spec.colors[idx]).strip().upper()
             sub = [p.strip() for p in col_entry.replace("-", "/").split("/") if p.strip()]
             if sub and all(p in _WIRE_COLOR_HEX for p in sub):
-                return sub[:2]
-    return ["BU"]
+                return sub[:2], True
+    return ["BU"], False
+
+
+def _color_tokens_for_core(
+    core_tok: str,
+    wire_spec: WireSpec | None,
+) -> list[str]:
+    """Resolve 1 or 2 IEC color codes for a cable core token (by color name or 1-based index)."""
+    tokens, _known = _resolve_core_color_tokens(core_tok, wire_spec)
+    return tokens
 
 
 def _stroke_for_tokens(tokens: list[str]) -> tuple[str, bool]:
@@ -288,14 +299,8 @@ def _build_diagram_inputs(
     active_conns = [c for c in all_active if not c.is_loop]
 
     labels_by_ep: dict[str, dict[str, str]] = {ep.designator: {} for ep in endpoints}
-    for cn in all_active:
-        sig = normalize_signal_label(cn.signal_name)
-        if not sig:
-            continue
-        if cn.from_endpoint and cn.from_pin:
-            labels_by_ep.setdefault(cn.from_endpoint, {}).setdefault(str(cn.from_pin).strip(), sig)
-        if cn.to_endpoint and cn.to_pin:
-            labels_by_ep.setdefault(cn.to_endpoint, {}).setdefault(str(cn.to_pin).strip(), sig)
+    for (ep_desig, pin_tok), sig in pin_signal_lookup(bundle).items():
+        labels_by_ep.setdefault(ep_desig, {})[pin_tok] = sig
 
     connected_pins_by_ep: dict[str, set[str]] = defaultdict(set)
     for cn in all_active:
@@ -851,6 +856,7 @@ def _render_svg_layers(
     h = bundle.harness
     band_note = f" · {plan.num_bands} folded rows" if plan.num_bands > 1 else ""
     res_count = sum(1 for c in inp.all_active if c.has_resistor)
+    net_count = len(build_electrical_nets(bundle))
     parts: list[str] = [
         f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
         f'viewBox="0 0 {geo.canvas_w} {geo.canvas_h}" '
@@ -864,7 +870,7 @@ def _render_svg_layers(
         f'<text x="18" y="45" font-size="11" fill="#475569">'
         f'Status: {_esc(h.status.value.upper())} · Length: {h.length_m:.2f} m (±{h.tol_m:.2f} m) · '
         f'Connectors: {len(inp.endpoints)} · Cables: {len(inp.cables)} · '
-        f'Nets: {len(inp.active_conns)} · Loops: {len(inp.loops)}'
+        f'Nets: {net_count} · Loops: {len(inp.loops)}'
         + (f' · Resistors: {res_count}' if res_count else '')
         + f'{band_note}</text>',
     ]
@@ -1145,7 +1151,7 @@ def _render_svg_layers(
         for c_i, c_tok in enumerate(inp.cores_by_cab[ckey]):
             ry = y + hh + c_i * geo.core_row_h
             cy = ry + geo.core_row_h // 2
-            tokens = _color_tokens_for_core(c_tok, w_spec)
+            tokens, is_known_color = _resolve_core_color_tokens(c_tok, w_spec)
             primary, needs_outline = _stroke_for_tokens(tokens)
             if c_i > 0:
                 node_layer.append(f'<line x1="{x + 1}" y1="{ry}" x2="{x + w - 1}" y2="{ry}" stroke="#e2e8f0" stroke-width="0.8"/>')
@@ -1160,7 +1166,7 @@ def _render_svg_layers(
                     f'<line x1="{band_x + 2}" y1="{cy}" x2="{band_x + band_w - 2}" y2="{cy}" '
                     f'stroke="{sec_hex}" stroke-width="3" stroke-dasharray="7 5"/>'
                 )
-            col_lbl = "/".join(tokens) if tokens != ["BU"] or str(c_tok).upper() == "BU" else ""
+            col_lbl = "/".join(tokens) if is_known_color else ""
             node_layer.append(f'<text x="{x + 8}" y="{cy + 4}" font-size="10" font-family="monospace" font-weight="700" fill="#0f172a">{_esc(c_tok)}</text>')
             node_layer.append(f'<text x="{x + w - 8}" y="{cy + 4}" text-anchor="end" font-size="9.5" font-family="monospace" fill="#475569">{_esc(col_lbl)}</text>')
             node_layer.append(f'<circle cx="{x}" cy="{cy}" r="3" fill="{primary}" stroke="#475569" stroke-width="0.8"/>')

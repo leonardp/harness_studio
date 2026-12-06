@@ -49,5 +49,5 @@ Procedure:
 ## 4. Sign-Off & Record Keeping
 
 * Populate the form header and sign-off block (`batch_id`, `continuity_meter_id`, `insulation_meter_id`, `tested_by`, `test_date`, `disposition`).
-* Any row marked `FAIL` or `HOLD` must be quarantined and dispositioned by engineering/quality before releasing the harness.
+* Any row marked `FAIL` or `PENDING` must be completed or dispositioned by engineering/quality before releasing the harness.
 * Export or print/save the completed HTML acceptance form as PDF/HTML for traceability.

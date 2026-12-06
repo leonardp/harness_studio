@@ -353,17 +353,23 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
         # Underscores inside signal identifiers (CAN_H, CAN_L) must NOT be turned into <em>
         self.assertIn("CAN_H / CAN_L", rendered)
         self.assertNotIn("<em>H", rendered)
-        self.assertIn("<del>old spec</del>", rendered)
-        self.assertIn('href="https://example.com/spec"', rendered)
-        self.assertIn('type="checkbox" disabled checked', rendered)
-        self.assertIn("<ol><li>Torque backshell</li><li>Apply label</li></ol>", rendered)
+        self.assertIn("<s>old spec</s>", rendered)
+        self.assertIn('href="https://example.com/spec" target="_blank" rel="noopener noreferrer"', rendered)
+        self.assertIn('type="checkbox" class="task-list-item-checkbox" checked disabled', rendered)
+        self.assertIn("<ol>", rendered)
+        self.assertIn("<li>Torque backshell</li>", rendered)
+        self.assertIn("<li>Apply label</li>", rendered)
         self.assertIn("<blockquote>", rendered)
-        self.assertIn("<table><thead><tr><th>Pin</th><th>Note</th></tr></thead><tbody><tr><td>1</td><td>CAN_H</td></tr></tbody></table>", rendered)
-        self.assertIn("<pre><code>pin1 -&gt; pin7</code></pre>", rendered)
-        # XSS safety: raw script tag must stay escaped, and javascript: links must not become <a>
+        self.assertIn("<table>", rendered)
+        self.assertIn("<th>Pin</th>", rendered)
+        self.assertIn("<td>CAN_H</td>", rendered)
+        self.assertIn("<pre><code>pin1 -&gt; pin7\n</code></pre>", rendered)
+        # XSS safety: raw script tag must stay escaped, and unsafe/obfuscated link schemes must not become <a>
         self.assertNotIn("<script>", rendered)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", rendered)
         self.assertNotIn("<a ", render_markdown_html("[bad](javascript:alert(1))"))
+        self.assertNotIn("<a ", render_markdown_html("[bad](&#106;avascript:alert(1))"))
+        self.assertNotIn("<a ", render_markdown_html("[bad](data:text/html,<script>alert(1)</script>)"))
 
         conns_map = {1: ConnectorSpec(id=1, part_number="CONN-2P", name="2-Pin", conn_type="Header", subtype="female", pin_count=2, pins=["1", "2"])}
         wires_map = {1: WireSpec(id=1, part_number="WIRE-2C", name="2-Core", gauge="0.25 mm2", wire_type="Multi-core", colors=["RD", "BK"])}
@@ -385,6 +391,10 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
         self.assertIn("<strong>heat-shrink</strong>", mfg_html)
         self.assertNotIn("**heat-shrink**", mfg_html)
         self.assertNotIn("<script>alert(1)</script>", mfg_html)
+        self.assertIn("Classification", mfg_html)
+        self.assertIn("Nominal Length &amp; Tolerance", mfg_html)
+        self.assertNotIn("Max Rated Current", mfg_html)
+        self.assertNotIn("Endpoints / Cables / Nets / Loops", mfg_html)
 
         atr_html = render_continuity_html_form(bundle, conns_map, wires_map, include_script=False)
         self.assertIn('<div class="md-notes">', atr_html)
@@ -482,6 +492,109 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
         # Appears in both BOM table and Wire & Net Routing Schedule (2 times each)
         self.assertEqual(mfg_html.count("0.500 m (±0.050 m)"), 2)
         self.assertEqual(mfg_html.count("1.250 m (±0.125 m)"), 2)
+
+    def test_atr_pending_default_verdict_and_js_resistance_parser(self) -> None:
+        import json
+        import re
+        import shutil
+        import subprocess
+
+        c1 = ConnectorSpec(id=1, name="2P", conn_type="Header", subtype="female", pin_count=2, pins=["1", "2"])
+        w1 = WireSpec(id=1, name="2x0.25", gauge="0.25 mm2", colors=["BK", "RD"])
+        bundle = HarnessBundle(
+            harness=Harness(id=1, dwg_no="STD-PROD-1080", title="Pending Default Test", rev="A", length_m=0.5),
+            endpoints=[
+                HarnessEndpoint(id=1, harness_id=1, designator="X1", connector_id=1, role=EndpointRole.SOURCE, sort_order=1),
+                HarnessEndpoint(id=2, harness_id=1, designator="X2", connector_id=1, role=EndpointRole.ENDPOINT, sort_order=2),
+            ],
+            cables=[HarnessCable(id=1, harness_id=1, cable_key="W1", wire_id=1, length_m=0.5, sort_order=1)],
+            connections=[
+                HarnessConnection(id=1, harness_id=1, seq=1, signal_name="SIG_OK", from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="1", to_endpoint="X2", to_pin="1"),
+                # Invalid pin "9" triggers validation FAIL
+                HarnessConnection(id=2, harness_id=1, seq=2, signal_name="SIG_BAD", from_endpoint="X1", from_pin="9", cable_key="W1", cable_core="2", to_endpoint="X2", to_pin="2"),
+            ],
+        )
+
+        cont_rows = build_continuity_test_rows(bundle, {1: c1}, {1: w1})
+        self.assertEqual(cont_rows[0]["verdict"], "PENDING")
+        self.assertTrue(cont_rows[1]["verdict"].startswith("FAIL"))
+
+        iso_rows = build_collapsed_isolation_rows(bundle, {1: c1}, {1: w1})
+        self.assertEqual(iso_rows[0]["verdict"], "PENDING")
+        self.assertTrue(iso_rows[1]["verdict"].startswith("FAIL"))
+
+        atr_html = render_continuity_html_form(bundle, {1: c1}, {1: w1})
+        self.assertNotIn("HOLD", atr_html)
+        self.assertIn('<option value="PENDING" selected>PENDING</option>', atr_html)
+        self.assertIn('<option value="FAIL" selected>FAIL</option>', atr_html)
+        self.assertNotIn('<option value="PASS" selected>', atr_html)
+
+        # Verify embedded JS behavior directly when node is available
+        node_bin = shutil.which("node")
+        if node_bin:
+            m_script = re.search(r"<script>(.*?)</script>", atr_html, flags=re.DOTALL)
+            self.assertIsNotNone(m_script)
+            assert m_script is not None
+            js_probe = (
+                m_script.group(1)
+                + r"""
+const res = {
+  m_100: parseDmmResistance('100m', 1),
+  m_ohm: parseDmmResistance('100 mΩ', 1),
+  m_infix: parseDmmResistance('4m7', 1),
+  M_1: parseDmmResistance('1M', 1),
+  M_ohm: parseDmmResistance('1.5 MΩ', 1),
+  M_infix: parseDmmResistance('4M7', 1),
+  k_infix: parseDmmResistance('4k7', 1),
+  bare_k: parseDmmResistance('47.1', 1000),
+  ohm_word: parseDmmResistance('120 ohm', 1000),
+};
+function makeRow(dataset) {
+  const classes = new Set(dataset.defaultVerdict === 'FAIL' ? ['row-fail'] : []);
+  const sel = { value: dataset.defaultVerdict || 'PENDING' };
+  const tr = {
+    dataset,
+    querySelector: () => sel,
+    classList: {
+      toggle: (cls, force) => { if (force) classes.add(cls); else classes.delete(cls); },
+      has: (cls) => classes.has(cls),
+    },
+  };
+  return { tr, sel, classes };
+}
+const r1 = makeRow({ minR: '0', maxR: '0.1', defaultMult: '1', defaultVerdict: 'PENDING' });
+evalRow({ value: '50m', closest: () => r1.tr });
+const afterPass = { v: r1.sel.value, fail: r1.classes.has('row-fail') };
+evalRow({ value: '0.5', closest: () => r1.tr });
+const afterFail = { v: r1.sel.value, fail: r1.classes.has('row-fail') };
+evalRow({ value: '', closest: () => r1.tr });
+const afterClear = { v: r1.sel.value, fail: r1.classes.has('row-fail') };
+
+const i1 = makeRow({ minIso: '50', defaultVerdict: 'PENDING' });
+evalIsoRow({ value: '20', closest: () => i1.tr });
+const isoFail = { v: i1.sel.value, fail: i1.classes.has('row-fail') };
+evalIsoRow({ value: '', closest: () => i1.tr });
+const isoClear = { v: i1.sel.value, fail: i1.classes.has('row-fail') };
+
+console.log(JSON.stringify({ res, afterPass, afterFail, afterClear, isoFail, isoClear }));
+"""
+            )
+            proc = subprocess.run([node_bin, "-e", js_probe], check=True, capture_output=True, text=True)
+            data = json.loads(proc.stdout)
+            self.assertAlmostEqual(data["res"]["m_100"], 0.1, places=6)
+            self.assertAlmostEqual(data["res"]["m_ohm"], 0.1, places=6)
+            self.assertAlmostEqual(data["res"]["m_infix"], 0.0047, places=6)
+            self.assertAlmostEqual(data["res"]["M_1"], 1_000_000.0, places=3)
+            self.assertAlmostEqual(data["res"]["M_ohm"], 1_500_000.0, places=3)
+            self.assertAlmostEqual(data["res"]["M_infix"], 4_700_000.0, places=3)
+            self.assertAlmostEqual(data["res"]["k_infix"], 4700.0, places=3)
+            self.assertAlmostEqual(data["res"]["bare_k"], 47_100.0, places=3)
+            self.assertAlmostEqual(data["res"]["ohm_word"], 120.0, places=3)
+            self.assertEqual(data["afterPass"], {"v": "PASS", "fail": False})
+            self.assertEqual(data["afterFail"], {"v": "FAIL", "fail": True})
+            self.assertEqual(data["afterClear"], {"v": "PENDING", "fail": False})
+            self.assertEqual(data["isoFail"], {"v": "FAIL", "fail": True})
+            self.assertEqual(data["isoClear"], {"v": "PENDING", "fail": False})
 
 
 if __name__ == "__main__":

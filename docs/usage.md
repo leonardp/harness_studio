@@ -16,7 +16,7 @@ python bootstrap.py
 python bootstrap.py --reset
 ```
 
-Pass `--db /path/to/harness_studio.db` (or set `HARNESS_DB_PATH`) to target a custom SQLite database path, and `HARNESS_REPORTS_DIR` (defaults to `./`) to customize where rendered HTML reports are cached.
+Pass `--db /path/to/harness_studio.db` (or set `HARNESS_DB_PATH`) to target a custom SQLite database path. HTML reports and ZIP artifact bundles are rendered on demand in memory with a bounded LRU cache.
 
 ---
 
@@ -38,7 +38,7 @@ python app.py --role admin --port 8083
 python app.py --role admin --port 8080 --reload
 ```
 
-You can also bind a specific network interface with `--host 0.0.0.0` or set the launch role through the `HARNESS_STUDIO_ROLE=viewer|editor|admin` environment variable. Verify server and SQLite WAL readiness via:
+You can also bind a specific network interface with `--host 0.0.0.0`, set the launch role through `HARNESS_STUDIO_ROLE=viewer|editor|admin`, and customize relative external links via `HARNESS_EXTERNAL_LINK_BASE_URL`. Verify server and SQLite WAL readiness via:
 
 ```bash
 curl http://127.0.0.1:8081/healthz
@@ -71,7 +71,7 @@ Tab 5 (`5. Signals`) unifies signal groups and signal labels in one place with t
 
 Clicking a row in Tab 1 selects that drawing without switching tabs; click **Open in Builder** to jump to Tab 2 (`Harness Builder`). All editing in Tab 2 happens strictly in an in-memory **draft copy**—existing drawings in SQLite are never mutated in place. Opening a saved drawing loads a clean draft copy; click **Preview** / **Preview ATR** to inspect your changes, **Export ZIP** to download an unsaved draft bundle, **Revert** to discard unsaved edits, **Save as New Drawing** to create a new drawing number, or **Save as New Revision** to commit your draft edits into the next revision while keeping the original drawing untouched.
 
-In Tab 2, cut length (`Length (m)`) is adjustable independently per wire (`W1`, `W2`, …) and independently of **Overall Length (m)**; **Length Tol (±m)** defaults to **10%** of overall length. Enable **Hide unconnected pins** in Tab 2 to omit unconnected (NC) connector pins from the SVG wiring diagram (connectors with hidden pins show a compact `N/M pins` note in their header; stored per drawing for previews, overviews, ATRs, and ZIP exports). Manufacturing & Assembly Notes support **Markdown** (headings, lists, tables, code blocks, links, task lists) rendered live via the **Markdown Preview** toggle and directly inside Manufacturing Overview and ATR HTML reports. Each harness also includes an optional **Legacy Part / Drawing No** field (displayed and searchable in Tab 1 between `Title` and `Drawing / Rev`, carried across revisions, and shown on SVG diagrams, Manufacturing Overviews, and ATRs) and an optional **Link** field (relative paths resolve against `DEFAULT_EXTERNAL_LINK_BASE_URL` in `studio/harness.py`, full `http(s)://` URLs are used verbatim, and Tab 1 displays it in the **Link** column in place of the per-row artifact ZIP link). All Standard, Custom, and Template drawings use hyphen-separated numbers (`STD-PROD-1000`, `CC-DEV-1000`, `TPL-PROD-0001`) and share a single uppercase alphabetic revision convention: new drawings start at revision `A` (`TYPE-STAGE-NNNN-RA`), and each subsequent revision increments cleanly (`-RB`, `-RC`, …, `-RZ`, `-RAA`).
+In Tab 2, cut length (`Length (m)`) is adjustable independently per wire (`W1`, `W2`, …) and independently of **Overall Length (m)**; **Length Tol (±m)** defaults to **10%** of overall length. Enable **Hide unconnected pins** in Tab 2 to omit unconnected (NC) connector pins from the SVG wiring diagram (connectors with hidden pins show a compact `N/M pins` note in their header; stored per drawing for previews, overviews, ATRs, and ZIP exports). Manufacturing & Assembly Notes support **Markdown** (headings, lists, tables, code blocks, links, task lists) rendered live via the **Markdown Preview** toggle and directly inside Manufacturing Overview and ATR HTML reports. Each harness also includes an optional **Legacy Part / Drawing No** field (displayed and searchable in Tab 1 between `Title` and `Drawing / Rev`, carried across revisions, and shown on SVG diagrams, Manufacturing Overviews, and ATRs) and an optional **Link** field (relative paths resolve against `HARNESS_EXTERNAL_LINK_BASE_URL` / `DEFAULT_EXTERNAL_LINK_BASE_URL` in `studio/harness.py`, full `http(s)://` URLs are used verbatim, and Tab 1 displays it in the **Link** column in place of the per-row artifact ZIP link). All Standard, Custom, and Template drawings use hyphen-separated numbers (`STD-PROD-1000`, `CC-DEV-1000`, `TPL-PROD-0001`) and share a single uppercase alphabetic revision convention: new drawings start at revision `A` (`TYPE-STAGE-NNNN-RA`), and each subsequent revision increments cleanly (`-RB`, `-RC`, …, `-RZ`, `-RAA`).
 
 Each connector in Tab 2 carries a **Role** (`source`, `branch`, or `endpoint`) that sets its BOM category label (`Connector (source|branch|endpoint)`), provides the default origin connector for **Auto-Map 1:1**, **Add Net**, **Add Loop**, and **Batch Wire**, and acts as a topological tie-breaker (left-to-right: `source` → `branch` → `endpoint`) in the SVG layout engine.
 

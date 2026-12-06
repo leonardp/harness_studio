@@ -4,13 +4,15 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import base64
 from enum import Enum
+import os
 from pathlib import Path
 import re
 import sqlite3
 import struct
+import threading
 from urllib.parse import quote
 import xml.etree.ElementTree as ET
-from typing import Iterator, Sequence
+from typing import Any, Iterator, Sequence
 
 
 class EndpointRole(str, Enum):
@@ -217,13 +219,6 @@ def probe_image_dimensions(
                 raw = base64.b64decode(p_str.split(";base64,", 1)[1], validate=False)
             except (ValueError, TypeError):
                 raw = b""
-        elif p_str and not p_str.startswith(("http://", "https://", "db://")):
-            try:
-                p_obj = Path(p_str)
-                if p_obj.is_file():
-                    raw = p_obj.read_bytes()
-            except OSError:
-                raw = b""
     if not raw:
         return None
 
@@ -342,9 +337,16 @@ def format_drawing_rev_label(dwg_no: str | None, rev: str | None) -> str:
     return f"{d}-R{r}"
 
 
+_SLUG_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
 def harness_slug(dwg_no: str, rev: str) -> str:
-    """Return a filesystem-safe '<dwg_no>_<rev>' slug for report and artifact filenames."""
-    return f"{dwg_no}_{rev}".replace(" ", "_")
+    """Return a filesystem- and URL-safe '<dwg_no>_<rev>' slug for report and artifact filenames."""
+    raw = f"{dwg_no}_{rev}"
+    cleaned = _SLUG_UNSAFE_RE.sub("_", raw)
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    return cleaned.strip("._") or "harness"
 
 
 def report_filenames_for_harness(harness_id: int | str, dwg_no: str, rev: str) -> tuple[str, str]:
@@ -413,7 +415,20 @@ def next_revision_label(rev: str | None) -> str:
 
 
 DEFAULT_LENGTH_TOLERANCE_RATIO = 0.10
-DEFAULT_EXTERNAL_LINK_BASE_URL = "https://docs.example.local/"
+HARNESS_EXTERNAL_LINK_BASE_URL_ENV = "HARNESS_EXTERNAL_LINK_BASE_URL"
+_FALLBACK_EXTERNAL_LINK_BASE_URL = "https://docs.example.local/"
+DEFAULT_EXTERNAL_LINK_BASE_URL = (
+    os.environ.get(HARNESS_EXTERNAL_LINK_BASE_URL_ENV, _FALLBACK_EXTERNAL_LINK_BASE_URL).strip()
+    or _FALLBACK_EXTERNAL_LINK_BASE_URL
+)
+
+
+def get_external_link_base_url() -> str:
+    """Return configured external link base URL from HARNESS_EXTERNAL_LINK_BASE_URL or default."""
+    return (
+        os.environ.get(HARNESS_EXTERNAL_LINK_BASE_URL_ENV, DEFAULT_EXTERNAL_LINK_BASE_URL).strip()
+        or DEFAULT_EXTERNAL_LINK_BASE_URL
+    )
 
 
 def default_length_tolerance_m(length_m: float) -> float:
@@ -424,9 +439,9 @@ def default_length_tolerance_m(length_m: float) -> float:
 def resolve_external_link(
     raw_link: str | None,
     *,
-    base_url: str = DEFAULT_EXTERNAL_LINK_BASE_URL,
+    base_url: str | None = None,
 ) -> str:
-    """Resolve an external harness link against DEFAULT_EXTERNAL_LINK_BASE_URL when relative."""
+    """Resolve an external harness link against HARNESS_EXTERNAL_LINK_BASE_URL / DEFAULT_EXTERNAL_LINK_BASE_URL when relative."""
     val = str(raw_link or "").strip()
     if not val:
         return ""
@@ -435,7 +450,8 @@ def resolve_external_link(
         return ""
     if low.startswith(("http://", "https://")):
         return val
-    base = str(base_url or "").strip().rstrip("/")
+    eff_base = get_external_link_base_url() if base_url is None else base_url
+    base = str(eff_base or "").strip().rstrip("/")
     rel = val.lstrip("/")
     return f"{base}/{rel}" if base else rel
 
@@ -861,7 +877,17 @@ def validate_harness_bundle(
                     pin=fp,
                 )
             )
-        elif fp and fp not in allowed_pins_by_desig.get(fe, set()):
+        elif not fp:
+            issues.append(
+                ValidationIssue(
+                    code=ValidationCode.PIN_OUT_OF_RANGE,
+                    severity=ValidationSeverity.ERROR,
+                    message=f"Row #{row.seq}: source endpoint '{fe}' requires a source pin.",
+                    seq=row.seq,
+                    endpoint=fe,
+                )
+            )
+        elif fe in allowed_pins_by_desig and fp not in allowed_pins_by_desig[fe]:
             issues.append(
                 ValidationIssue(
                     code=ValidationCode.PIN_OUT_OF_RANGE,
@@ -1004,6 +1030,28 @@ def normalize_signal_label(signal_text: str) -> str:
     return "/".join(parts)
 
 
+def normalize_int_ids(raw: Any, *, positive_only: bool = True) -> list[int]:
+    """Coerce a scalar or collection of IDs into a deduplicated list of integers preserving order."""
+    if raw is None or raw == "":
+        return []
+    items = raw if isinstance(raw, (list, tuple, set)) else [raw]
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in items:
+        if isinstance(item, bool):
+            continue
+        try:
+            val = int(item)
+        except (TypeError, ValueError):
+            continue
+        if positive_only and val <= 0:
+            continue
+        if val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
 def configure_sqlite_connection(conn: sqlite3.Connection) -> None:
     """Apply production SQLite PRAGMAs (WAL, NORMAL sync, foreign keys, 5s busy timeout)."""
     conn.execute("PRAGMA journal_mode = WAL;")
@@ -1012,31 +1060,96 @@ def configure_sqlite_connection(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA busy_timeout = 5000;")
 
 
+@contextmanager
+def sqlite_transaction(
+    db_path: str | Path,
+    *,
+    immediate: bool = False,
+    row_factory: Any = None,
+) -> Iterator[sqlite3.Connection]:
+    """Open a configured SQLite connection in a managed transaction with clean commit/rollback/close."""
+    conn = sqlite3.connect(
+        str(db_path),
+        timeout=10.0,
+        isolation_level=None if immediate else "",
+    )
+    if row_factory is not None:
+        conn.row_factory = row_factory
+    configure_sqlite_connection(conn)
+    try:
+        if immediate:
+            conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+_HARNESS_SCHEMA_LOCK = threading.Lock()
+_INITIALIZED_HARNESS_SCHEMAS: set[tuple[str, int, int, int]] = set()
+
+
+def sqlite_schema_cache_key(db_path: str | Path) -> tuple[str, int, int, int] | None:
+    """Return a (resolved_path, dev, ino, schema_cookie) key for initialized on-disk SQLite files, or None."""
+    raw = str(db_path or "").strip()
+    if not raw or raw == ":memory:" or raw.startswith("file:"):
+        return None
+    try:
+        resolved = Path(raw).expanduser().resolve()
+        st = os.stat(resolved)
+        if st.st_size < 100:
+            return None
+        with open(resolved, "rb") as fh:
+            hdr = fh.read(44)
+    except OSError:
+        return None
+    if len(hdr) < 44 or not hdr.startswith(b"SQLite format 3\x00"):
+        return None
+    schema_cookie = struct.unpack(">I", hdr[40:44])[0]
+    if schema_cookie <= 0:
+        return None
+    return (str(resolved), int(st.st_dev), int(st.st_ino), int(schema_cookie))
+
+
+def clear_harness_schema_cache() -> None:
+    """Reset the in-process HarnessRepository DDL initialization cache."""
+    with _HARNESS_SCHEMA_LOCK:
+        _INITIALIZED_HARNESS_SCHEMAS.clear()
+
+
 class HarnessRepository:
     """SQLite repository treating relational harness/pin rows as the single source of truth."""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = str(db_path)
+        self._ensure_schema()
+
+    def _ensure_schema(self) -> None:
+        key = sqlite_schema_cache_key(self.db_path)
+        if key is not None:
+            with _HARNESS_SCHEMA_LOCK:
+                if key in _INITIALIZED_HARNESS_SCHEMAS:
+                    return
         with self.transaction() as conn:
             conn.executescript(SCHEMA_SQL)
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        post_key = sqlite_schema_cache_key(self.db_path)
+        if post_key is not None:
+            with _HARNESS_SCHEMA_LOCK:
+                _INITIALIZED_HARNESS_SCHEMAS.add(post_key)
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path, timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        configure_sqlite_connection(conn)
-        try:
+    def transaction(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        with sqlite_transaction(self.db_path, immediate=immediate, row_factory=sqlite3.Row) as conn:
             yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
 
-    def _collect_drawing_numbers(self, *, templates_only: bool) -> list[int]:
-        with self.transaction() as conn:
-            rows = conn.execute("SELECT dwg_no, cat_l1 FROM harnesses").fetchall()
+    @staticmethod
+    def _collect_drawing_numbers_conn(conn: sqlite3.Connection, *, templates_only: bool) -> list[int]:
+        rows = conn.execute("SELECT dwg_no, cat_l1 FROM harnesses").fetchall()
         nums: list[int] = []
         for r in rows:
             dwg = str(r["dwg_no"] or "").strip()
@@ -1047,6 +1160,33 @@ class HarnessRepository:
             if parsed is not None:
                 nums.append(parsed[0])
         return nums
+
+    def _collect_drawing_numbers(self, *, templates_only: bool) -> list[int]:
+        with self.transaction() as conn:
+            return self._collect_drawing_numbers_conn(conn, templates_only=templates_only)
+
+    @classmethod
+    def _next_drawing_number_for_type_conn(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        cat_l1: str | HarnessType = HarnessType.STANDARD,
+        cat_l2: str | HarnessStage = HarnessStage.PRODUCTION,
+        width: int = 4,
+    ) -> str:
+        norm_t = HarnessType.parse(cat_l1)
+        norm_s = HarnessStage.parse(cat_l2)
+        if norm_t == HarnessType.TEMPLATE:
+            used_nums = {
+                n for n in cls._collect_drawing_numbers_conn(conn, templates_only=True) if 1 <= n < 1000
+            }
+            for candidate in range(1, 1000):
+                if candidate not in used_nums:
+                    return format_type_stage_drawing_number(norm_t, norm_s, candidate, width=width)
+            raise ValueError("Exhausted template drawing numbers (< 1000)")
+        nums = cls._collect_drawing_numbers_conn(conn, templates_only=False)
+        next_n = max(max(nums, default=999), 999) + 1
+        return format_type_stage_drawing_number(norm_t, norm_s, next_n, width=width)
 
     def next_drawing_number(
         self,
@@ -1149,17 +1289,27 @@ class HarnessRepository:
             harness.id = harness_id
             return harness_id
 
-    def next_revision_for_base(self, base_dwg: str, fallback_rev: str = "A") -> str:
-        """Compute the next alphabetic revision label strictly above all existing rows sharing base_dwg."""
+    @staticmethod
+    def _next_revision_for_base_conn(
+        conn: sqlite3.Connection,
+        base_dwg: str,
+        fallback_rev: str | None = "A",
+    ) -> str:
         clean_base = canonical_drawing_base(base_dwg)
-        highest_rev = normalize_alpha_revision(fallback_rev, default="A")
-        with self.transaction() as conn:
-            for r_row in conn.execute("SELECT dwg_no, rev FROM harnesses").fetchall():
-                if canonical_drawing_base(r_row["dwg_no"]) == clean_base:
-                    cand_r = normalize_alpha_revision(r_row["rev"], default="")
-                    if cand_r and (len(cand_r), cand_r) > (len(highest_rev), highest_rev):
-                        highest_rev = cand_r
+        highest_rev = normalize_alpha_revision(fallback_rev, default="") if fallback_rev is not None else ""
+        for r_row in conn.execute("SELECT dwg_no, rev FROM harnesses").fetchall():
+            if canonical_drawing_base(r_row["dwg_no"]) == clean_base:
+                cand_r = normalize_alpha_revision(r_row["rev"], default="")
+                if cand_r and (len(cand_r), cand_r) > (len(highest_rev), highest_rev):
+                    highest_rev = cand_r
+        if not highest_rev:
+            return "A"
         return next_revision_label(highest_rev)
+
+    def next_revision_for_base(self, base_dwg: str, fallback_rev: str | None = "A") -> str:
+        """Compute the next alphabetic revision label strictly above all existing rows sharing base_dwg."""
+        with self.transaction() as conn:
+            return self._next_revision_for_base_conn(conn, base_dwg, fallback_rev=fallback_rev)
 
     @staticmethod
     def _row_to_harness(r: sqlite3.Row, *, image_count: int | None = None) -> Harness:
@@ -1302,6 +1452,56 @@ class HarnessRepository:
             conn.execute("UPDATE harnesses SET updated_at = datetime('now') WHERE id = ?", (hid,))
         return cleaned
 
+    def append_harness_images(
+        self,
+        harness_id: int,
+        new_images: Sequence[HarnessImage],
+    ) -> list[HarnessImage]:
+        """Atomically append new images after existing DB images without overwriting concurrent uploads."""
+        hid = int(harness_id)
+        to_add = [img for img in new_images if img.image_blob]
+        with self.transaction(immediate=True) as conn:
+            max_ord_row = conn.execute(
+                "SELECT COALESCE(MAX(sort_order), 0) AS m FROM harness_images WHERE harness_id = ?",
+                (hid,),
+            ).fetchone()
+            next_ord = int(max_ord_row["m"] or 0) + 1
+            for img in to_add:
+                conn.execute(
+                    """
+                    INSERT INTO harness_images (harness_id, image_path, image_mime, image_blob, caption, sort_order)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        hid,
+                        str(img.image_path or "").strip(),
+                        str(img.image_mime or "").strip(),
+                        bytes(img.image_blob),
+                        str(img.caption or "").strip(),
+                        next_ord,
+                    ),
+                )
+                next_ord += 1
+            if to_add:
+                conn.execute("UPDATE harnesses SET updated_at = datetime('now') WHERE id = ?", (hid,))
+            rows = conn.execute(
+                "SELECT * FROM harness_images WHERE harness_id = ? ORDER BY sort_order ASC, id ASC",
+                (hid,),
+            ).fetchall()
+        return [
+            HarnessImage(
+                id=int(r["id"]),
+                harness_id=int(r["harness_id"]),
+                image_blob=bytes(r["image_blob"]),
+                image_mime=str(r["image_mime"] or ""),
+                image_path=str(r["image_path"] or ""),
+                caption=str(r["caption"] or ""),
+                sort_order=int(r["sort_order"] or 0),
+            )
+            for r in rows
+            if r["image_blob"]
+        ]
+
     def update_harness_status(self, harness_id: int, status: HarnessStatus | str) -> HarnessStatus | None:
         """Update the lifecycle status of a saved harness in place."""
         new_status = status if isinstance(status, HarnessStatus) else HarnessStatus(str(status).strip().lower())
@@ -1435,9 +1635,180 @@ class HarnessRepository:
         ]
 
 
+    def create_bundle(
+        self,
+        harness: Harness,
+        endpoints: Sequence[HarnessEndpoint],
+        cables: Sequence[HarnessCable],
+        connections: Sequence[HarnessConnection],
+        *,
+        copy_images_from_id: int | None = None,
+        images: Sequence[HarnessImage] = (),
+        allocate_new_dwg: bool = False,
+        revision_base_dwg: str | None = None,
+        revision_fallback_rev: str | None = None,
+    ) -> tuple[int, str, str]:
+        """Atomically persist a brand-new harness bundle in one IMMEDIATE transaction.
+
+        Never overwrites an existing drawing (strict INSERT). When `allocate_new_dwg=True`
+        or `revision_base_dwg` is set, drawing/revision numbering is allocated inside the
+        same write lock to eliminate concurrent TOCTOU collisions.
+        """
+        status_val = normalize_harness_status(harness.status).value
+        cat_l1_val = HarnessType.parse(harness.cat_l1).value
+        cat_l2_val = HarnessStage.parse(harness.cat_l2).value
+        legacy_val = str(harness.legacy_pn or "").strip()
+        ext_link_val = str(harness.external_link or "").strip()
+        hide_nc_int = 1 if harness.hide_unconnected_pins else 0
+
+        with self.transaction(immediate=True) as conn:
+            if revision_base_dwg is not None:
+                clean_base = strip_revision_suffix(revision_base_dwg)
+                rev_val = self._next_revision_for_base_conn(
+                    conn, clean_base, fallback_rev=revision_fallback_rev
+                )
+                dwg_val = f"{clean_base}-R{rev_val}"
+            elif allocate_new_dwg:
+                dwg_val = self._next_drawing_number_for_type_conn(
+                    conn, cat_l1=cat_l1_val, cat_l2=cat_l2_val
+                )
+                rev_val = normalize_alpha_revision(harness.rev, default="A")
+            else:
+                dwg_val = str(harness.dwg_no or "").strip()
+                rev_val = str(harness.rev or "A").strip() or "A"
+
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO harnesses (
+                        dwg_no, title, rev, status, legacy_pn, external_link, cat_l1, cat_l2,
+                        length_m, tol_m, notes, hide_unconnected_pins
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        dwg_val,
+                        harness.title,
+                        rev_val,
+                        status_val,
+                        legacy_val,
+                        ext_link_val,
+                        cat_l1_val,
+                        cat_l2_val,
+                        harness.length_m,
+                        harness.tol_m,
+                        harness.notes,
+                        hide_nc_int,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f"Drawing '{dwg_val}' already exists.") from exc
+            new_hid = int(cur.lastrowid)
+
+            imgs_to_insert: list[tuple[str, str, bytes, str, int]] = []
+            if copy_images_from_id is not None:
+                src_img_rows = conn.execute(
+                    """
+                    SELECT image_path, image_mime, image_blob, caption
+                    FROM harness_images
+                    WHERE harness_id = ?
+                    ORDER BY sort_order ASC, id ASC
+                    """,
+                    (int(copy_images_from_id),),
+                ).fetchall()
+                for idx_i, r in enumerate(src_img_rows, start=1):
+                    if r["image_blob"]:
+                        imgs_to_insert.append(
+                            (
+                                str(r["image_path"] or ""),
+                                str(r["image_mime"] or ""),
+                                bytes(r["image_blob"]),
+                                str(r["caption"] or ""),
+                                idx_i,
+                            )
+                        )
+            else:
+                for idx_i, img in enumerate(images, start=1):
+                    if img.image_blob:
+                        imgs_to_insert.append(
+                            (
+                                str(img.image_path or "").strip(),
+                                str(img.image_mime or "").strip(),
+                                bytes(img.image_blob),
+                                str(img.caption or "").strip(),
+                                idx_i,
+                            )
+                        )
+            for img_p, img_m, img_b, cap, s_ord in imgs_to_insert:
+                conn.execute(
+                    """
+                    INSERT INTO harness_images (harness_id, image_path, image_mime, image_blob, caption, sort_order)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (new_hid, img_p, img_m, img_b, cap, s_ord),
+                )
+
+            for idx, ep in enumerate(endpoints, start=1):
+                role_val = ep.role.value if isinstance(ep.role, EndpointRole) else str(ep.role)
+                conn.execute(
+                    """
+                    INSERT INTO harness_endpoints (harness_id, designator, connector_id, role, sort_order)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (new_hid, ep.designator or f"X{idx}", int(ep.connector_id), role_val, int(ep.sort_order or idx)),
+                )
+
+            for idx, cab in enumerate(cables, start=1):
+                conn.execute(
+                    """
+                    INSERT INTO harness_cables (harness_id, cable_key, wire_id, length_m, sort_order)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_hid,
+                        cab.cable_key or f"W{idx}",
+                        int(cab.wire_id),
+                        float(cab.length_m if cab.length_m is not None else harness.length_m),
+                        int(cab.sort_order or idx),
+                    ),
+                )
+
+            for idx, r in enumerate(sorted(connections, key=lambda c: (c.seq, c.id or 0)), start=1):
+                conn.execute(
+                    """
+                    INSERT INTO harness_connections (
+                        harness_id, seq, signal_name, from_endpoint, from_pin,
+                        cable_key, cable_core, to_endpoint, to_pin,
+                        resistor_ohm, resistor_tol_pct, resistor_power_w, resistor_pn
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_hid,
+                        idx,
+                        r.signal_name,
+                        r.from_endpoint,
+                        str(r.from_pin),
+                        r.cable_key,
+                        str(r.cable_core),
+                        r.to_endpoint,
+                        str(r.to_pin),
+                        r.resistor_ohm,
+                        r.resistor_tol_pct,
+                        r.resistor_power_w,
+                        str(r.resistor_pn or "").strip(),
+                    ),
+                )
+
+        harness.id = new_hid
+        harness.dwg_no = dwg_val
+        harness.rev = rev_val
+        return new_hid, dwg_val, rev_val
+
     def load_bundle(self, harness_id: int) -> HarnessBundle | None:
+        hid = int(harness_id)
         with self.transaction() as conn:
-            h_row = conn.execute("SELECT * FROM harnesses WHERE id = ?", (harness_id,)).fetchone()
+            h_row = conn.execute("SELECT * FROM harnesses WHERE id = ?", (hid,)).fetchone()
             if h_row is None:
                 return None
 
@@ -1445,7 +1816,7 @@ class HarnessRepository:
 
             ep_rows = conn.execute(
                 "SELECT * FROM harness_endpoints WHERE harness_id = ? ORDER BY sort_order ASC, id ASC",
-                (harness_id,),
+                (hid,),
             ).fetchall()
             endpoints = [
                 HarnessEndpoint(
@@ -1461,7 +1832,7 @@ class HarnessRepository:
 
             cab_rows = conn.execute(
                 "SELECT * FROM harness_cables WHERE harness_id = ? ORDER BY sort_order ASC, id ASC",
-                (harness_id,),
+                (hid,),
             ).fetchall()
             cables = [
                 HarnessCable(
@@ -1475,8 +1846,55 @@ class HarnessRepository:
                 for cr in cab_rows
             ]
 
-        connections = self.list_connections(harness_id)
-        images = self.list_harness_images(harness_id)
+            conn_rows = conn.execute(
+                """
+                SELECT id, harness_id, seq, signal_name, from_endpoint, from_pin,
+                       cable_key, cable_core, to_endpoint, to_pin,
+                       resistor_ohm, resistor_tol_pct, resistor_power_w, resistor_pn
+                FROM harness_connections
+                WHERE harness_id = ?
+                ORDER BY seq ASC, id ASC
+                """,
+                (hid,),
+            ).fetchall()
+            connections = [
+                HarnessConnection(
+                    id=int(r["id"]),
+                    harness_id=int(r["harness_id"]),
+                    seq=int(r["seq"]),
+                    signal_name=str(r["signal_name"] or ""),
+                    from_endpoint=str(r["from_endpoint"]),
+                    from_pin=str(r["from_pin"]),
+                    cable_key=str(r["cable_key"]),
+                    cable_core=str(r["cable_core"]),
+                    to_endpoint=str(r["to_endpoint"] or ""),
+                    to_pin=str(r["to_pin"] or ""),
+                    resistor_ohm=float(r["resistor_ohm"]) if r["resistor_ohm"] is not None else None,
+                    resistor_tol_pct=float(r["resistor_tol_pct"]) if r["resistor_tol_pct"] is not None else None,
+                    resistor_power_w=float(r["resistor_power_w"]) if r["resistor_power_w"] is not None else None,
+                    resistor_pn=str(r["resistor_pn"] or ""),
+                )
+                for r in conn_rows
+            ]
+
+            img_rows = conn.execute(
+                "SELECT * FROM harness_images WHERE harness_id = ? ORDER BY sort_order ASC, id ASC",
+                (hid,),
+            ).fetchall()
+            images = [
+                HarnessImage(
+                    id=int(r["id"]),
+                    harness_id=int(r["harness_id"]),
+                    image_blob=bytes(r["image_blob"]),
+                    image_mime=str(r["image_mime"] or ""),
+                    image_path=str(r["image_path"] or ""),
+                    caption=str(r["caption"] or ""),
+                    sort_order=int(r["sort_order"] or 0),
+                )
+                for r in img_rows
+                if r["image_blob"]
+            ]
+
         harness.image_count = len(images)
         return HarnessBundle(
             harness=harness,

@@ -16,6 +16,7 @@ from studio.harness import (
     filter_newest_revisions,
     format_drawing_rev_label,
     is_viewer_visible_harness,
+    normalize_int_ids,
     primary_image_url_for_harness,
     report_urls_for_harness,
     resolve_external_link,
@@ -161,7 +162,7 @@ class HarnessesTab:
                                 }
                             )
                             try:
-                                ui.run_javascript(f"navigator.clipboard && navigator.clipboard.writeText({payload!r});")
+                                ui.run_javascript(f"navigator.clipboard && navigator.clipboard.writeText({json.dumps(payload)});")
                             except (AttributeError, RuntimeError, TypeError):
                                 pass
                             ui.notify("Copied search API JSON payload.", type="info")
@@ -444,7 +445,7 @@ class HarnessesTab:
                 "body-cell-html_url",
                 r"""
                 <q-td :props="props">
-                    <a :href="props.row.html_url" target="_blank" class="text-blue-700 underline font-medium">
+                    <a :href="props.row.html_url" target="_blank" rel="noopener noreferrer" class="text-blue-700 underline font-medium" @click.stop>
                         Open ATR
                     </a>
                 </q-td>
@@ -454,7 +455,7 @@ class HarnessesTab:
                 "body-cell-mfg_url",
                 r"""
                 <q-td :props="props">
-                    <a :href="props.row.mfg_url" target="_blank" class="text-blue-700 underline font-medium">
+                    <a :href="props.row.mfg_url" target="_blank" rel="noopener noreferrer" class="text-blue-700 underline font-medium" @click.stop>
                         Open Overview
                     </a>
                 </q-td>
@@ -522,17 +523,7 @@ class HarnessesTab:
         self.refresh()
 
     def _selected_connector_ids(self) -> set[int]:
-        raw = self.f_conn_sel.value
-        if raw is None or raw == "":
-            return set()
-        items = raw if isinstance(raw, (list, tuple, set)) else [raw]
-        out: set[int] = set()
-        for item in items:
-            try:
-                out.add(int(item))
-            except (TypeError, ValueError):
-                continue
-        return out
+        return set(normalize_int_ids(self.f_conn_sel.value, positive_only=False))
 
     def refresh(self) -> None:
         if self._syncing_filters:
@@ -649,8 +640,7 @@ class HarnessesTab:
 
         self.table.rows = rows
         if not self.state.caps.is_viewer:
-            valid_ids = {r["id"] for r in rows}
-            if rows and self.state.harness_id not in valid_ids:
+            if rows and self.state.harness_id is None:
                 self.state.harness_id = rows[0]["id"]
             active_row = next((r for r in rows if r["id"] == self.state.harness_id), None)
             self.table.selected = [active_row] if active_row else []
@@ -848,20 +838,21 @@ class HarnessesTab:
                         for idx, item in enumerate(staged_imgs, start=1)
                         if item.get("blob")
                     ]
+                    saved_imgs = self.repo.replace_harness_images(hid, to_save)
                 else:
-                    # Editor add-only: always preserve existing DB images intact and only append new uploads
-                    to_save = list(existing_db_imgs) + [
+                    # Editor add-only: atomically append new uploads after current DB images
+                    new_uploads = [
                         _item_to_image(item)
                         for item in staged_imgs
                         if not item.get("is_existing") and item.get("blob")
                     ]
-                self.repo.replace_harness_images(hid, to_save)
-                logger.info("harness.images.updated id=%s dwg=%s count=%d", hid, format_drawing_rev_label(h.dwg_no, h.rev), len(to_save))
+                    saved_imgs = self.repo.append_harness_images(hid, new_uploads)
+                logger.info("harness.images.updated id=%s dwg=%s count=%d", hid, format_drawing_rev_label(h.dwg_no, h.rev), len(saved_imgs))
                 clear_report_cache()
                 att_dlg.close()
                 self._on_after_mutation(False)
-                if to_save:
-                    ui.notify(f"Saved {len(to_save)} picture(s) on {format_drawing_rev_label(h.dwg_no, h.rev)}.", type="positive")
+                if saved_imgs:
+                    ui.notify(f"Saved {len(saved_imgs)} picture(s) on {format_drawing_rev_label(h.dwg_no, h.rev)}.", type="positive")
                 else:
                     ui.notify(f"Removed all pictures from {format_drawing_rev_label(h.dwg_no, h.rev)}.", type="info")
 
@@ -906,6 +897,8 @@ class HarnessesTab:
             ui.notify("Drawing not found.", type="warning")
             return False
         label = format_drawing_rev_label(b.harness.dwg_no, b.harness.rev)
+        if self.state.draft_harness is not None and self.state.draft_harness.source_harness_id == hid:
+            self.state.draft_harness.bundle.harness.status = updated
         logger.info("harness.status.updated id=%s dwg=%s status=%s", hid, label, updated.value)
         clear_report_cache()
         self._on_after_mutation(False)
@@ -969,9 +962,14 @@ class HarnessesTab:
             return False
         logger.info("harness.deleted id=%s dwg=%s", hid, label)
         clear_report_cache()
-        if self.state.harness_id == hid:
+        draft_matches = (
+            self.state.draft_harness is not None
+            and self.state.draft_harness.source_harness_id == hid
+        )
+        if self.state.harness_id == hid or draft_matches:
             remaining = self.repo.list_harnesses()
-            self.state.harness_id = remaining[0].id if remaining else None
+            if self.state.harness_id == hid:
+                self.state.harness_id = remaining[0].id if remaining else None
             self.state.draft_harness = None
         self._on_after_mutation(True)
         msg = f"Deleted drawing {label}"

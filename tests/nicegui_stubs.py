@@ -19,6 +19,7 @@ class DummyElem:
         self.selected: list = []
         self.rows: list = []
         self._change_cbs: list = []
+        self._events: dict = {}
         self._on_click = on_click
         self._children: list[DummyElem] = []
         self.deleted = False
@@ -55,8 +56,20 @@ class DummyElem:
     def tooltip(self, *_a, **_kw):
         return self
 
-    def on(self, *_a, **_kw):
+    def on(self, event_name=None, handler=None, *_a, **_kw):
+        if event_name is not None and callable(handler):
+            self._events[str(event_name)] = handler
         return self
+
+    def emit(self, event_name: str, event=None) -> None:
+        """Dispatch a previously registered NiceGUI/Quasar event callback."""
+        self._check_not_deleted()
+        cb = self._events.get(str(event_name))
+        if cb is not None:
+            if event is None:
+                cb()
+            else:
+                cb(event)
 
     def add_slot(self, *_a, **_kw):
         return self

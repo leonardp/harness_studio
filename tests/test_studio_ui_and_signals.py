@@ -146,44 +146,19 @@ class TestMainPageAndSignalGroups(unittest.TestCase):
     def test_create_edit_and_copy_connector_and_wire_in_ui(self) -> None:
         import app as app_mod
 
-        created_inputs: list[_DummyElem] = []
-        created_numbers: list[_DummyElem] = []
-        orig_input = app_mod.ui.input
-        orig_number = app_mod.ui.number
-
-        def _track_input(*a, **kw):
-            el = orig_input(*a, **kw)
-            created_inputs.append(el)
-            return el
-
-        def _track_number(*a, **kw):
-            el = orig_number(*a, **kw)
-            created_numbers.append(el)
-            return el
-
-        with (
-            mock.patch.object(app_mod, "DEFAULT_DB_PATH", self.db_path),
-            mock.patch.object(app_mod.ui, "input", side_effect=_track_input),
-            mock.patch.object(app_mod.ui, "number", side_effect=_track_number),
-        ):
+        with mock.patch.object(app_mod, "DEFAULT_DB_PATH", self.db_path):
             ctrl = app_mod.main_page()
-            conn_pn = next(e for e in created_inputs if getattr(e, "placeholder", None) == "e.g. CONN-DE9-M")
-            conn_alt = next(e for e in created_inputs if "AMP-1734248-1" in str(getattr(e, "placeholder", "")))
-            conn_name = next(e for e in created_inputs if getattr(e, "placeholder", None) == "e.g. D-Sub DE-9 Male")
-            conn_pins_cnt = next(e for e in created_numbers if e.value == 4)
-            conn_cur_a = next(e for e in created_numbers if getattr(e, "label", "") == "Rated Current (A)")
-
-            wire_pn = next(e for e in created_inputs if getattr(e, "placeholder", None) == "e.g. WIRE-4C-0.25")
-            wire_alt = next(e for e in created_inputs if "LAPP-0026101" in str(getattr(e, "placeholder", "")))
-            wire_name = next(e for e in created_inputs if getattr(e, "placeholder", None) == "e.g. 4-Core Sensor Cable")
+            assert ctrl.admin_tabs is not None
+            cat_view = ctrl.admin_tabs.catalog_view
+            assert cat_view is not None
 
             # 1. Create new connector
             ctrl.admin_tabs.start_new_connector()
-            conn_pn.value = "CONN-NEW-99"
-            conn_alt.value = "ALT-99A, ALT-99B"
-            conn_name.value = "New 6-Pin Plug"
-            conn_pins_cnt.value = "6"
-            conn_cur_a.value = "7.5"
+            cat_view.comp_conn_pn.value = "CONN-NEW-99"
+            cat_view.comp_conn_alt_pn.value = "ALT-99A, ALT-99B"
+            cat_view.comp_conn_name.value = "New 6-Pin Plug"
+            cat_view.comp_conn_pins_cnt.value = "6"
+            cat_view.comp_conn_cur_a.value = "7.5"
             ctrl.admin_tabs.save_connector(as_new=False)
 
             conns_map, _ = load_catalog_maps(self.db_path)
@@ -193,13 +168,13 @@ class TestMainPageAndSignalGroups(unittest.TestCase):
             self.assertEqual(created_c.alt_part_numbers, ["ALT-99A", "ALT-99B"])
 
             # 2. Edit existing connector in place
-            conn_name.value = "Updated 6-Pin Plug"
+            cat_view.comp_conn_name.value = "Updated 6-Pin Plug"
             ctrl.admin_tabs.save_connector(as_new=False)
             conns_map, _ = load_catalog_maps(self.db_path)
             self.assertEqual(conns_map[created_c.id].name, "Updated 6-Pin Plug")
 
             # 3. Save as new copy
-            conn_pn.value = "CONN-NEW-100"
+            cat_view.comp_conn_pn.value = "CONN-NEW-100"
             ctrl.admin_tabs.save_connector(as_new=True)
             conns_map, _ = load_catalog_maps(self.db_path)
             self.assertIn("CONN-NEW-99", {c.part_number for c in conns_map.values()})
@@ -207,16 +182,16 @@ class TestMainPageAndSignalGroups(unittest.TestCase):
 
             # 4. Create & edit wire spec
             ctrl.admin_tabs.start_new_wire()
-            wire_pn.value = "WIRE-NEW-55"
-            wire_alt.value = "W-ALT-55"
-            wire_name.value = "New Shielded Quad"
+            cat_view.comp_wire_pn.value = "WIRE-NEW-55"
+            cat_view.comp_wire_alt_pn.value = "W-ALT-55"
+            cat_view.comp_wire_name.value = "New Shielded Quad"
             ctrl.admin_tabs.save_wire(as_new=False)
 
             _, wires_map = load_catalog_maps(self.db_path)
             created_w = next(w for w in wires_map.values() if w.part_number == "WIRE-NEW-55")
             self.assertEqual(created_w.alt_part_numbers, ["W-ALT-55"])
 
-            wire_name.value = "Updated Shielded Quad"
+            cat_view.comp_wire_name.value = "Updated Shielded Quad"
             ctrl.admin_tabs.save_wire(as_new=False)
             _, wires_map = load_catalog_maps(self.db_path)
             self.assertEqual(wires_map[created_w.id].name, "Updated Shielded Quad")
@@ -352,111 +327,70 @@ class TestMainPageAndSignalGroups(unittest.TestCase):
             db_file = Path(tmp) / "signals_nav.db"
             bootstrap_all(db_file)
 
-            ui_mod = sys.modules["nicegui"].ui
-            created_tables = []
-            created_inputs = []
-            created_selects = []
-            orig_table = ui_mod.table
-            orig_input = ui_mod.input
-            orig_select = ui_mod.select
-
-            def _cap_table(*a, **kw):
-                el = orig_table(*a, **kw)
-                el._events = {}
-                orig_on = el.on
-
-                def _rec_on(ev_name, handler, *_oa, **_okw):
-                    el._events[ev_name] = handler
-                    return orig_on(ev_name, handler, *_oa, **_okw)
-
-                el.on = _rec_on
-                created_tables.append(el)
-                return el
-
-            def _cap_input(*a, **kw):
-                el = orig_input(*a, **kw)
-                created_inputs.append(el)
-                return el
-
-            def _cap_select(*a, **kw):
-                el = orig_select(*a, **kw)
-                created_selects.append(el)
-                return el
-
             import app as app_mod
 
-            ui_mod.table = _cap_table
-            ui_mod.input = _cap_input
-            ui_mod.select = _cap_select
-            try:
-                with mock.patch.object(app_mod, "DEFAULT_DB_PATH", db_file):
-                    ctrl = app_mod.main_page()
+            with mock.patch.object(app_mod, "DEFAULT_DB_PATH", db_file):
+                ctrl = app_mod.main_page()
+                assert ctrl.admin_tabs is not None
+                sig_view = ctrl.admin_tabs.signals_view
+                assert sig_view is not None
 
-                    # Locate unified Tab 5 Signal Groups table & Signals table
-                    grp_tbl = next(t for t in created_tables if any(c["name"] == "signal_count" for c in t.columns))
-                    sig_tbl = next(t for t in created_tables if any(c["name"] == "signal_name" for c in t.columns))
+                grp_tbl = sig_view.grp_table
+                sig_tbl = sig_view.sig_table
 
-                    self.assertEqual(len(grp_tbl.rows), 6)
-                    total_sigs = len(sig_tbl.rows)
-                    self.assertEqual(total_sigs, 18)
+                self.assertEqual(len(grp_tbl.rows), 6)
+                total_sigs = len(sig_tbl.rows)
+                self.assertEqual(total_sigs, 18)
 
-                    # Click a group row -> loads into Group editor
-                    picked_grp = grp_tbl.rows[0]
-                    grp_tbl._events["row-click"](types.SimpleNamespace(args={"row": {"id": picked_grp["id"]}}))
-                    self.assertEqual(ctrl.state.editing_group_id, picked_grp["id"])
-                    grp_name_inp = next(i for i in created_inputs if getattr(i, "label", "") == "Group Name")
-                    self.assertEqual(grp_name_inp.value, picked_grp["name"])
+                # Click a group row -> loads into Group editor
+                picked_grp = grp_tbl.rows[0]
+                grp_tbl.emit("row-click", types.SimpleNamespace(args={"row": {"id": picked_grp["id"]}}))
+                self.assertEqual(ctrl.state.editing_group_id, picked_grp["id"])
+                self.assertEqual(sig_view.grp_name_inp.value, picked_grp["name"])
 
-                    # Test adding a signal into MULTIPLE groups and deleting one group preserves the shared signal
-                    from studio.catalog import add_signal_to_group, delete_signal_group, load_signal_definitions, upsert_signal_group
-                    g_can = upsert_signal_group(db_file, "CAN Bus", max_current_a=2.0, description="CAN lines")
-                    g_sig_a = next(r["id"] for r in grp_tbl.rows if r["name"] == "Signal A")
-                    add_signal_to_group(db_file, None, "CAN_SHARED", typical_current_a=0.5, group_ids=[g_sig_a, g_can])
-                    all_defs = {s["signal_name"]: s for s in load_signal_definitions(db_file)}
-                    self.assertEqual(all_defs["CAN_SHARED"]["group_names"], ["Signal A", "CAN Bus"])
-                    delete_signal_group(db_file, g_can)
-                    all_defs_after = {s["signal_name"]: s for s in load_signal_definitions(db_file)}
-                    self.assertIn("CAN_SHARED", all_defs_after)
-                    self.assertEqual(all_defs_after["CAN_SHARED"]["group_names"], ["Signal A"])
-                    delete_signal_definition(db_file, int(all_defs_after["CAN_SHARED"]["id"]))
-                    ctrl.admin_tabs.refresh_catalog_ui()
+                # Test adding a signal into MULTIPLE groups and deleting one group preserves the shared signal
+                from studio.catalog import add_signal_to_group, delete_signal_group, load_signal_definitions, upsert_signal_group
+                g_can = upsert_signal_group(db_file, "CAN Bus", max_current_a=2.0, description="CAN lines")
+                g_sig_a = next(r["id"] for r in grp_tbl.rows if r["name"] == "Signal A")
+                add_signal_to_group(db_file, None, "CAN_SHARED", typical_current_a=0.5, group_ids=[g_sig_a, g_can])
+                all_defs = {s["signal_name"]: s for s in load_signal_definitions(db_file)}
+                self.assertEqual(all_defs["CAN_SHARED"]["group_names"], ["Signal A", "CAN Bus"])
+                delete_signal_group(db_file, g_can)
+                all_defs_after = {s["signal_name"]: s for s in load_signal_definitions(db_file)}
+                self.assertIn("CAN_SHARED", all_defs_after)
+                self.assertEqual(all_defs_after["CAN_SHARED"]["group_names"], ["Signal A"])
+                delete_signal_definition(db_file, int(all_defs_after["CAN_SHARED"]["id"]))
+                ctrl.admin_tabs.refresh_catalog_ui()
 
-                    # Search signals narrows to CAN_H / CAN_L
-                    sig_search = next(i for i in created_inputs if getattr(i, "label", "") == "Search Signals")
-                    sig_search.value = "can_"
-                    for cb in sig_search._change_cbs:
-                        cb(types.SimpleNamespace(value="can_"))
-                    self.assertEqual({r["signal_name"] for r in sig_tbl.rows}, {"CAN_H", "CAN_L"})
+                # Search signals narrows to CAN_H / CAN_L
+                sig_view.sig_search_inp.value = "can_"
+                for cb in sig_view.sig_search_inp._change_cbs:
+                    cb(types.SimpleNamespace(value="can_"))
+                self.assertEqual({r["signal_name"] for r in sig_tbl.rows}, {"CAN_H", "CAN_L"})
 
-                    # Filter by group == "Sensors & I/O"
-                    sig_search.value = ""
-                    for cb in sig_search._change_cbs:
-                        cb(types.SimpleNamespace(value=""))
-                    grp_filt = next(s for s in created_selects if getattr(s, "label", "") == "Filter Group")
-                    grp_filt.value = "Sensors & I/O"
-                    for cb in grp_filt._change_cbs:
-                        cb(types.SimpleNamespace(value="Sensors & I/O"))
-                    self.assertEqual(
-                        {r["signal_name"] for r in sig_tbl.rows},
-                        {"ENC_A", "ENC_B", "ENC_Z", "I_SENSE", "V_SENSE", "LIM_SW"},
-                    )
+                # Filter by group == "Sensors & I/O"
+                sig_view.sig_search_inp.value = ""
+                for cb in sig_view.sig_search_inp._change_cbs:
+                    cb(types.SimpleNamespace(value=""))
+                sig_view.sig_grp_filter_sel.value = "Sensors & I/O"
+                for cb in sig_view.sig_grp_filter_sel._change_cbs:
+                    cb(types.SimpleNamespace(value="Sensors & I/O"))
+                self.assertEqual(
+                    {r["signal_name"] for r in sig_tbl.rows},
+                    {"ENC_A", "ENC_B", "ENC_Z", "I_SENSE", "V_SENSE", "LIM_SW"},
+                )
 
-                    # Clicking a signal row loads it into the Signal editor
-                    picked_sig = sig_tbl.rows[0]
-                    sig_tbl._events["row-click"](types.SimpleNamespace(args={"row": {"id": picked_sig["id"]}}))
-                    self.assertEqual(ctrl.state.editing_signal_id, picked_sig["id"])
-                    sig_name_inp = next(i for i in created_inputs if getattr(i, "label", "") == "Signal Name")
-                    self.assertEqual(sig_name_inp.value, picked_sig["signal_name"])
+                # Clicking a signal row loads it into the Signal editor
+                picked_sig = sig_tbl.rows[0]
+                sig_tbl.emit("row-click", types.SimpleNamespace(args={"row": {"id": picked_sig["id"]}}))
+                self.assertEqual(ctrl.state.editing_signal_id, picked_sig["id"])
+                self.assertEqual(sig_view.sig_name_inp.value, picked_sig["signal_name"])
 
-                    # Inline delete_signal removes the signal and clears the editor
-                    sig_tbl._events["delete_signal"](types.SimpleNamespace(args={"id": picked_sig["id"]}))
-                    self.assertIsNone(ctrl.state.editing_signal_id)
-                    ctrl.admin_tabs.clear_filters()
-                    self.assertEqual(len(sig_tbl.rows), total_sigs - 1)
-            finally:
-                ui_mod.table = orig_table
-                ui_mod.input = orig_input
-                ui_mod.select = orig_select
+                # Inline delete_signal removes the signal and clears the editor
+                sig_tbl.emit("delete_signal", types.SimpleNamespace(args={"id": picked_sig["id"]}))
+                self.assertIsNone(ctrl.state.editing_signal_id)
+                ctrl.admin_tabs.clear_filters()
+                self.assertEqual(len(sig_tbl.rows), total_sigs - 1)
 
 
 if __name__ == "__main__":

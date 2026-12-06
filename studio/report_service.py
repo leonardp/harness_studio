@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import hashlib
 import io
 from pathlib import Path
 import re
 import secrets
 import sqlite3
+import threading
 from typing import Any, Callable
 import zipfile
 
@@ -30,19 +32,25 @@ from studio.search import search_compatible_harnesses_payload
 
 MAX_REPORT_CACHE_ENTRIES = 64
 MAX_DRAFT_PREVIEW_ENTRIES = 32
+_CACHE_LOCK = threading.Lock()
 _REPORT_HTML_CACHE: OrderedDict[tuple[Any, ...], tuple[str, str, str]] = OrderedDict()
 _DRAFT_PREVIEW_CACHE: OrderedDict[str, str] = OrderedDict()
 _REGISTERED_APPS: set[int] = set()
 _REPORT_FILENAME_RE = re.compile(r"^(continuity|mfg_overview)_(\d+)_.+\.html$")
 _DRAFT_PREVIEW_RE = re.compile(r"^draft_([A-Za-z0-9_-]+)\.html$")
-_ARTIFACT_ZIP_RE = re.compile(r"^artifacts_(\d+)_.+\.zip$")
+_ARTIFACT_ZIP_RE = re.compile(r"^artifacts_(\d+)_[A-Za-z0-9._-]+\.zip$")
 _PRIMARY_IMAGE_RE = re.compile(r"^photo_(\d+)\.img$")
+
+
+def _blob_digest(blob: bytes | bytearray | memoryview | None) -> bytes:
+    return hashlib.sha256(bytes(blob)).digest() if blob else b""
 
 
 def clear_report_cache() -> None:
     """Invalidate in-memory rendered HTML reports and draft previews."""
-    _REPORT_HTML_CACHE.clear()
-    _DRAFT_PREVIEW_CACHE.clear()
+    with _CACHE_LOCK:
+        _REPORT_HTML_CACHE.clear()
+        _DRAFT_PREVIEW_CACHE.clear()
 
 
 def _bundle_cache_sig(
@@ -66,18 +74,51 @@ def _bundle_cache_sig(
         h.tol_m,
         bool(h.hide_unconnected_pins),
         tuple(
-            (img.image_path, img.image_mime, img.caption, len(img.image_blob))
+            (img.image_path, img.image_mime, img.caption, _blob_digest(img.image_blob))
             for img in bundle.images
             if img.image_blob
         ),
         tuple((ep.designator, ep.connector_id, ep.role.value, ep.sort_order) for ep in bundle.endpoints),
-        tuple((c.cable_key, c.wire_id, c.length_m) for c in bundle.cables),
+        tuple((c.cable_key, c.wire_id, c.length_m, c.sort_order) for c in bundle.cables),
         tuple(
             (cn.seq, cn.signal_name, cn.from_endpoint, cn.from_pin, cn.cable_key, cn.cable_core, cn.to_endpoint, cn.to_pin, cn.resistor_ohm, cn.resistor_tol_pct, cn.resistor_power_w, cn.resistor_pn)
             for cn in bundle.connections
         ),
-        tuple((k, v.has_case, v.image_path, v.image_mime, len(v.image_blob)) for k, v in sorted(conns_by_id.items())),
-        tuple((k, v.has_shield, v.image_path, v.image_mime, len(v.image_blob)) for k, v in sorted(wires_by_id.items())),
+        tuple(
+            (
+                k,
+                v.part_number,
+                tuple(v.alt_part_numbers),
+                v.name,
+                v.conn_type,
+                v.subtype,
+                v.pin_count,
+                tuple(v.pins),
+                v.rated_current_a,
+                v.has_case,
+                v.image_path,
+                v.image_mime,
+                _blob_digest(v.image_blob),
+            )
+            for k, v in sorted(conns_by_id.items())
+        ),
+        tuple(
+            (
+                k,
+                v.part_number,
+                tuple(v.alt_part_numbers),
+                v.name,
+                v.gauge,
+                v.wire_type,
+                tuple(v.colors),
+                v.rated_current_a,
+                v.has_shield,
+                v.image_path,
+                v.image_mime,
+                _blob_digest(v.image_blob),
+            )
+            for k, v in sorted(wires_by_id.items())
+        ),
     )
 
 
@@ -97,12 +138,13 @@ def _render_cached_bundle_artifacts(
     conns_by_id: dict[int, Any],
     wires_by_id: dict[int, Any],
 ) -> tuple[str, str, str]:
-    """Return cached (svg_str, atr_html, mfg_html) for a bundle using a bounded LRU cache."""
+    """Return cached (svg_str, atr_html, mfg_html) for a bundle using a thread-safe bounded LRU cache."""
     sig = _bundle_cache_sig(bundle, conns_by_id, wires_by_id)
-    cached = _REPORT_HTML_CACHE.get(sig)
-    if cached is not None:
-        _REPORT_HTML_CACHE.move_to_end(sig)
-        return cached
+    with _CACHE_LOCK:
+        cached = _REPORT_HTML_CACHE.get(sig)
+        if cached is not None:
+            _REPORT_HTML_CACHE.move_to_end(sig)
+            return cached
 
     issues, svg_str = _validate_and_render_svg(bundle, conns_by_id, wires_by_id)
     atr_html = render_continuity_html_form(
@@ -112,9 +154,11 @@ def _render_cached_bundle_artifacts(
         bundle, conns_by_id, wires_by_id, issues=issues, diagram_svg=svg_str
     )
     result = (svg_str, atr_html, mfg_html)
-    _REPORT_HTML_CACHE[sig] = result
-    while len(_REPORT_HTML_CACHE) > MAX_REPORT_CACHE_ENTRIES:
-        _REPORT_HTML_CACHE.popitem(last=False)
+    with _CACHE_LOCK:
+        _REPORT_HTML_CACHE[sig] = result
+        _REPORT_HTML_CACHE.move_to_end(sig)
+        while len(_REPORT_HTML_CACHE) > MAX_REPORT_CACHE_ENTRIES:
+            _REPORT_HTML_CACHE.popitem(last=False)
     return result
 
 
@@ -149,10 +193,11 @@ def store_draft_preview(
     )
     token = f"{kind}_{secrets.token_urlsafe(9)}"
     fname = f"draft_{token}.html"
-    _DRAFT_PREVIEW_CACHE[fname] = html_doc
-    _DRAFT_PREVIEW_CACHE.move_to_end(fname)
-    while len(_DRAFT_PREVIEW_CACHE) > MAX_DRAFT_PREVIEW_ENTRIES:
-        _DRAFT_PREVIEW_CACHE.popitem(last=False)
+    with _CACHE_LOCK:
+        _DRAFT_PREVIEW_CACHE[fname] = html_doc
+        _DRAFT_PREVIEW_CACHE.move_to_end(fname)
+        while len(_DRAFT_PREVIEW_CACHE) > MAX_DRAFT_PREVIEW_ENTRIES:
+            _DRAFT_PREVIEW_CACHE.popitem(last=False)
     return f"/reports/{fname}", html_doc
 
 
@@ -182,7 +227,8 @@ def render_report_by_filename(
     if released_only:
         return None
     if _DRAFT_PREVIEW_RE.match(safe_name):
-        return _DRAFT_PREVIEW_CACHE.get(safe_name)
+        with _CACHE_LOCK:
+            return _DRAFT_PREVIEW_CACHE.get(safe_name)
     return None
 
 
@@ -369,10 +415,16 @@ def register_api_and_report_routes(
             if img_res is None:
                 raise HTTPException(status_code=404, detail="Image not found.")
             img_bytes, img_mime = img_res
+            img_headers = {
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            }
+            if "svg" in img_mime.lower():
+                img_headers["Content-Security-Policy"] = "sandbox"
             return Response(
                 content=img_bytes,
                 media_type=img_mime,
-                headers={"Cache-Control": "no-store"},
+                headers=img_headers,
             )
         html_doc = render_report_by_filename(
             db_path_provider(), filename, released_only=viewer_only

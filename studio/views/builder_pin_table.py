@@ -29,6 +29,7 @@ from studio.views.builder_draft import (
     max_path_current_a,
     next_pin_token,
     parse_pin_range,
+    physical_cores_for_cable,
     pins_for_endpoint,
     reindex_draft_connections,
 )
@@ -47,41 +48,94 @@ class PinTableSection:
     set_row_resistor: Callable[..., bool]
 
 
-def build_pin_table_section(
-    *,
-    state: SessionState,
-    get_draft: Callable[[], DraftHarness],
-    sync_draft_meta: Callable[[], None],
-    mark_draft_dirty: Callable[[], None],
-    get_current_bundle: Callable[[], HarnessBundle | None],
-    refresh_validation: Callable[[HarnessBundle, dict[int, Any], dict[int, Any]], set[int]],
-    on_refresh_all: Callable[[bool], None],
-    on_harnesses_changed: Callable[[], None],
-    set_status: Callable[[str], None],
-) -> PinTableSection:
-    """Build the Pin-Mapping & Netlist card; all edits stay strictly in the active draft."""
-    db_path = state.db_path
+@dataclass
+class _PinRowWidgets:
+    """Widget references and snapshot state for a single inline pin-mapping row."""
 
-    def _signal_groups() -> list[dict[str, Any]]:
-        return load_signal_groups(db_path)
+    seq: int
+    sig_sel: Any
+    fe_sel: Any
+    fp_sel: Any
+    ck_sel: Any
+    cc_sel: Any
+    te_sel: Any
+    tp_sel: Any
+    row_box: Any
+    snapshot: dict[str, Any]
+    saving: bool = False
 
-    with ui.card().classes("w-full p-3 gap-2"):
-        with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
-            with ui.row().classes("items-center gap-2"):
-                ui.label("Pin-Mapping & Netlist").classes("font-bold text-xs uppercase tracking-wider text-slate-600")
-                net_count_badge = ui.badge("0 nets", color="slate").props("outline")
-            with ui.row().classes("items-center gap-1.5 flex-wrap"):
-                ui.button("Batch Wire", icon="account_tree", on_click=lambda: _open_batch_wire_dialog()).props("dense size=sm color=accent")
-                ui.button("Auto-Map 1:1", icon="sync_alt", on_click=lambda: _auto_map_1to1()).props("dense outline size=sm color=secondary")
-                ui.button("Add Net", icon="add", on_click=lambda: _add_connection_row()).props("dense size=sm color=primary")
-                ui.button("Add Loop", icon="u_turn_left", on_click=lambda: _add_loop_row()).props("dense outline size=sm color=amber-8").tooltip("Add a 1:1 jumper loop between two pins on the same connector")
-                ui.button("Add Stub", icon="call_split", on_click=lambda: _add_connection_row(stub=True)).props("dense outline size=sm")
 
+class PinTableView:
+    """Class-based controller for the Pin-Mapping & Netlist card."""
+
+    def __init__(
+        self,
+        *,
+        state: SessionState,
+        get_draft: Callable[[], DraftHarness],
+        sync_draft_meta: Callable[[], None],
+        mark_draft_dirty: Callable[[], None],
+        get_current_bundle: Callable[[], HarnessBundle | None],
+        refresh_validation: Callable[[HarnessBundle, dict[int, Any], dict[int, Any]], set[int]],
+        on_refresh_all: Callable[[bool], None],
+        on_harnesses_changed: Callable[[], None] | None = None,
+        set_status: Callable[[str], None],
+    ) -> None:
+        self.state = state
+        self.db_path = state.db_path
+        self.get_draft = get_draft
+        self.sync_draft_meta = sync_draft_meta
+        self.mark_draft_dirty = mark_draft_dirty
+        self.get_current_bundle = get_current_bundle
+        self.refresh_validation = refresh_validation
+        self.on_refresh_all = on_refresh_all
+        self.on_harnesses_changed = on_harnesses_changed
+        self.set_status = set_status
+        self._syncing_qa = False
+
+        self._build_ui()
+
+    def _signal_groups(self) -> list[dict[str, Any]]:
+        return load_signal_groups(self.db_path)
+
+    def _build_ui(self) -> None:
+        with ui.card().classes("w-full p-3 gap-2"):
+            with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
+                with ui.row().classes("items-center gap-2"):
+                    ui.label("Pin-Mapping & Netlist").classes("font-bold text-xs uppercase tracking-wider text-slate-600")
+                    self.net_count_badge = ui.badge("0 nets", color="slate").props("outline")
+                with ui.row().classes("items-center gap-1.5 flex-wrap"):
+                    ui.button("Batch Wire", icon="account_tree", on_click=self._open_batch_wire_dialog).props("dense size=sm color=accent")
+                    ui.button("Auto-Map 1:1", icon="sync_alt", on_click=self.auto_map_1to1).props("dense outline size=sm color=secondary")
+                    ui.button("Add Net", icon="add", on_click=self._add_connection_row).props("dense size=sm color=primary")
+                    ui.button("Add Loop", icon="u_turn_left", on_click=self.add_loop_row).props("dense outline size=sm color=amber-8").tooltip("Add a 1:1 jumper loop between two pins on the same connector")
+                    ui.button("Add Stub", icon="call_split", on_click=lambda: self._add_connection_row(stub=True)).props("dense outline size=sm")
+
+            self._build_quick_add_bar()
+
+            with ui.column().classes("w-full gap-1 overflow-x-auto"):
+                with ui.row(wrap=False).classes("w-full min-w-max px-2 py-1 bg-slate-100 border border-slate-200 rounded text-xs font-bold text-slate-600 items-center gap-2 flex-nowrap"):
+                    ui.label("#").classes("w-7 text-center shrink-0")
+                    ui.label("Signal").classes("flex-1 min-w-52")
+                    ui.label("From").classes("w-28 shrink-0")
+                    ui.label("Pin").classes("w-24 shrink-0")
+                    ui.label("Cable").classes("w-32 shrink-0")
+                    ui.label("Core").classes("w-24 shrink-0")
+                    ui.label("To").classes("w-28 shrink-0")
+                    ui.label("Pin").classes("w-24 shrink-0")
+                    ui.label("Resistor").classes("w-40 shrink-0")
+                    ui.label("").classes("w-8 shrink-0")
+
+                self.pin_table_container = ui.column().classes("w-full min-w-max gap-1 max-h-[65vh] overflow-y-auto pr-1")
+            self.resistor_dlg = ui.dialog()
+            self.batch_dlg = ui.dialog()
+
+    def _build_quick_add_bar(self) -> None:
         with ui.row().classes("w-full items-center gap-1.5 p-2 rounded border border-blue-200 bg-blue-50/60 flex-wrap"):
-            builder_groups_init = _signal_groups()
+            builder_groups_init = self._signal_groups()
             group_names_all = ["All"] + [str(g["name"]) for g in builder_groups_init]
-            sig_group_sel = ui.select(group_names_all, label="Group", value="All").classes("w-40").props("dense outlined bg-white")
-            sig_preset_sel = ui.select(
+            self.sig_group_sel = ui.select(group_names_all, label="Group", value="All").classes("w-40").props("dense outlined bg-white")
+            self.sig_preset_sel = ui.select(
                 [],
                 label="Signals (Multi)",
                 value=[],
@@ -90,101 +144,89 @@ def build_pin_table_section(
                 new_value_mode="add-unique",
                 clearable=True,
             ).classes("w-52 shrink-0").props("dense outlined bg-white use-input input-debounce=0")
-            qa_sig = ui.input(placeholder="Signal or A/B").classes("w-40").props("dense outlined bg-white")
+            self.qa_sig = ui.input(placeholder="Signal or A/B").classes("w-40").props("dense outlined bg-white")
 
-            qa_fe = ui.select({"X1": "X1"}, label="From", value="X1").classes("w-24").props("dense outlined bg-white")
-            qa_fp = ui.select(["1"], label="Pin", value="1", with_input=True, new_value_mode="add-unique").classes("w-24").props("dense outlined bg-white use-input hide-selected fill-input input-debounce=0")
-            qa_ck = ui.select({"": "Direct / Loop", "W1": "W1"}, label="Cable", value="W1").classes("w-32").props("dense outlined bg-white")
-            qa_cc = ui.select(["1"], label="Core", value="1", with_input=True, new_value_mode="add-unique").classes("w-24").props("dense outlined bg-white use-input hide-selected fill-input input-debounce=0")
-            qa_te = ui.select({"": "NC/Stub", "X2": "X2"}, label="To", value="X2").classes("w-28").props("dense outlined bg-white")
-            qa_tp = ui.select(["1"], label="Pin", value="1", with_input=True, new_value_mode="add-unique").classes("w-24").props("dense outlined bg-white use-input hide-selected fill-input input-debounce=0")
+            self.qa_fe = ui.select({"X1": "X1"}, label="From", value="X1").classes("w-24").props("dense outlined bg-white")
+            self.qa_fp = ui.select(["1"], label="Pin", value="1", with_input=True, new_value_mode="add-unique").classes("w-24").props("dense outlined bg-white use-input hide-selected fill-input input-debounce=0")
+            self.qa_ck = ui.select({"": "Direct / Loop", "W1": "W1"}, label="Cable", value="W1").classes("w-32").props("dense outlined bg-white")
+            self.qa_cc = ui.select(["1"], label="Core", value="1", with_input=True, new_value_mode="add-unique").classes("w-24").props("dense outlined bg-white use-input hide-selected fill-input input-debounce=0")
+            self.qa_te = ui.select({"": "NC/Stub", "X2": "X2"}, label="To", value="X2").classes("w-28").props("dense outlined bg-white")
+            self.qa_tp = ui.select(["1"], label="Pin", value="1", with_input=True, new_value_mode="add-unique").classes("w-24").props("dense outlined bg-white use-input hide-selected fill-input input-debounce=0")
 
-            _syncing_qa = False
+            self.qa_sig.on("change", self._on_qa_sig_text_edit)
+            self.qa_sig.on("blur", self._on_qa_sig_text_edit)
+            self.qa_sig.on("keydown.enter", lambda _e: self._quick_add_wire())
+            self.sig_group_sel.on_value_change(self.refresh_signal_group_options)
+            self.sig_preset_sel.on_value_change(self._on_preset_signal_pick)
+            self.qa_fe.on_value_change(self._on_qa_endpoint_or_cable_change)
+            self.qa_te.on_value_change(self._on_qa_endpoint_or_cable_change)
+            self.qa_ck.on_value_change(self._on_qa_endpoint_or_cable_change)
 
-            def _refresh_signal_group_options(e=None) -> None:
-                nonlocal _syncing_qa
-                if _syncing_qa:
-                    return
-                _syncing_qa = True
-                try:
-                    builder_groups = _signal_groups()
-                    valid_names = ["All"] + [str(g["name"]) for g in builder_groups]
-                    next_grp = sig_group_sel.value if sig_group_sel.value in valid_names else "All"
-                    set_select_options(sig_group_sel, valid_names, value=next_grp)
+            self.refresh_signal_group_options()
+            ui.button("Add Wire", icon="add_circle", on_click=self._quick_add_wire).props("dense color=primary")
 
-                    c_map, w_map = load_catalog_maps(db_path)
-                    b_now = get_current_bundle()
-                    max_allowed = (
-                        max_path_current_a(
-                            b_now,
-                            str(qa_fe.value or ""),
-                            str(qa_ck.value or ""),
-                            str(qa_te.value or ""),
-                            c_map,
-                            w_map,
-                        )
-                        if b_now
-                        else 50.0
-                    )
-                    preset_map = compatible_signal_choices(
-                        builder_groups,
-                        max_allowed_a=max_allowed,
-                        current_value="",
-                        group_filter=str(next_grp or "All"),
-                    )
-                    kept_vals = [v for v in (sig_preset_sel.value or []) if v in preset_map]
-                    set_select_options(sig_preset_sel, preset_map, value=kept_vals)
-                finally:
-                    _syncing_qa = False
-
-            def _on_preset_signal_pick(e=None) -> None:
-                if _syncing_qa:
-                    return
-                raw_sel = getattr(e, "value", None) if e is not None else sig_preset_sel.value
-                qa_sig.value = format_multi_signal_tokens(raw_sel)
-
-            def _on_qa_sig_text_edit(e=None) -> None:
-                if _syncing_qa:
-                    return
-                txt_v = str(qa_sig.value or "").strip()
-                opts_keys = set(sig_preset_sel.options.keys()) if isinstance(sig_preset_sel.options, dict) else set(sig_preset_sel.options or [])
-                parsed = [
-                    tok.strip()
-                    for tok in txt_v.replace(",", "/").split("/")
-                    if tok.strip() and tok.strip() in opts_keys
-                ]
-                if list(sig_preset_sel.value or []) != parsed:
-                    sig_preset_sel.value = parsed
-
-            qa_sig.on("change", _on_qa_sig_text_edit)
-            qa_sig.on("blur", _on_qa_sig_text_edit)
-            sig_group_sel.on_value_change(_refresh_signal_group_options)
-            sig_preset_sel.on_value_change(_on_preset_signal_pick)
-            _refresh_signal_group_options()
-            ui.button("Add Wire", icon="add_circle", on_click=lambda: _quick_add_wire()).props("dense color=primary")
-
-        with ui.column().classes("w-full gap-1 overflow-x-auto"):
-            with ui.row(wrap=False).classes("w-full min-w-max px-2 py-1 bg-slate-100 border border-slate-200 rounded text-xs font-bold text-slate-600 items-center gap-2 flex-nowrap"):
-                ui.label("#").classes("w-7 text-center shrink-0")
-                ui.label("Signal").classes("flex-1 min-w-52")
-                ui.label("From").classes("w-28 shrink-0")
-                ui.label("Pin").classes("w-24 shrink-0")
-                ui.label("Cable").classes("w-32 shrink-0")
-                ui.label("Core").classes("w-24 shrink-0")
-                ui.label("To").classes("w-28 shrink-0")
-                ui.label("Pin").classes("w-24 shrink-0")
-                ui.label("Resistor").classes("w-40 shrink-0")
-                ui.label("").classes("w-8 shrink-0")
-
-            pin_table_container = ui.column().classes("w-full min-w-max gap-1 max-h-[65vh] overflow-y-auto pr-1")
-        resistor_dlg = ui.dialog()
-        batch_dlg = ui.dialog()
-
-    def _sync_quick_add(bundle: HarnessBundle, conns_by_id: dict[int, Any], wires_by_id: dict[int, Any]) -> None:
-        nonlocal _syncing_qa
-        if _syncing_qa:
+    def refresh_signal_group_options(self, _e: Any = None) -> None:
+        if self._syncing_qa:
             return
-        _syncing_qa = True
+        self._syncing_qa = True
+        try:
+            builder_groups = self._signal_groups()
+            valid_names = ["All"] + [str(g["name"]) for g in builder_groups]
+            next_grp = self.sig_group_sel.value if self.sig_group_sel.value in valid_names else "All"
+            set_select_options(self.sig_group_sel, valid_names, value=next_grp)
+
+            c_map, w_map = load_catalog_maps(self.db_path)
+            b_now = self.get_current_bundle()
+            max_allowed = (
+                max_path_current_a(
+                    b_now,
+                    str(self.qa_fe.value or ""),
+                    str(self.qa_ck.value or ""),
+                    str(self.qa_te.value or ""),
+                    c_map,
+                    w_map,
+                )
+                if b_now
+                else 50.0
+            )
+            preset_map = compatible_signal_choices(
+                builder_groups,
+                max_allowed_a=max_allowed,
+                current_value="",
+                group_filter=str(next_grp or "All"),
+            )
+            kept_vals = [v for v in (self.sig_preset_sel.value or []) if v in preset_map]
+            set_select_options(self.sig_preset_sel, preset_map, value=kept_vals)
+        finally:
+            self._syncing_qa = False
+
+    def _on_preset_signal_pick(self, e: Any = None) -> None:
+        if self._syncing_qa:
+            return
+        raw_sel = getattr(e, "value", None) if e is not None else self.sig_preset_sel.value
+        self.qa_sig.value = format_multi_signal_tokens(raw_sel)
+
+    def _on_qa_sig_text_edit(self, _e: Any = None) -> None:
+        if self._syncing_qa:
+            return
+        txt_v = str(self.qa_sig.value or "").strip()
+        opts_keys = (
+            set(self.sig_preset_sel.options.keys())
+            if isinstance(self.sig_preset_sel.options, dict)
+            else set(self.sig_preset_sel.options or [])
+        )
+        parsed = [
+            tok.strip()
+            for tok in txt_v.replace(",", "/").split("/")
+            if tok.strip() and tok.strip() in opts_keys
+        ]
+        if list(self.sig_preset_sel.value or []) != parsed:
+            self.sig_preset_sel.value = parsed
+
+    def sync_quick_add(self, bundle: HarnessBundle, conns_by_id: dict[int, Any], wires_by_id: dict[int, Any]) -> None:
+        if self._syncing_qa:
+            return
+        self._syncing_qa = True
         try:
             ep_desigs = [ep.designator for ep in sorted(bundle.endpoints, key=lambda e: (e.sort_order, e.id or 0))]
             cab_keys = [c.cable_key for c in sorted(bundle.cables, key=lambda w: (w.sort_order, w.id or 0))]
@@ -193,48 +235,48 @@ def build_pin_table_section(
             te_opts = {"": "NC/Stub"} | {d: d for d in ep_desigs}
             ck_opts = {"": "Direct / Loop"} | {k: k for k in cab_keys}
 
-            fe_val = qa_fe.value if qa_fe.value in fe_opts else next(iter(fe_opts))
-            set_select_options(qa_fe, fe_opts, value=fe_val)
+            fe_val = self.qa_fe.value if self.qa_fe.value in fe_opts else next(iter(fe_opts))
+            set_select_options(self.qa_fe, fe_opts, value=fe_val)
 
-            if qa_te.value in te_opts:
-                te_val = qa_te.value
+            if self.qa_te.value in te_opts:
+                te_val = self.qa_te.value
             else:
                 non_src = [d for d in ep_desigs if d != fe_val]
                 te_val = non_src[0] if non_src else (fe_val if fe_val in te_opts else "")
-            set_select_options(qa_te, te_opts, value=te_val)
+            set_select_options(self.qa_te, te_opts, value=te_val)
 
-            if qa_ck.value in ck_opts:
-                ck_val = qa_ck.value
+            if self.qa_ck.value in ck_opts:
+                ck_val = self.qa_ck.value
             else:
                 ck_val = cab_keys[0] if (cab_keys and fe_val != te_val) else ""
-            set_select_options(qa_ck, ck_opts, value=ck_val)
+            set_select_options(self.qa_ck, ck_opts, value=ck_val)
 
             fp_list = pins_for_endpoint(bundle, str(fe_val or ""), conns_by_id)
-            cur_fp = str(qa_fp.value or "").strip()
+            cur_fp = str(self.qa_fp.value or "").strip()
             if cur_fp and cur_fp not in fp_list:
                 fp_list = [cur_fp] + fp_list
             fp_val = cur_fp or (fp_list[0] if fp_list else "1")
-            set_select_options(qa_fp, fp_list, value=fp_val)
+            set_select_options(self.qa_fp, fp_list, value=fp_val)
 
             if str(ck_val or "").strip():
                 core_list = cores_for_cable(bundle, str(ck_val), wires_by_id)
-                cur_cc = str(qa_cc.value or "").strip()
+                cur_cc = str(self.qa_cc.value or "").strip()
                 if cur_cc and cur_cc not in core_list:
                     core_list = [cur_cc] + core_list
                 cc_val = cur_cc or (core_list[0] if core_list else "1")
-                set_select_options(qa_cc, core_list, value=cc_val)
+                set_select_options(self.qa_cc, core_list, value=cc_val)
             else:
-                set_select_options(qa_cc, [""], value="")
+                set_select_options(self.qa_cc, [""], value="")
 
             if te_val:
                 tp_list = pins_for_endpoint(bundle, str(te_val), conns_by_id)
-                cur_tp = str(qa_tp.value or "").strip()
+                cur_tp = str(self.qa_tp.value or "").strip()
                 if cur_tp and cur_tp not in tp_list:
                     tp_list = [cur_tp] + tp_list
                 tp_val = cur_tp or (tp_list[0] if tp_list else "1")
-                set_select_options(qa_tp, tp_list, value=tp_val)
+                set_select_options(self.qa_tp, tp_list, value=tp_val)
             else:
-                set_select_options(qa_tp, [""], value="")
+                set_select_options(self.qa_tp, [""], value="")
 
             max_allowed = max_path_current_a(
                 bundle,
@@ -245,40 +287,36 @@ def build_pin_table_section(
                 wires_by_id,
             )
             preset_opts = compatible_signal_choices(
-                _signal_groups(),
+                self._signal_groups(),
                 max_allowed_a=max_allowed,
                 current_value="",
-                group_filter=str(sig_group_sel.value or "All"),
+                group_filter=str(self.sig_group_sel.value or "All"),
             )
-            set_select_options(sig_preset_sel, preset_opts, value=[])
+            kept_presets = [v for v in (self.sig_preset_sel.value or []) if v in preset_opts]
+            set_select_options(self.sig_preset_sel, preset_opts, value=kept_presets)
         finally:
-            _syncing_qa = False
+            self._syncing_qa = False
 
-    def _on_qa_endpoint_or_cable_change(e=None) -> None:
-        if _syncing_qa:
+    def _on_qa_endpoint_or_cable_change(self, _e: Any = None) -> None:
+        if self._syncing_qa:
             return
-        bundle = get_current_bundle()
+        bundle = self.get_current_bundle()
         if bundle is None:
             return
-        conns_by_id, wires_by_id = load_catalog_maps(db_path)
-        _sync_quick_add(bundle, conns_by_id, wires_by_id)
+        conns_by_id, wires_by_id = load_catalog_maps(self.db_path)
+        self.sync_quick_add(bundle, conns_by_id, wires_by_id)
 
-    qa_fe.on_value_change(_on_qa_endpoint_or_cable_change)
-    qa_te.on_value_change(_on_qa_endpoint_or_cable_change)
-    qa_ck.on_value_change(_on_qa_endpoint_or_cable_change)
-
-    def _quick_add_wire() -> None:
-        nonlocal _syncing_qa
-        bundle = get_current_bundle()
+    def _quick_add_wire(self) -> None:
+        bundle = self.get_current_bundle()
         if not bundle:
             return
-        conns_by_id, wires_by_id = load_catalog_maps(db_path)
-        fe = str(qa_fe.value or "").strip() or (bundle.endpoints[0].designator if bundle.endpoints else "")
-        fp = str(qa_fp.value or "1").strip() or "1"
-        ck = str(qa_ck.value if qa_ck.value is not None else "").strip()
-        cc = (str(qa_cc.value or "1").strip() or "1") if ck else ""
-        te = str(qa_te.value or "").strip()
-        raw_tp = str(qa_tp.value or "").strip() if te else ""
+        conns_by_id, wires_by_id = load_catalog_maps(self.db_path)
+        fe = str(self.qa_fe.value or "").strip() or (bundle.endpoints[0].designator if bundle.endpoints else "")
+        fp = str(self.qa_fp.value or "1").strip() or "1"
+        ck = str(self.qa_ck.value if self.qa_ck.value is not None else "").strip()
+        cc = (str(self.qa_cc.value or "1").strip() or "1") if ck else ""
+        te = str(self.qa_te.value or "").strip()
+        raw_tp = str(self.qa_tp.value or "").strip() if te else ""
         if te:
             target_pins = expand_pin_tokens(raw_tp) if raw_tp else []
             if not target_pins:
@@ -288,15 +326,15 @@ def build_pin_table_section(
         else:
             target_pins = [""]
 
-        if not str(qa_sig.value or "").strip() and sig_preset_sel.value:
-            qa_sig.value = format_multi_signal_tokens(sig_preset_sel.value)
-        added_sig = str(qa_sig.value or "").strip()
+        if not str(self.qa_sig.value or "").strip() and self.sig_preset_sel.value:
+            self.qa_sig.value = format_multi_signal_tokens(self.sig_preset_sel.value)
+        added_sig = str(self.qa_sig.value or "").strip()
 
-        sync_draft_meta()
-        draft = get_draft()
+        self.sync_draft_meta()
+        draft = self.get_draft()
         conns = draft.bundle.connections
         hid_val = draft.bundle.harness.id or 0
-        cable_cores = cores_for_cable(bundle, ck, wires_by_id) if ck else []
+        cable_cores = physical_cores_for_cable(bundle, ck, wires_by_id, current_token=cc) if ck else []
         cur_cc = cc
         last_tp = target_pins[-1]
         for idx_t, one_tp in enumerate(target_pins):
@@ -316,49 +354,54 @@ def build_pin_table_section(
                 )
             )
         reindex_draft_connections(draft)
-        mark_draft_dirty()
+        self.mark_draft_dirty()
 
-        _syncing_qa = True
+        self._syncing_qa = True
         try:
-            qa_sig.value = ""
-            sig_preset_sel.value = []
-            qa_fp.value = next_pin_token(fp, pins_for_endpoint(bundle, fe, conns_by_id))
+            self.qa_sig.value = ""
+            self.sig_preset_sel.value = []
+            self.qa_fp.value = next_pin_token(fp, pins_for_endpoint(bundle, fe, conns_by_id))
             if ck:
-                qa_cc.value = next_pin_token(cur_cc, cable_cores)
+                self.qa_cc.value = next_pin_token(cur_cc, cable_cores)
             if te:
-                qa_tp.value = next_pin_token(last_tp, pins_for_endpoint(bundle, te, conns_by_id))
+                self.qa_tp.value = next_pin_token(last_tp, pins_for_endpoint(bundle, te, conns_by_id))
         finally:
-            _syncing_qa = False
+            self._syncing_qa = False
 
         via_msg = f"{ck}:{cc}" if ck else "LOOP"
         tp_disp = ",".join(target_pins)
-        set_status(f"Added {len(target_pins)} {'loop' if (fe and fe == te) else 'wire'}(s) {fe}:{fp} -> {via_msg}" + (f" -> {te}:{tp_disp}" if te else ""))
-        on_refresh_all(False)
+        self.set_status(
+            f"Added {len(target_pins)} {'loop' if (fe and fe == te) else 'wire'}(s) {fe}:{fp} -> {via_msg}"
+            + (f" -> {te}:{tp_disp}" if te else "")
+        )
+        self.on_refresh_all(False)
 
-    qa_sig.on("keydown.enter", lambda _e: _quick_add_wire())
-
-    def _delete_row(conn_id: int, seq_fallback: int | None = None) -> None:
-        if not get_current_bundle():
+    def _delete_row(self, conn_id: int, seq_fallback: int | None = None) -> None:
+        if not self.get_current_bundle():
             return
-        sync_draft_meta()
-        draft = get_draft()
-        draft.bundle.connections = [
-            cn
-            for idx_c, cn in enumerate(draft.bundle.connections, start=1)
-            if not (
-                (cn.id if cn.id is not None else -idx_c) == int(conn_id)
-                or (seq_fallback is not None and (cn.seq or idx_c) == int(seq_fallback))
-            )
-        ]
+        self.sync_draft_meta()
+        draft = self.get_draft()
+        if seq_fallback is not None:
+            draft.bundle.connections = [
+                cn
+                for idx_c, cn in enumerate(draft.bundle.connections, start=1)
+                if (cn.seq or idx_c) != int(seq_fallback)
+            ]
+        else:
+            draft.bundle.connections = [
+                cn
+                for idx_c, cn in enumerate(draft.bundle.connections, start=1)
+                if (cn.id if cn.id is not None else -idx_c) != int(conn_id)
+            ]
         reindex_draft_connections(draft)
-        mark_draft_dirty()
-        on_refresh_all(False)
+        self.mark_draft_dirty()
+        self.on_refresh_all(False)
 
-    def _add_connection_row(stub: bool = False) -> None:
-        bundle = get_current_bundle()
+    def _add_connection_row(self, stub: bool = False) -> None:
+        bundle = self.get_current_bundle()
         if not bundle:
             return
-        conns_by_id, wires_by_id = load_catalog_maps(db_path)
+        conns_by_id, wires_by_id = load_catalog_maps(self.db_path)
         ordered_eps = sorted(bundle.endpoints, key=lambda e: (e.sort_order, e.id or 0))
         src_ep = next((e.designator for e in ordered_eps if e.role == EndpointRole.SOURCE), ordered_eps[0].designator if ordered_eps else "X1")
         dst_eps = [e.designator for e in ordered_eps if e.designator != src_ep]
@@ -367,15 +410,15 @@ def build_pin_table_section(
 
         src_pins = pins_for_endpoint(bundle, src_ep, conns_by_id)
         dst_pins = pins_for_endpoint(bundle, dst_ep, conns_by_id) if dst_ep else []
-        cores = cores_for_cable(bundle, ckey, wires_by_id) if ckey else []
+        cores = physical_cores_for_cable(bundle, ckey, wires_by_id) if ckey else []
         idx = len(bundle.connections)
 
         fp = src_pins[idx] if idx < len(src_pins) else (src_pins[-1] if src_pins else "1")
         cc = (cores[idx] if idx < len(cores) else (cores[-1] if cores else "1")) if ckey else ""
         tp = (dst_pins[idx] if idx < len(dst_pins) else (dst_pins[-1] if dst_pins else "1")) if dst_ep else ""
 
-        sync_draft_meta()
-        draft = get_draft()
+        self.sync_draft_meta()
+        draft = self.get_draft()
         draft.bundle.connections.append(
             HarnessConnection(
                 harness_id=draft.bundle.harness.id or 0,
@@ -389,10 +432,11 @@ def build_pin_table_section(
             )
         )
         reindex_draft_connections(draft)
-        mark_draft_dirty()
-        on_refresh_all(False)
+        self.mark_draft_dirty()
+        self.on_refresh_all(False)
 
-    def _add_loop_row(
+    def add_loop_row(
+        self,
         *,
         endpoint: str | None = None,
         pin_a: str | None = None,
@@ -402,11 +446,11 @@ def build_pin_table_section(
         cable_core: str = "",
     ) -> bool:
         """Add a 1:1 connector loop row directly into the staged draft Pin-Mapping & Netlist."""
-        bundle = get_current_bundle()
+        bundle = self.get_current_bundle()
         if not bundle or not bundle.endpoints:
             ui.notify("Add at least one connector before adding a loop.", type="warning")
             return False
-        conns_by_id, _ = load_catalog_maps(db_path)
+        conns_by_id, _ = load_catalog_maps(self.db_path)
         ordered_eps = sorted(bundle.endpoints, key=lambda e: (e.sort_order, e.id or 0))
         target_ep = (endpoint or "").strip() or next(
             (e.designator for e in ordered_eps if e.role == EndpointRole.SOURCE),
@@ -440,8 +484,8 @@ def build_pin_table_section(
         cc = str(cable_core or "").strip() if ck else ""
         sig = str(signal_name or "").strip()
 
-        sync_draft_meta()
-        draft = get_draft()
+        self.sync_draft_meta()
+        draft = self.get_draft()
         draft.bundle.connections.append(
             HarnessConnection(
                 harness_id=draft.bundle.harness.id or 0,
@@ -456,12 +500,13 @@ def build_pin_table_section(
             )
         )
         reindex_draft_connections(draft)
-        mark_draft_dirty()
-        set_status(f"Added loop {target_ep}:{fp}↔{tp} (unsaved draft)")
-        on_refresh_all(False)
+        self.mark_draft_dirty()
+        self.set_status(f"Added loop {target_ep}:{fp}↔{tp} (unsaved draft)")
+        self.on_refresh_all(False)
         return True
 
-    def _set_row_resistor(
+    def set_row_resistor(
+        self,
         row_seq: int,
         *,
         resistor_ohm: float | str | None = None,
@@ -471,7 +516,7 @@ def build_pin_table_section(
         clear: bool = False,
     ) -> bool:
         """Assign or clear an inline/loop resistor on a connection row inside the active draft."""
-        if not get_current_bundle():
+        if not self.get_current_bundle():
             return False
 
         if clear:
@@ -508,8 +553,8 @@ def build_pin_table_section(
             else:
                 r_tol = 1.0
 
-        sync_draft_meta()
-        draft = get_draft()
+        self.sync_draft_meta()
+        draft = self.get_draft()
         updated = False
         for idx_c, cn in enumerate(draft.bundle.connections, start=1):
             if (cn.seq or idx_c) == int(row_seq):
@@ -520,18 +565,18 @@ def build_pin_table_section(
                 updated = True
                 break
         if updated:
-            mark_draft_dirty()
-            set_status(
+            self.mark_draft_dirty()
+            self.set_status(
                 f"Cleared resistor on row #{row_seq} (unsaved draft)"
                 if clear
                 else f"Set resistor on row #{row_seq}: {format_resistor_summary(r_ohm, r_tol, r_pwr, r_pn)} (unsaved draft)"
             )
-            on_refresh_all(False)
+            self.on_refresh_all(False)
         return updated
 
-    def _open_resistor_dialog(row_obj: HarnessConnection) -> None:
-        resistor_dlg.clear()
-        with resistor_dlg, ui.card().classes("w-[28rem] max-w-full p-4 gap-3"):
+    def _open_resistor_dialog(self, row_obj: HarnessConnection) -> None:
+        self.resistor_dlg.clear()
+        with self.resistor_dlg, ui.card().classes("w-[28rem] max-w-full p-4 gap-3"):
             kind_lbl = "Loop / Termination Resistor" if row_obj.is_loop else "Inline Wire Resistor"
             ui.label(f"{kind_lbl} — Row #{row_obj.seq}").classes("text-base font-bold text-slate-800")
             ui.label(
@@ -569,7 +614,7 @@ def build_pin_table_section(
             ).classes("w-full font-mono").props("dense outlined")
 
             def _apply_res() -> None:
-                ok = _set_row_resistor(
+                ok = self.set_row_resistor(
                     row_obj.seq,
                     resistor_ohm=ohm_inp.value,
                     resistor_tol_pct=tol_inp.value,
@@ -578,11 +623,11 @@ def build_pin_table_section(
                     clear=False,
                 )
                 if ok:
-                    resistor_dlg.close()
+                    self.resistor_dlg.close()
 
             def _clear_res() -> None:
-                resistor_dlg.close()
-                _set_row_resistor(row_obj.seq, clear=True)
+                self.resistor_dlg.close()
+                self.set_row_resistor(row_obj.seq, clear=True)
 
             with ui.row().classes("w-full items-center justify-between pt-1"):
                 if row_obj.has_any_resistor_field:
@@ -590,15 +635,15 @@ def build_pin_table_section(
                 else:
                     ui.label("").classes("w-1")
                 with ui.row().classes("items-center gap-2"):
-                    ui.button("Cancel", on_click=resistor_dlg.close).props("flat dense color=secondary")
+                    ui.button("Cancel", on_click=self.resistor_dlg.close).props("flat dense color=secondary")
                     ui.button("Save Resistor", icon="check", on_click=_apply_res).props("unelevated size=sm color=primary")
-        resistor_dlg.open()
+        self.resistor_dlg.open()
 
-    def _open_batch_wire_dialog() -> None:
-        bundle = get_current_bundle()
+    def _open_batch_wire_dialog(self) -> None:
+        bundle = self.get_current_bundle()
         if not bundle:
             return
-        conns_by_id, wires_by_id = load_catalog_maps(db_path)
+        conns_by_id, wires_by_id = load_catalog_maps(self.db_path)
         ep_list = sorted(bundle.endpoints, key=lambda e: (e.sort_order, e.id or 0))
         if not ep_list:
             ui.notify("Add at least one connector first.", type="warning")
@@ -609,8 +654,8 @@ def build_pin_table_section(
         cab_opts = {c.cable_key: c.cable_key for c in bundle.cables} or {"": "Direct / Loop"}
         default_cab = next(iter(cab_opts))
 
-        batch_dlg.clear()
-        with batch_dlg, ui.card().classes("w-[28rem] max-w-full p-4 gap-3"):
+        self.batch_dlg.clear()
+        with self.batch_dlg, ui.card().classes("w-[28rem] max-w-full p-4 gap-3"):
             ui.label("Multi-Target Batch Wiring").classes("text-base font-bold text-slate-800")
             with ui.row().classes("w-full gap-2"):
                 src_sel = ui.select(ep_opts, label="Source Endpoint", value=default_src).classes("flex-1").props("dense outlined")
@@ -626,23 +671,20 @@ def build_pin_table_section(
 
             def _run_batch() -> None:
                 src_desig = str(src_sel.value or default_src)
-                src_ep = next((e for e in ep_list if e.designator == src_desig), None)
-                src_spec = conns_by_id.get(src_ep.connector_id) if src_ep else None
-                default_src_pins = [str(p) for p in src_spec.pins] if (src_spec and src_spec.pins) else ["1", "2", "3", "4"]
+                default_src_pins = pins_for_endpoint(bundle, src_desig, conns_by_id)
                 chosen_pins = parse_pin_range(str(pins_inp.value or ""), default_src_pins)
 
-                target_pins_map: dict[str, list[str]] = {}
-                for ep in bundle.endpoints:
-                    sp = conns_by_id.get(ep.connector_id)
-                    if sp:
-                        target_pins_map[ep.designator] = [str(p) for p in sp.pins] if sp.pins else [str(i) for i in range(1, sp.pin_count + 1)]
+                target_pins_map: dict[str, list[str]] = {
+                    ep.designator: pins_for_endpoint(bundle, ep.designator, conns_by_id)
+                    for ep in bundle.endpoints
+                }
 
                 chosen_targets = list(tgt_sel.value or [])
                 chosen_ckey = str(cab_sel.value or "")
-                c_list = cores_for_cable(bundle, chosen_ckey, wires_by_id) if chosen_ckey else [""]
+                c_list = physical_cores_for_cable(bundle, chosen_ckey, wires_by_id) if chosen_ckey else [""]
 
-                sync_draft_meta()
-                draft = get_draft()
+                self.sync_draft_meta()
+                draft = self.get_draft()
                 hid_val = draft.bundle.harness.id or 0
                 new_rows: list[HarnessConnection] = []
                 core_pos = max(0, int(start_core_inp.value or 1) - 1)
@@ -669,19 +711,19 @@ def build_pin_table_section(
                 else:
                     draft.bundle.connections.extend(new_rows)
                 reindex_draft_connections(draft)
-                mark_draft_dirty()
-                batch_dlg.close()
-                set_status(f"Batch wired {len(chosen_pins)} pin(s) (unsaved draft)")
-                on_refresh_all(False)
+                self.mark_draft_dirty()
+                self.batch_dlg.close()
+                self.set_status(f"Batch wired {len(chosen_pins)} pin(s) (unsaved draft)")
+                self.on_refresh_all(False)
 
             ui.button("Apply Batch Wiring", icon="check", on_click=_run_batch).props("dense color=primary")
-        batch_dlg.open()
+        self.batch_dlg.open()
 
-    def _auto_map_1to1() -> None:
-        bundle = get_current_bundle()
+    def auto_map_1to1(self) -> None:
+        bundle = self.get_current_bundle()
         if not bundle:
             return
-        conns_by_id, wires_by_id = load_catalog_maps(db_path)
+        conns_by_id, wires_by_id = load_catalog_maps(self.db_path)
         ordered_eps = sorted(bundle.endpoints, key=lambda e: (e.sort_order, e.id or 0))
         if not ordered_eps:
             return
@@ -699,10 +741,10 @@ def build_pin_table_section(
         ckey = bundle.cables[0].cable_key if bundle.cables else ""
         all_cores = cores_for_cable(bundle, ckey, wires_by_id) if ckey else []
         cab_has_shield = SHIELD_CORE_LABEL in all_cores
-        cores = [c for c in all_cores if c != SHIELD_CORE_LABEL]
+        cores = physical_cores_for_cable(bundle, ckey, wires_by_id) if ckey else []
 
-        sync_draft_meta()
-        draft = get_draft()
+        self.sync_draft_meta()
+        draft = self.get_draft()
         hid_val = draft.bundle.harness.id or 0
         mapped_rows = [
             HarnessConnection(
@@ -733,16 +775,115 @@ def build_pin_table_section(
             )
         draft.bundle.connections = mapped_rows
         reindex_draft_connections(draft)
-        mark_draft_dirty()
-        on_refresh_all(False)
+        self.mark_draft_dirty()
+        self.on_refresh_all(False)
 
-    def _render_empty() -> None:
-        pin_table_container.clear()
-        with pin_table_container:
+    def render_empty(self) -> None:
+        self.pin_table_container.clear()
+        with self.pin_table_container:
             ui.label("No harness selected. Click 'New Harness' to create one.").classes("text-xs text-slate-400 italic py-2")
-        net_count_badge.text = "0 rows"
+        self.net_count_badge.text = "0 rows"
 
-    def _render_rows(
+    @staticmethod
+    def _sync_token_select(sel_el: Any, opts: list[str], *, enabled: bool = True) -> None:
+        if not enabled:
+            set_select_options(sel_el, [""], value="")
+            return
+        cur_tok = str(sel_el.value or "").strip()
+        eff_opts = [cur_tok] + opts if (cur_tok and cur_tok not in opts) else list(opts)
+        set_select_options(sel_el, eff_opts, value=cur_tok or (eff_opts[0] if eff_opts else "1"))
+
+    def _save_inline_row(
+        self,
+        row_w: _PinRowWidgets,
+        e: Any = None,
+        *,
+        structural: bool = False,
+        field_hint: str | None = None,
+    ) -> None:
+        if row_w.saving:
+            return
+        row_w.saving = True
+        try:
+            self._save_inline_row_inner(row_w, e=e, structural=structural, field_hint=field_hint)
+        finally:
+            row_w.saving = False
+
+    def _save_inline_row_inner(
+        self,
+        row_w: _PinRowWidgets,
+        *,
+        e: Any = None,
+        structural: bool = False,
+        field_hint: str | None = None,
+    ) -> None:
+        c_by_id, w_by_id = load_catalog_maps(self.db_path)
+        cur_b = self.get_current_bundle()
+        if cur_b is None:
+            return
+
+        ev_val = getattr(e, "value", None) if e is not None else None
+        new_fe = str((ev_val if field_hint == "fe" and ev_val is not None else row_w.fe_sel.value) or "X1").strip()
+        raw_ck = ev_val if (field_hint == "ck" and ev_val is not None) else row_w.ck_sel.value
+        new_ck = str(raw_ck if raw_ck is not None else "").strip()
+        new_te = str((ev_val if field_hint == "te" and ev_val is not None else row_w.te_sel.value) or "").strip()
+
+        if structural:
+            self._sync_token_select(row_w.fp_sel, pins_for_endpoint(cur_b, new_fe, c_by_id))
+            self._sync_token_select(row_w.cc_sel, cores_for_cable(cur_b, new_ck, w_by_id) if new_ck else [], enabled=bool(new_ck))
+            self._sync_token_select(row_w.tp_sel, pins_for_endpoint(cur_b, new_te, c_by_id) if new_te else [], enabled=bool(new_te))
+
+            new_max_a = max_path_current_a(cur_b, new_fe, new_ck, new_te, c_by_id, w_by_id)
+            cur_sig_str = format_multi_signal_tokens(row_w.sig_sel.value)
+            updated_sig_opts = compatible_signal_choices(
+                self._signal_groups(), max_allowed_a=new_max_a, current_value=cur_sig_str, group_filter="All"
+            )
+            for tok in cur_sig_str.split("/"):
+                tok_s = tok.strip()
+                if tok_s:
+                    updated_sig_opts.setdefault(tok_s, tok_s)
+            set_select_options(row_w.sig_sel, updated_sig_opts)
+
+        raw_sig_val = ev_val if (field_hint == "sig" and e is not None) else row_w.sig_sel.value
+        cur_state = {
+            "sig": format_multi_signal_tokens(raw_sig_val),
+            "fe": new_fe,
+            "fp": str((ev_val if field_hint == "fp" and ev_val is not None else row_w.fp_sel.value) or "").strip(),
+            "ck": new_ck,
+            "cc": str((ev_val if field_hint == "cc" and ev_val is not None else row_w.cc_sel.value) or "").strip() if new_ck else "",
+            "te": new_te,
+            "tp": str((ev_val if field_hint == "tp" and ev_val is not None else row_w.tp_sel.value) or "").strip() if new_te else "",
+        }
+        if cur_state == row_w.snapshot and not structural:
+            return
+        row_w.snapshot.update(cur_state)
+
+        self.sync_draft_meta()
+        draft = self.get_draft()
+        for idx_c, cn in enumerate(draft.bundle.connections, start=1):
+            if (cn.seq or idx_c) == int(row_w.seq):
+                cn.signal_name = cur_state["sig"]
+                cn.from_endpoint = cur_state["fe"]
+                cn.from_pin = cur_state["fp"]
+                cn.cable_key = cur_state["ck"]
+                cn.cable_core = cur_state["cc"]
+                cn.to_endpoint = cur_state["te"]
+                cn.to_pin = cur_state["tp"]
+                break
+        self.mark_draft_dirty()
+
+        fresh_b = self.get_current_bundle()
+        if fresh_b is not None:
+            err_seqs_now = self.refresh_validation(fresh_b, c_by_id, w_by_id)
+            is_err = row_w.seq in err_seqs_now
+            is_lp = bool(new_fe and new_fe == new_te)
+            add_cls = "bg-red-50 border-red-300" if is_err else ("bg-amber-50/70 border-amber-200" if is_lp else "bg-white border-slate-200")
+            all_tints = {"bg-red-50", "border-red-300", "bg-amber-50/70", "border-amber-200", "bg-white", "border-slate-200"}
+            rem_cls = " ".join(sorted(all_tints - set(add_cls.split())))
+            row_w.row_box.classes(add=add_cls, remove=rem_cls)
+
+    def render_rows(
+        self,
         bundle: HarnessBundle,
         conns_by_id: dict[int, Any],
         wires_by_id: dict[int, Any],
@@ -755,9 +896,10 @@ def build_pin_table_section(
         to_endpoint_choices = {"": "NC/Stub"} | {d: d for d in endpoint_designators}
         from_endpoint_choices = {d: d for d in (endpoint_designators or ["X1"])}
 
-        net_count_badge.text = f"{len(bundle.connections)} rows"
-        pin_table_container.clear()
-        with pin_table_container:
+        self.net_count_badge.text = f"{len(bundle.connections)} rows"
+        signal_groups_now = self._signal_groups()
+        self.pin_table_container.clear()
+        with self.pin_table_container:
             if not bundle.connections:
                 ui.label("No pin mappings yet. Use the Quick-Add bar above, 'Auto-Map 1:1', 'Add Net', or 'Add Loop'.").classes("text-xs text-slate-400 italic py-2")
             for row in bundle.connections:
@@ -774,7 +916,7 @@ def build_pin_table_section(
                         bundle, row.from_endpoint, row.cable_key, row.to_endpoint, conns_by_id, wires_by_id
                     )
                     row_sig_opts = compatible_signal_choices(
-                        _signal_groups(), max_allowed_a=row_max_a, current_value=row.signal_name, group_filter="All"
+                        signal_groups_now, max_allowed_a=row_max_a, current_value=row.signal_name, group_filter="All"
                     )
                     raw_tokens = [
                         normalize_signal_label(tok)
@@ -822,127 +964,33 @@ def build_pin_table_section(
                         tp_opts = [row.to_pin] + tp_opts
                     tp_sel = ui.select(tp_opts, value=(row.to_pin if te_val else ""), with_input=True, new_value_mode="add-unique").classes("w-24 shrink-0").props("dense outlined use-input hide-selected fill-input input-debounce=0")
 
-                    last_saved: dict[str, Any] = {
-                        "sig": row.signal_name,
-                        "fe": fe_val,
-                        "fp": row.from_pin,
-                        "ck": ck_val,
-                        "cc": cc_val,
-                        "te": te_val,
-                        "tp": row.to_pin if te_val else "",
-                    }
-
-                    def _make_row_saver(
-                        r_seq: int,
-                        s_sig,
-                        s_fe,
-                        s_fp,
-                        s_ck,
-                        s_cc,
-                        s_te,
-                        s_tp,
-                        box_el,
-                        snap: dict[str, Any],
-                    ):
-                        _saving_row = False
-
-                        def _save_row(e=None, structural: bool = False, field_hint: str | None = None) -> None:
-                            nonlocal _saving_row
-                            if _saving_row:
-                                return
-                            _saving_row = True
-                            try:
-                                _save_row_inner(e=e, structural=structural, field_hint=field_hint)
-                            finally:
-                                _saving_row = False
-
-                        def _save_row_inner(e=None, structural: bool = False, field_hint: str | None = None) -> None:
-                            c_by_id, w_by_id = load_catalog_maps(db_path)
-                            cur_b = get_current_bundle()
-                            if cur_b is None:
-                                return
-
-                            ev_val = getattr(e, "value", None) if e is not None else None
-                            new_fe = str((ev_val if field_hint == "fe" and ev_val is not None else s_fe.value) or "X1").strip()
-                            raw_ck = ev_val if (field_hint == "ck" and ev_val is not None) else s_ck.value
-                            new_ck = str(raw_ck if raw_ck is not None else "").strip()
-                            new_te = str((ev_val if field_hint == "te" and ev_val is not None else s_te.value) or "").strip()
-
-                            def _sync_token_sel(sel_el: Any, opts: list[str], *, enabled: bool = True) -> None:
-                                if not enabled:
-                                    set_select_options(sel_el, [""], value="")
-                                    return
-                                cur_tok = str(sel_el.value or "").strip()
-                                eff_opts = [cur_tok] + opts if (cur_tok and cur_tok not in opts) else list(opts)
-                                set_select_options(sel_el, eff_opts, value=cur_tok or (eff_opts[0] if eff_opts else "1"))
-
-                            if structural:
-                                _sync_token_sel(s_fp, pins_for_endpoint(cur_b, new_fe, c_by_id))
-                                _sync_token_sel(s_cc, cores_for_cable(cur_b, new_ck, w_by_id) if new_ck else [], enabled=bool(new_ck))
-                                _sync_token_sel(s_tp, pins_for_endpoint(cur_b, new_te, c_by_id) if new_te else [], enabled=bool(new_te))
-
-                                new_max_a = max_path_current_a(cur_b, new_fe, new_ck, new_te, c_by_id, w_by_id)
-                                cur_sig_str = format_multi_signal_tokens(s_sig.value)
-                                updated_sig_opts = compatible_signal_choices(
-                                    _signal_groups(), max_allowed_a=new_max_a, current_value=cur_sig_str, group_filter="All"
-                                )
-                                for tok in cur_sig_str.split("/"):
-                                    tok_s = tok.strip()
-                                    if tok_s:
-                                        updated_sig_opts.setdefault(tok_s, tok_s)
-                                set_select_options(s_sig, updated_sig_opts)
-
-                            raw_sig_val = ev_val if (field_hint == "sig" and e is not None) else s_sig.value
-                            cur_state = {
-                                "sig": format_multi_signal_tokens(raw_sig_val),
-                                "fe": new_fe,
-                                "fp": str((ev_val if field_hint == "fp" and ev_val is not None else s_fp.value) or "").strip(),
-                                "ck": new_ck,
-                                "cc": str((ev_val if field_hint == "cc" and ev_val is not None else s_cc.value) or "").strip() if new_ck else "",
-                                "te": new_te,
-                                "tp": str((ev_val if field_hint == "tp" and ev_val is not None else s_tp.value) or "").strip() if new_te else "",
-                            }
-                            if cur_state == snap and not structural:
-                                return
-                            snap.update(cur_state)
-
-                            sync_draft_meta()
-                            draft = get_draft()
-                            for idx_c, cn in enumerate(draft.bundle.connections, start=1):
-                                if (cn.seq or idx_c) == int(r_seq):
-                                    cn.signal_name = cur_state["sig"]
-                                    cn.from_endpoint = cur_state["fe"]
-                                    cn.from_pin = cur_state["fp"]
-                                    cn.cable_key = cur_state["ck"]
-                                    cn.cable_core = cur_state["cc"]
-                                    cn.to_endpoint = cur_state["te"]
-                                    cn.to_pin = cur_state["tp"]
-                                    break
-                            mark_draft_dirty()
-
-                            fresh_b = get_current_bundle()
-                            if fresh_b is not None:
-                                err_seqs_now = refresh_validation(fresh_b, c_by_id, w_by_id)
-                                is_err = r_seq in err_seqs_now
-                                is_lp = bool(new_fe and new_fe == new_te)
-                                add_cls = "bg-red-50 border-red-300" if is_err else ("bg-amber-50/70 border-amber-200" if is_lp else "bg-white border-slate-200")
-                                all_tints = {"bg-red-50", "border-red-300", "bg-amber-50/70", "border-amber-200", "bg-white", "border-slate-200"}
-                                rem_cls = " ".join(sorted(all_tints - set(add_cls.split())))
-                                box_el.classes(add=add_cls, remove=rem_cls)
-                                on_harnesses_changed()
-
-                        return _save_row
-
-                    saver = _make_row_saver(
-                        row.seq, sig_sel, fe_sel, fp_sel, ck_sel, cc_sel, te_sel, tp_sel, row_box, last_saved
+                    row_w = _PinRowWidgets(
+                        seq=row.seq,
+                        sig_sel=sig_sel,
+                        fe_sel=fe_sel,
+                        fp_sel=fp_sel,
+                        ck_sel=ck_sel,
+                        cc_sel=cc_sel,
+                        te_sel=te_sel,
+                        tp_sel=tp_sel,
+                        row_box=row_box,
+                        snapshot={
+                            "sig": row.signal_name,
+                            "fe": fe_val,
+                            "fp": row.from_pin,
+                            "ck": ck_val,
+                            "cc": cc_val,
+                            "te": te_val,
+                            "tp": row.to_pin if te_val else "",
+                        },
                     )
-                    sig_sel.on_value_change(lambda e, fn=saver: fn(e, structural=False, field_hint="sig"))
-                    fe_sel.on_value_change(lambda e, fn=saver: fn(e, structural=True, field_hint="fe"))
-                    ck_sel.on_value_change(lambda e, fn=saver: fn(e, structural=True, field_hint="ck"))
-                    te_sel.on_value_change(lambda e, fn=saver: fn(e, structural=True, field_hint="te"))
-                    fp_sel.on_value_change(lambda e, fn=saver: fn(e, structural=False, field_hint="fp"))
-                    cc_sel.on_value_change(lambda e, fn=saver: fn(e, structural=False, field_hint="cc"))
-                    tp_sel.on_value_change(lambda e, fn=saver: fn(e, structural=False, field_hint="tp"))
+                    sig_sel.on_value_change(lambda e, rw=row_w: self._save_inline_row(rw, e, structural=False, field_hint="sig"))
+                    fe_sel.on_value_change(lambda e, rw=row_w: self._save_inline_row(rw, e, structural=True, field_hint="fe"))
+                    ck_sel.on_value_change(lambda e, rw=row_w: self._save_inline_row(rw, e, structural=True, field_hint="ck"))
+                    te_sel.on_value_change(lambda e, rw=row_w: self._save_inline_row(rw, e, structural=True, field_hint="te"))
+                    fp_sel.on_value_change(lambda e, rw=row_w: self._save_inline_row(rw, e, structural=False, field_hint="fp"))
+                    cc_sel.on_value_change(lambda e, rw=row_w: self._save_inline_row(rw, e, structural=False, field_hint="cc"))
+                    tp_sel.on_value_change(lambda e, rw=row_w: self._save_inline_row(rw, e, structural=False, field_hint="tp"))
 
                     res_txt = format_resistor_summary(
                         row.resistor_ohm, row.resistor_tol_pct, row.resistor_power_w, row.resistor_pn
@@ -951,27 +999,54 @@ def build_pin_table_section(
                         ui.button(
                             res_txt,
                             icon="bolt",
-                            on_click=lambda _e=None, r_obj=row: _open_resistor_dialog(r_obj),
+                            on_click=lambda _e=None, r_obj=row: self._open_resistor_dialog(r_obj),
                         ).props("dense outline size=sm color=amber-9 no-caps").classes("w-40 shrink-0 font-mono text-[11px] truncate").tooltip(f"Edit resistor: {res_txt}")
                     else:
                         ui.button(
                             "+ R",
                             icon="add",
-                            on_click=lambda _e=None, r_obj=row: _open_resistor_dialog(r_obj),
+                            on_click=lambda _e=None, r_obj=row: self._open_resistor_dialog(r_obj),
                         ).props("dense flat size=sm color=slate no-caps").classes("w-40 shrink-0 text-xs").tooltip("Add inline/termination resistor to this net")
 
                     rid = int(row.id if row.id is not None else -int(row.seq))
                     ui.button(
                         icon="delete",
-                        on_click=lambda _, c_id=rid, r_sq=int(row.seq): _delete_row(c_id, seq_fallback=r_sq),
+                        on_click=lambda _, c_id=rid, r_sq=int(row.seq): self._delete_row(c_id, seq_fallback=r_sq),
                     ).props("flat dense round size=sm color=negative").tooltip("Delete row")
 
-    return PinTableSection(
-        render_empty=_render_empty,
-        sync_quick_add=_sync_quick_add,
-        render_rows=_render_rows,
-        refresh_signal_group_options=_refresh_signal_group_options,
-        auto_map_1to1=_auto_map_1to1,
-        add_loop_row=_add_loop_row,
-        set_row_resistor=_set_row_resistor,
-    )
+    def to_section(self) -> PinTableSection:
+        return PinTableSection(
+            render_empty=self.render_empty,
+            sync_quick_add=self.sync_quick_add,
+            render_rows=self.render_rows,
+            refresh_signal_group_options=self.refresh_signal_group_options,
+            auto_map_1to1=self.auto_map_1to1,
+            add_loop_row=self.add_loop_row,
+            set_row_resistor=self.set_row_resistor,
+        )
+
+
+def build_pin_table_section(
+    *,
+    state: SessionState,
+    get_draft: Callable[[], DraftHarness],
+    sync_draft_meta: Callable[[], None],
+    mark_draft_dirty: Callable[[], None],
+    get_current_bundle: Callable[[], HarnessBundle | None],
+    refresh_validation: Callable[[HarnessBundle, dict[int, Any], dict[int, Any]], set[int]],
+    on_refresh_all: Callable[[bool], None],
+    on_harnesses_changed: Callable[[], None] | None = None,
+    set_status: Callable[[str], None],
+) -> PinTableSection:
+    """Build the Pin-Mapping & Netlist card; all edits stay strictly in the active draft."""
+    return PinTableView(
+        state=state,
+        get_draft=get_draft,
+        sync_draft_meta=sync_draft_meta,
+        mark_draft_dirty=mark_draft_dirty,
+        get_current_bundle=get_current_bundle,
+        refresh_validation=refresh_validation,
+        on_refresh_all=on_refresh_all,
+        on_harnesses_changed=on_harnesses_changed,
+        set_status=set_status,
+    ).to_section()
