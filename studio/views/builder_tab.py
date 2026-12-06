@@ -12,6 +12,7 @@ from nicegui import ui
 
 from studio.catalog import REPORTS_DIR, load_catalog_maps
 from studio.harness import (
+    DEFAULT_EXTERNAL_LINK_BASE_URL,
     EndpointRole,
     Harness,
     HarnessBundle,
@@ -123,6 +124,7 @@ def build_builder_tab(
                 "title": str(title_inp.value or "").strip(),
                 "rev": str(state.rev or DEFAULT_REV),
                 "legacy_pn": str(legacy_pn_inp.value or "").strip(),
+                "external_link": str(external_link_inp.value or "").strip(),
                 "cat_l1": cat1_now,
                 "cat_l2": cat2_now,
                 "length_m": (_init_len := float(len_inp.value if len_inp.value is not None else 0.50)),
@@ -148,6 +150,7 @@ def build_builder_tab(
         d["title"] = str(title_inp.value or "").strip()
         d["rev"] = str(state.rev or d.get("rev") or "A").strip()
         d["legacy_pn"] = str(legacy_pn_inp.value or "").strip()
+        d["external_link"] = str(external_link_inp.value or "").strip()
         d["cat_l1"] = normalize_cat_l1(str(cat1_sel.value or d.get("cat_l1") or "Standard"))
         d["cat_l2"] = normalize_cat_l2(str(cat2_sel.value or d.get("cat_l2") or "Production"))
         if d.get("cables"):
@@ -277,9 +280,15 @@ def build_builder_tab(
                 dwg_rev_inp = ui.input("Drawing / Rev").classes("w-52 font-mono").props("dense outlined readonly bg-color=grey-2").tooltip("Auto-generated Drawing No & Revision (read-only)")
                 legacy_pn_inp = (
                     ui.input("Legacy Part / Drawing No", placeholder="e.g. OLD-CAB-0042")
-                    .classes("w-72 font-mono")
+                    .classes("flex-1 min-w-72 font-mono")
                     .props("dense outlined clearable")
                     .tooltip("Optional legacy part or drawing number for cross-reference and search")
+                )
+                external_link_inp = (
+                    ui.input("Link", placeholder="e.g. STD-PROD-1000 or https://...")
+                    .classes("w-56 font-mono")
+                    .props("dense outlined clearable")
+                    .tooltip(f"Optional external link or relative path (default base URL: {DEFAULT_EXTERNAL_LINK_BASE_URL})")
                 )
 
             with ui.column().classes("w-full gap-1 pt-1"):
@@ -331,6 +340,7 @@ def build_builder_tab(
 
                 title_inp.on_value_change(_on_meta_field_edit)
                 legacy_pn_inp.on_value_change(_on_meta_field_edit)
+                external_link_inp.on_value_change(_on_meta_field_edit)
                 len_inp.on_value_change(_on_overall_len_edit)
                 tol_inp.on_value_change(_on_meta_field_edit)
                 hide_nc_pins_sw.on_value_change(_on_meta_field_edit)
@@ -602,6 +612,7 @@ def build_builder_tab(
                 _set_builder_dwg_rev(bundle.harness.dwg_no, bundle.harness.rev)
                 title_inp.value = bundle.harness.title
                 legacy_pn_inp.value = bundle.harness.legacy_pn or ""
+                external_link_inp.value = bundle.harness.external_link or ""
                 cat1_sel.value = normalize_cat_l1(bundle.harness.cat_l1)
                 cat2_sel.value = normalize_cat_l2(bundle.harness.cat_l2)
                 len_inp.value = bundle.harness.length_m
@@ -733,6 +744,7 @@ def build_builder_tab(
             "title": "",
             "rev": rev,
             "legacy_pn": "",
+            "external_link": "",
             "cat_l1": norm_cat1,
             "cat_l2": norm_cat2,
             "length_m": (_eff_empty_len := float(length_m) if length_m and float(length_m) > 0 else 0.50),
@@ -844,6 +856,7 @@ def build_builder_tab(
                 title=title,
                 rev=rev,
                 legacy_pn=str(draft.get("legacy_pn") or "").strip(),
+                external_link=str(draft.get("external_link") or "").strip(),
                 cat_l1=cat_l1,
                 cat_l2=cat_l2,
                 length_m=length_m,

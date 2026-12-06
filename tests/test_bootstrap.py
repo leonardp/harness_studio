@@ -1689,5 +1689,99 @@ class TestBootstrapAndTemplates(unittest.TestCase):
                 ui_mod.input = orig_input
 
 
+
+    def test_external_link_field_base_url_resolution_and_tab1_column_replaces_artifacts(self):
+        import sys
+        import types
+        from unittest import mock
+        from nicegui_stubs import install_nicegui_stubs
+        from studio.harness import DEFAULT_EXTERNAL_LINK_BASE_URL, resolve_external_link
+
+        # Base URL resolution for relative paths, leading slashes, absolute URLs, empty & unsafe schemes
+        self.assertEqual(resolve_external_link(""), "")
+        self.assertEqual(resolve_external_link("   "), "")
+        self.assertEqual(
+            resolve_external_link("STD-PROD-1000"),
+            f"{DEFAULT_EXTERNAL_LINK_BASE_URL.rstrip('/')}/STD-PROD-1000",
+        )
+        self.assertEqual(
+            resolve_external_link("/cab/42"),
+            f"{DEFAULT_EXTERNAL_LINK_BASE_URL.rstrip('/')}/cab/42",
+        )
+        self.assertEqual(
+            resolve_external_link("https://wiki.internal/harness/99"),
+            "https://wiki.internal/harness/99",
+        )
+        self.assertEqual(resolve_external_link("javascript:alert(1)"), "")
+
+        install_nicegui_stubs()
+        ui_mod = sys.modules["nicegui"].ui
+        created_inputs = []
+        orig_input = ui_mod.input
+
+        def _cap_input(*a, **kw):
+            el = orig_input(*a, **kw)
+            created_inputs.append(el)
+            return el
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = Path(tmp) / "ext_link.db"
+            res = bootstrap_all(db_file)
+            repo = HarnessRepository(db_file)
+            tpl2_id = int(res["templates"]["TPL-PROD-0002"])
+
+            import app as app_mod
+
+            ui_mod.input = _cap_input
+            try:
+                with mock.patch.object(app_mod, "DEFAULT_DB_PATH", db_file):
+                    ctrl = app_mod.main_page()
+                    ht = ctrl.harnesses_tab
+
+                    # Tab 1 shows Link column instead of Artifacts column
+                    col_names = [c["name"] for c in ht.table.columns]
+                    self.assertNotIn("artifacts_url", col_names)
+                    self.assertEqual(col_names[-1], "external_link_url")
+                    link_col = next(c for c in ht.table.columns if c["name"] == "external_link_url")
+                    self.assertEqual(link_col["label"], "Link")
+
+                    # Create from template -> Link starts empty
+                    self.assertTrue(ctrl.builder_tab.create_new_harness(template_id=tpl2_id))
+                    link_inp = next(i for i in created_inputs if getattr(i, "label", "") == "Link")
+                    self.assertEqual(link_inp.value, "")
+
+                    # Enter relative path -> resolves against DEFAULT_EXTERNAL_LINK_BASE_URL on Tab 1
+                    link_inp.value = "drawings/STD-PROD-1000"
+                    for cb in link_inp._change_cbs:
+                        cb(types.SimpleNamespace(value="drawings/STD-PROD-1000"))
+                    new_hid = ctrl.builder_tab.save_builder_as_new_drawing()
+                    assert new_hid is not None
+                    saved = repo.load_bundle(int(new_hid))
+                    assert saved is not None
+                    self.assertEqual(saved.harness.external_link, "drawings/STD-PROD-1000")
+
+                    ht.refresh()
+                    row_a = next(r for r in ht.table.rows if r["id"] == int(new_hid))
+                    self.assertEqual(
+                        row_a["external_link_url"],
+                        f"{DEFAULT_EXTERNAL_LINK_BASE_URL.rstrip('/')}/drawings/STD-PROD-1000",
+                    )
+
+                    # Revision carries external_link forward; full https URL is preserved verbatim
+                    self.assertTrue(ctrl.builder_tab.load_harness_as_draft(int(new_hid)))
+                    self.assertEqual(link_inp.value, "drawings/STD-PROD-1000")
+                    rev_b_id = ctrl.builder_tab.commit_new_revision()
+                    assert rev_b_id is not None
+                    rev_b = repo.load_bundle(int(rev_b_id))
+                    assert rev_b is not None
+                    self.assertEqual(rev_b.harness.external_link, "drawings/STD-PROD-1000")
+
+                    # Empty link renders empty URL on template rows
+                    tpl_row = next(r for r in ht.table.rows if r["id"] == tpl2_id)
+                    self.assertEqual(tpl_row["external_link_url"], "")
+            finally:
+                ui_mod.input = orig_input
+
+
 if __name__ == "__main__":
     unittest.main()

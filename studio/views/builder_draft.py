@@ -204,6 +204,7 @@ def bundle_to_draft(bundle: HarnessBundle) -> dict[str, Any]:
         "title": str(h.title or ""),
         "rev": str(h.rev or "A"),
         "legacy_pn": str(h.legacy_pn or ""),
+        "external_link": str(h.external_link or ""),
         "cat_l1": normalize_cat_l1(str(h.cat_l1 or "Standard")),
         "cat_l2": normalize_cat_l2(str(h.cat_l2 or "Production")),
         "length_m": float(h.length_m),
@@ -302,6 +303,7 @@ def draft_to_bundle(draft: dict[str, Any], repo: HarnessRepository) -> HarnessBu
         title=str(draft.get("title") or ""),
         rev=str(draft.get("rev") or DEFAULT_REV),
         legacy_pn=str(draft.get("legacy_pn") or "").strip(),
+        external_link=str(draft.get("external_link") or "").strip(),
         cat_l1=normalize_cat_l1(str(draft.get("cat_l1") or "Standard")),
         cat_l2=normalize_cat_l2(str(draft.get("cat_l2") or "Production")),
         length_m=(
@@ -385,6 +387,7 @@ def template_bundle_to_draft(
     draft["title"] = draft_title
     draft["rev"] = rev
     draft["legacy_pn"] = ""
+    draft["external_link"] = ""
     draft["cat_l1"] = normalize_cat_l1(cat_l1)
     draft["cat_l2"] = normalize_cat_l2(cat_l2)
     return draft

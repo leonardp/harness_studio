@@ -16,6 +16,7 @@ from studio.harness import (
     filter_newest_revisions,
     format_drawing_rev_label,
     report_urls_for_harness,
+    resolve_external_link,
 )
 from studio.search import (
     build_pin_pair_graph_svg,
@@ -352,7 +353,7 @@ class HarnessesTab:
                 {"name": "image_count", "label": "Picture", "field": "image_count", "sortable": False, "align": "center"},
                 {"name": "html_url", "label": "ATR", "field": "html_url", "sortable": False, "align": "left"},
                 {"name": "mfg_url", "label": "Manufacturing Overview", "field": "mfg_url", "sortable": False, "align": "left"},
-                {"name": "artifacts_url", "label": "Artifacts", "field": "artifacts_url", "sortable": False, "align": "left"},
+                {"name": "external_link_url", "label": "Link", "field": "external_link_url", "sortable": False, "align": "left"},
             ]
             self.table = ui.table(
                 columns=cols,
@@ -410,12 +411,21 @@ class HarnessesTab:
                 """,
             )
             self.table.add_slot(
-                "body-cell-artifacts_url",
+                "body-cell-external_link_url",
                 r"""
                 <q-td :props="props">
-                    <a :href="props.row.artifacts_url" download class="text-teal-700 underline font-medium">
-                        Download .zip
+                    <a
+                        v-if="props.row.external_link_url"
+                        :href="props.row.external_link_url"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        :title="props.row.external_link_url"
+                        class="text-teal-700 underline font-medium"
+                        @click.stop
+                    >
+                        Open Link
                     </a>
+                    <span v-else class="text-slate-400">—</span>
                 </q-td>
                 """,
             )
@@ -571,7 +581,8 @@ class HarnessesTab:
                     "image_count": int(h.image_count),
                     "html_url": atr_url,
                     "mfg_url": mfg_url,
-                    "artifacts_url": artifact_bundle_url_for_harness(hid, h.dwg_no, h.rev),
+                    "external_link": h.external_link,
+                    "external_link_url": resolve_external_link(h.external_link),
                 }
             )
 

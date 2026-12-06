@@ -370,11 +370,31 @@ def next_revision_label(rev: str | None) -> str:
 
 
 DEFAULT_LENGTH_TOLERANCE_RATIO = 0.10
+DEFAULT_EXTERNAL_LINK_BASE_URL = "https://docs.example.local/"
 
 
 def default_length_tolerance_m(length_m: float) -> float:
     """Return the default 10% length tolerance in meters for a given nominal length."""
     return round(max(0.0, float(length_m)) * DEFAULT_LENGTH_TOLERANCE_RATIO, 4)
+
+
+def resolve_external_link(
+    raw_link: str | None,
+    *,
+    base_url: str = DEFAULT_EXTERNAL_LINK_BASE_URL,
+) -> str:
+    """Resolve an external harness link against DEFAULT_EXTERNAL_LINK_BASE_URL when relative."""
+    val = str(raw_link or "").strip()
+    if not val:
+        return ""
+    low = val.lower()
+    if low.startswith(("javascript:", "vbscript:", "data:")):
+        return ""
+    if low.startswith(("http://", "https://")):
+        return val
+    base = str(base_url or "").strip().rstrip("/")
+    rel = val.lstrip("/")
+    return f"{base}/{rel}" if base else rel
 
 
 @dataclass(slots=True)
@@ -383,6 +403,7 @@ class Harness:
     title: str
     rev: str = "A"
     legacy_pn: str = ""
+    external_link: str = ""
     cat_l1: str = "Standard"
     cat_l2: str = "Prod"
     length_m: float = 0.50
@@ -518,8 +539,9 @@ CREATE TABLE IF NOT EXISTS harnesses (
     dwg_no      TEXT NOT NULL UNIQUE,
     title       TEXT NOT NULL,
     rev         TEXT NOT NULL DEFAULT 'A',
-    legacy_pn   TEXT NOT NULL DEFAULT '',
-    cat_l1      TEXT NOT NULL DEFAULT 'Standard',
+    legacy_pn     TEXT NOT NULL DEFAULT '',
+    external_link TEXT NOT NULL DEFAULT '',
+    cat_l1        TEXT NOT NULL DEFAULT 'Standard',
     cat_l2      TEXT NOT NULL DEFAULT 'Prod',
     length_m    REAL NOT NULL DEFAULT 0.50,
     tol_m       REAL NOT NULL DEFAULT 0.05,
@@ -999,14 +1021,15 @@ class HarnessRepository:
     def upsert_harness(self, harness: Harness) -> int:
         with self.transaction() as conn:
             legacy_val = str(harness.legacy_pn or "").strip()
+            ext_link_val = str(harness.external_link or "").strip()
             hide_nc_int = 1 if harness.hide_unconnected_pins else 0
             if harness.id is not None:
                 conn.execute(
                     """
                     UPDATE harnesses
-                    SET dwg_no = ?, title = ?, rev = ?, legacy_pn = ?, cat_l1 = ?, cat_l2 = ?,
-                        length_m = ?, tol_m = ?, notes = ?, hide_unconnected_pins = ?,
-                        updated_at = datetime('now')
+                    SET dwg_no = ?, title = ?, rev = ?, legacy_pn = ?, external_link = ?,
+                        cat_l1 = ?, cat_l2 = ?, length_m = ?, tol_m = ?, notes = ?,
+                        hide_unconnected_pins = ?, updated_at = datetime('now')
                     WHERE id = ?
                     """,
                     (
@@ -1014,6 +1037,7 @@ class HarnessRepository:
                         harness.title,
                         harness.rev,
                         legacy_val,
+                        ext_link_val,
                         harness.cat_l1,
                         harness.cat_l2,
                         harness.length_m,
@@ -1028,13 +1052,15 @@ class HarnessRepository:
                 conn.execute(
                     """
                     INSERT INTO harnesses (
-                        dwg_no, title, rev, legacy_pn, cat_l1, cat_l2, length_m, tol_m, notes, hide_unconnected_pins
+                        dwg_no, title, rev, legacy_pn, external_link, cat_l1, cat_l2,
+                        length_m, tol_m, notes, hide_unconnected_pins
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(dwg_no) DO UPDATE SET
                         title = excluded.title,
                         rev = excluded.rev,
                         legacy_pn = excluded.legacy_pn,
+                        external_link = excluded.external_link,
                         cat_l1 = excluded.cat_l1,
                         cat_l2 = excluded.cat_l2,
                         length_m = excluded.length_m,
@@ -1048,6 +1074,7 @@ class HarnessRepository:
                         harness.title,
                         harness.rev,
                         legacy_val,
+                        ext_link_val,
                         harness.cat_l1,
                         harness.cat_l2,
                         harness.length_m,
@@ -1081,6 +1108,7 @@ class HarnessRepository:
             title=str(r["title"]),
             rev=str(r["rev"]),
             legacy_pn=str(r["legacy_pn"] or ""),
+            external_link=str(r["external_link"] or ""),
             cat_l1=str(r["cat_l1"]),
             cat_l2=str(r["cat_l2"]),
             length_m=float(r["length_m"]),
