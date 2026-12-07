@@ -46,7 +46,6 @@ from studio.views.builder_draft import (
     infer_title_and_rev,
     make_empty_draft,
     next_dwg_for_type,
-    rebuild_dwg_with_type_stage,
     reindex_draft_connections,
     template_bundle_to_draft,
 )
@@ -405,17 +404,24 @@ class BuilderTab:
 
     def _resolve_revision_target(
         self,
-        base_dwg: str,
-        base_rev: str,
+        base_h: Harness,
         cat_l1: str,
         cat_l2: str,
     ) -> tuple[str, bool, str | None]:
-        """Compute (clean_base_dwg, same_base, fallback_rev) consistently for preview, modal, and commit."""
-        rebuilt_dwg = rebuild_dwg_with_type_stage(self.repo, base_dwg, cat_l1, cat_l2)
-        clean_base_dwg = strip_revision_suffix(rebuilt_dwg)
-        same_base = clean_base_dwg.upper() == strip_revision_suffix(base_dwg).upper()
-        fallback_rev = base_rev if same_base else None
-        return clean_base_dwg, same_base, fallback_rev
+        """Compute (clean_base_dwg, same_base, fallback_rev) consistently for preview, modal, and commit.
+
+        Changing Type or Stage allocates the lowest unused global sequence number instead of copying
+        the source drawing's sequence number across prefixes.
+        """
+        norm_t = HarnessType.parse(cat_l1)
+        norm_s = HarnessStage.parse(cat_l2)
+        same_base = (
+            norm_t == HarnessType.parse(base_h.cat_l1)
+            and norm_s == HarnessStage.parse(base_h.cat_l2)
+        )
+        if same_base:
+            return strip_revision_suffix(base_h.dwg_no), True, base_h.rev
+        return next_dwg_for_type(self.repo, norm_t, norm_s), False, None
 
     def _on_builder_type_stage_change(self, _e: Any = None) -> None:
         if self._loading_form:
@@ -430,20 +436,16 @@ class BuilderTab:
         )
         if src_bundle is not None:
             base_h = src_bundle.harness
-            clean_base, same_base, _fb = self._resolve_revision_target(
-                base_h.dwg_no, base_h.rev, chosen_t, chosen_s
-            )
+            clean_base, same_base, _fb = self._resolve_revision_target(base_h, chosen_t, chosen_s)
             if same_base:
                 next_r = normalize_alpha_revision(base_h.rev)
                 next_d = base_h.dwg_no
             else:
-                next_r = self.repo.next_revision_for_base(clean_base, fallback_rev=None)
-                next_d = f"{clean_base}-R{next_r}"
+                next_r = DEFAULT_REV
+                next_d = clean_base
         else:
-            cur_dwg = str(self.state.dwg_no or "").strip()
-            clean_base = strip_revision_suffix(rebuild_dwg_with_type_stage(self.repo, cur_dwg, chosen_t, chosen_s))
+            next_d = next_dwg_for_type(self.repo, chosen_t, chosen_s)
             next_r = DEFAULT_REV
-            next_d = clean_base
         self._set_builder_dwg_rev(next_d, next_r)
         if draft is not None:
             h = draft.bundle.harness
@@ -943,8 +945,8 @@ class BuilderTab:
         norm_cat2 = normalize_cat_l2(str(self.cat2_sel.value or dh.cat_l2 or base_h.cat_l2))
         entered_title = (str(self.title_inp.value or "") or dh.title or base_h.title).strip() or base_h.title
         entered_len = float(dh.length_m or base_h.length_m)
-        clean_base_dwg, _same_base, fallback_rev = self._resolve_revision_target(
-            base_h.dwg_no, base_h.rev, norm_cat1, norm_cat2
+        clean_base_dwg, same_base, fallback_rev = self._resolve_revision_target(
+            base_h, norm_cat1, norm_cat2
         )
         notes_val = dh.notes
 
@@ -953,14 +955,15 @@ class BuilderTab:
                 draft=draft,
                 dwg_no="",
                 title=entered_title,
-                rev="",
+                rev="" if same_base else DEFAULT_REV,
                 cat_l1=norm_cat1,
                 cat_l2=norm_cat2,
                 length_m=entered_len,
                 notes=notes_val,
                 copy_image_from_id=int(src_id),
-                revision_base_dwg=clean_base_dwg,
-                revision_fallback_rev=fallback_rev,
+                allocate_new_dwg=not same_base,
+                revision_base_dwg=clean_base_dwg if same_base else None,
+                revision_fallback_rev=fallback_rev if same_base else None,
             )
         except ValueError as exc:
             ui.notify(str(exc), type="negative")
@@ -1066,14 +1069,17 @@ class BuilderTab:
             ui.notify("Source drawing no longer exists; save as a new drawing instead.", type="warning")
             return
         base_h = src_bundle.harness
-        clean_base_dwg, _same_base, fallback_rev = self._resolve_revision_target(
-            base_h.dwg_no,
-            base_h.rev,
+        clean_base_dwg, same_base, fallback_rev = self._resolve_revision_target(
+            base_h,
             normalize_cat_l1(str(self.cat1_sel.value or base_h.cat_l1)),
             normalize_cat_l2(str(self.cat2_sel.value or base_h.cat_l2)),
         )
-        proposed_rev = self.repo.next_revision_for_base(clean_base_dwg, fallback_rev)
-        proposed_dwg = f"{clean_base_dwg}-R{proposed_rev}"
+        if same_base:
+            proposed_rev = self.repo.next_revision_for_base(clean_base_dwg, fallback_rev)
+            proposed_dwg = f"{clean_base_dwg}-R{proposed_rev}"
+        else:
+            proposed_rev = DEFAULT_REV
+            proposed_dwg = clean_base_dwg
         open_confirm_modal(
             self.confirm_dlg,
             title="Confirm Save as New Revision",

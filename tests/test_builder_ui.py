@@ -619,14 +619,14 @@ class TestBuilderAndHarnessesUI(unittest.TestCase):
                 self.assertEqual(ctrl.state.draft_harness.bundle.cables, [])
                 self.assertEqual((ctrl.state.draft_harness.bundle.connections[0].cable_key, ctrl.state.draft_harness.bundle.connections[0].cable_core), ("", ""))
 
-                # Clearing notes & changing Type to Custom saves empty notes and Rev A (CC-PROD-1000-RA)
+                # Clearing notes & changing Type to Custom saves empty notes and allocates lowest unused number (CC-PROD-1001)
                 b_view.notes_editor.value = ""
                 b_view.cat1_sel.value = "Custom"
                 new_rev_hid = ctrl.builder_tab.commit_new_revision()
                 assert new_rev_hid is not None
                 saved_rev = repo.load_bundle(new_rev_hid)
                 assert saved_rev is not None
-                self.assertEqual((saved_rev.harness.notes, saved_rev.harness.dwg_no, saved_rev.harness.rev), ("", "CC-PROD-1000-RA", "A"))
+                self.assertEqual((saved_rev.harness.notes, saved_rev.harness.dwg_no, saved_rev.harness.rev), ("", "CC-PROD-1001", "A"))
 
                 # Change status updates loaded draft's status immediately
                 ctrl.harnesses_tab.change_harness_status(HarnessStatus.RELEASED, new_rev_hid)
@@ -659,6 +659,12 @@ class TestBuilderAndHarnessesUI(unittest.TestCase):
                 cables=[HarnessCable(harness_id=0, cable_key="W1", wire_id=wid)],
                 connections=[],
             )
+            hid_high, _, _ = repo.create_bundle(
+                Harness(dwg_no="STD-PROD-1005", title="High Numbered", rev="A", cat_l1="Standard", cat_l2="Production"),
+                endpoints=[HarnessEndpoint(harness_id=0, designator="X1", connector_id=cid)],
+                cables=[HarnessCable(harness_id=0, cable_key="W1", wire_id=wid)],
+                connections=[],
+            )
 
             with open_studio(db) as (ctrl, _, _):
                 assert ctrl.builder_tab is not None and ctrl.builder_tab.view is not None
@@ -668,20 +674,47 @@ class TestBuilderAndHarnessesUI(unittest.TestCase):
                 # Switch Standard -> Template -> Standard restores STD-PROD-1000-RB
                 bview.cat1_sel.value = "Template"
                 bview._on_builder_type_stage_change()
-                self.assertTrue(ctrl.state.dwg_no.startswith("TPL-PROD-"))
+                self.assertEqual((ctrl.state.dwg_no, ctrl.state.rev), ("TPL-PROD-0001", "A"))
                 bview.cat1_sel.value = "Standard"
                 bview._on_builder_type_stage_change()
                 self.assertEqual((ctrl.state.dwg_no, ctrl.state.rev), ("STD-PROD-1000-RB", "B"))
 
-                # Switch Stage Production -> Development previews and commits STD-DEV-1000-RA
+                # Switch Stage Production -> Development allocates lowest unused 1001 (not 1000 or 1006)
                 bview.cat2_sel.value = "Development"
                 bview._on_builder_type_stage_change()
-                self.assertEqual((ctrl.state.dwg_no, ctrl.state.rev), ("STD-DEV-1000-RA", "A"))
+                self.assertEqual((ctrl.state.dwg_no, ctrl.state.rev), ("STD-DEV-1001", "A"))
                 new_id = ctrl.builder_tab.commit_new_revision()
                 assert new_id is not None
                 saved = repo.load_bundle(new_id)
                 assert saved is not None
-                self.assertEqual((saved.harness.dwg_no, saved.harness.rev), ("STD-DEV-1000-RA", "A"))
+                self.assertEqual((saved.harness.dwg_no, saved.harness.rev), ("STD-DEV-1001", "A"))
+
+                # Opening high-numbered STD-PROD-1005 and saving a new drawing fills gap at 1002 (never skips to 1006)
+                self.assertTrue(ctrl.builder_tab.load_harness_as_draft(hid_high))
+                new_from_high = ctrl.builder_tab.save_builder_as_new_drawing()
+                assert new_from_high is not None
+                saved_from_high = repo.load_bundle(new_from_high)
+                assert saved_from_high is not None
+                self.assertEqual((saved_from_high.harness.dwg_no, saved_from_high.harness.rev), ("STD-PROD-1002", "A"))
+
+                # Changing Type on STD-PROD-1005 allocates lowest unused 1003 (never copies 1005 into CC-PROD-1005)
+                self.assertTrue(ctrl.builder_tab.load_harness_as_draft(hid_high))
+                bview.cat1_sel.value = "Custom"
+                bview._on_builder_type_stage_change()
+                self.assertEqual((ctrl.state.dwg_no, ctrl.state.rev), ("CC-PROD-1003", "A"))
+                custom_from_high = ctrl.builder_tab.commit_new_revision()
+                assert custom_from_high is not None
+                saved_custom = repo.load_bundle(custom_from_high)
+                assert saved_custom is not None
+                self.assertEqual((saved_custom.harness.dwg_no, saved_custom.harness.rev), ("CC-PROD-1003", "A"))
+
+                # Keeping Type/Stage unchanged on STD-PROD-1005 still increments its own revision to STD-PROD-1005-RB
+                self.assertTrue(ctrl.builder_tab.load_harness_as_draft(hid_high))
+                high_rev_b = ctrl.builder_tab.commit_new_revision()
+                assert high_rev_b is not None
+                saved_high_b = repo.load_bundle(high_rev_b)
+                assert saved_high_b is not None
+                self.assertEqual((saved_high_b.harness.dwg_no, saved_high_b.harness.rev), ("STD-PROD-1005-RB", "B"))
 
     def test_tab1_row_click_and_unrelated_delete_do_not_clobber_builder_draft(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

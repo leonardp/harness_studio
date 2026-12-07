@@ -17,8 +17,6 @@ from studio.harness import (
     HarnessStatus,
     HarnessType,
     default_length_tolerance_m,
-    extract_drawing_seq,
-    format_type_stage_drawing_number,
     normalize_alpha_revision,
     normalize_signal_label,
 )
@@ -36,27 +34,6 @@ def next_dwg_for_type(
     if norm_t == HarnessType.TEMPLATE:
         return repo.next_template_drawing_number(width=4, cat_l2=norm_s)
     return repo.next_drawing_number(width=4, cat_l1=norm_t, cat_l2=norm_s)
-
-
-def rebuild_dwg_with_type_stage(
-    repo: HarnessRepository,
-    cur_dwg: str,
-    cat_l1_val: str | HarnessType,
-    cat_l2_val: str | HarnessStage,
-) -> str:
-    norm_t = HarnessType.parse(cat_l1_val)
-    norm_s = HarnessStage.parse(cat_l2_val)
-    parsed = extract_drawing_seq(cur_dwg)
-    if parsed is not None:
-        seq_num, raw_rev = parsed
-        if norm_t == HarnessType.TEMPLATE and not (1 <= seq_num < 1000):
-            return next_dwg_for_type(repo, norm_t, norm_s)
-        if norm_t != HarnessType.TEMPLATE and seq_num < 1000:
-            return next_dwg_for_type(repo, norm_t, norm_s)
-        base = format_type_stage_drawing_number(norm_t, norm_s, seq_num, width=4)
-        rev_tok = normalize_alpha_revision(raw_rev, default="") if raw_rev else ""
-        return f"{base}-R{rev_tok}" if rev_tok else base
-    return next_dwg_for_type(repo, norm_t, norm_s)
 
 
 def format_multi_signal_tokens(raw_val: Any) -> str:

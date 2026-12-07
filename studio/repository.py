@@ -286,9 +286,13 @@ class HarnessRepository:
                 if candidate not in used_nums:
                     return format_type_stage_drawing_number(norm_t, norm_s, candidate, width=width)
             raise ValueError("Exhausted template drawing numbers (< 1000)")
-        nums = cls._collect_drawing_numbers_conn(conn, templates_only=False)
-        next_n = max(max(nums, default=999), 999) + 1
-        return format_type_stage_drawing_number(norm_t, norm_s, next_n, width=width)
+        used_nums = {
+            n for n in cls._collect_drawing_numbers_conn(conn, templates_only=False) if n >= 1000
+        }
+        candidate = 1000
+        while candidate in used_nums:
+            candidate += 1
+        return format_type_stage_drawing_number(norm_t, norm_s, candidate, width=width)
 
     def next_drawing_number(
         self,
@@ -297,7 +301,7 @@ class HarnessRepository:
         cat_l1: str | HarnessType = HarnessType.STANDARD,
         cat_l2: str | HarnessStage = HarnessStage.PRODUCTION,
     ) -> str:
-        """Compute the next auto-incrementing standard/custom drawing number (>= 1000; numbers < 1000 are templates)."""
+        """Compute the lowest unused global standard/custom drawing number (>= 1000; < 1000 are templates)."""
         norm_t = HarnessType.parse(cat_l1)
         if norm_t == HarnessType.TEMPLATE:
             norm_t = HarnessType.STANDARD
@@ -310,7 +314,7 @@ class HarnessRepository:
         *,
         cat_l2: str | HarnessStage = HarnessStage.PRODUCTION,
     ) -> str:
-        """Compute the next auto-incrementing template drawing number strictly below 1000 (0001..0999)."""
+        """Compute the lowest unused template drawing number strictly below 1000 (0001..0999)."""
         with self.transaction() as conn:
             return self._next_drawing_number_for_type_conn(
                 conn, cat_l1=HarnessType.TEMPLATE, cat_l2=cat_l2, width=width

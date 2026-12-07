@@ -152,7 +152,7 @@ class WireSpec:
 
 
 _REV_SUFFIX_RE = r"(?:-R[A-Za-z0-9]+)+$"
-_DWG_SEQ_RE = re.compile(r"-(\d+)(?:-R([A-Za-z0-9]+))?$")
+_DWG_SEQ_RE = re.compile(r"(?:^|-)(\d+)(?:-R([A-Za-z0-9]+))?$")
 
 
 def extract_drawing_seq(dwg_no: str | None) -> tuple[int, str] | None:

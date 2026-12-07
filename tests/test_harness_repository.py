@@ -200,6 +200,23 @@ class TestHarnessRepository(unittest.TestCase):
             self.assertEqual(repo.next_revision_for_base("STD-PROD-1000", "A"), "C")
             self.assertEqual(repo.next_drawing_number(cat_l1="Standard", cat_l2="Production"), "STD-PROD-1001")
 
+            # A higher existing drawing number (1005) must never cause 1001..1004 to be skipped
+            repo.upsert_harness(Harness(dwg_no="STD-PROD-1005", title="High Number", rev="A", cat_l1="Standard", cat_l2="Production"))
+            self.assertEqual(repo.next_drawing_number(cat_l1="Standard", cat_l2="Production"), "STD-PROD-1001")
+            self.assertEqual(repo.next_drawing_number(cat_l1="Custom", cat_l2="Development"), "CC-DEV-1001")
+
+            # Global sequence shared across all non-template prefixes, and deleting fills the freed gap
+            hid_1001 = repo.upsert_harness(Harness(dwg_no="CC-DEV-1001", title="Custom Dev", rev="A", cat_l1="Custom", cat_l2="Development"))
+            self.assertEqual(repo.next_drawing_number(cat_l1="Standard", cat_l2="Production"), "STD-PROD-1002")
+            repo.delete_harness(hid_1001)
+            self.assertEqual(repo.next_drawing_number(cat_l1="Standard", cat_l2="Production"), "STD-PROD-1001")
+
+            # Templates keep independent 0001..0999 lowest-unused allocation
+            repo.upsert_harness(Harness(dwg_no="TPL-PROD-0001", title="Tpl 1", rev="A", cat_l1="Template", cat_l2="Production"))
+            repo.upsert_harness(Harness(dwg_no="TPL-PROD-0003", title="Tpl 3", rev="A", cat_l1="Template", cat_l2="Production"))
+            self.assertEqual(repo.next_template_drawing_number(cat_l2="Testing"), "TPL-LL-0002")
+            self.assertEqual(repo.next_drawing_number(cat_l1="Standard", cat_l2="Production"), "STD-PROD-1001")
+
     def test_loop_connections_persistence_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_file = Path(tmp) / "rev_loops.db"
