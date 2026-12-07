@@ -23,7 +23,6 @@ from studio.harness import (
     HarnessType,
     ValidationSeverity,
     default_length_tolerance_m,
-    extract_drawing_seq,
     format_drawing_rev_label,
     get_external_link_base_url,
     is_template_cat_or_dwg,
@@ -39,6 +38,7 @@ from studio.state import (
     SessionState,
     normalize_cat_l1,
     normalize_cat_l2,
+    open_confirm_modal,
 )
 from studio.views.builder_draft import (
     DEFAULT_REV,
@@ -148,7 +148,6 @@ class BuilderTab:
                 get_current_bundle=self._current_bundle,
                 refresh_validation=self._refresh_validation_banner,
                 on_refresh_all=lambda reload_fields: self.refresh_all(reload_form_fields=reload_fields),
-                on_harnesses_changed=self.on_harnesses_changed,
                 set_status=self.set_status,
             )
 
@@ -243,7 +242,7 @@ class BuilderTab:
             self.notes_editor = ui.textarea(
                 placeholder="Enter manufacturing & assembly notes (Markdown supported)..."
             ).classes("w-full").props("dense outlined rows=4")
-            self.notes_md_preview = ui.markdown("", extras=MARKDOWN2_EXTRAS).classes("w-full min-h-24 p-2.5 rounded border border-slate-200 bg-slate-50 text-xs")
+            self.notes_md_preview = ui.markdown("", extras=MARKDOWN2_EXTRAS, sanitize=True).classes("w-full min-h-24 p-2.5 rounded border border-slate-200 bg-slate-50 text-xs")
             self.notes_md_preview.set_visibility(False)
             self.notes_preview_toggle.on_value_change(self._sync_notes_preview)
             self.notes_editor.on_value_change(self._on_notes_edit)
@@ -375,6 +374,8 @@ class BuilderTab:
         self._mark_draft_dirty()
 
     def _on_notes_edit(self, _e: Any = None) -> None:
+        if self._loading_form:
+            return
         self._apply_preview_visibility(bool(self.notes_preview_toggle.value))
         self._on_meta_field_edit()
 
@@ -402,21 +403,50 @@ class BuilderTab:
                 self._loading_form = False
         self._on_meta_field_edit()
 
+    def _resolve_revision_target(
+        self,
+        base_dwg: str,
+        base_rev: str,
+        cat_l1: str,
+        cat_l2: str,
+    ) -> tuple[str, bool, str | None]:
+        """Compute (clean_base_dwg, same_base, fallback_rev) consistently for preview, modal, and commit."""
+        rebuilt_dwg = rebuild_dwg_with_type_stage(self.repo, base_dwg, cat_l1, cat_l2)
+        clean_base_dwg = strip_revision_suffix(rebuilt_dwg)
+        same_base = clean_base_dwg.upper() == strip_revision_suffix(base_dwg).upper()
+        fallback_rev = base_rev if same_base else None
+        return clean_base_dwg, same_base, fallback_rev
+
     def _on_builder_type_stage_change(self, _e: Any = None) -> None:
         if self._loading_form:
             return
         chosen_t = normalize_cat_l1(str(self.cat1_sel.value or HarnessType.STANDARD.value))
         chosen_s = normalize_cat_l2(str(self.cat2_sel.value or HarnessStage.PRODUCTION.value))
-        cur_dwg = str(self.state.dwg_no or "").strip()
-        cur_rev = str(self.state.rev or "").strip()
-        next_d = rebuild_dwg_with_type_stage(self.repo, cur_dwg, chosen_t, chosen_s)
-        old_seq = extract_drawing_seq(cur_dwg)
-        new_seq = extract_drawing_seq(next_d)
-        same_seq = bool(old_seq and new_seq and old_seq[0] == new_seq[0])
-        next_r = normalize_alpha_revision(cur_rev) if same_seq else DEFAULT_REV
+        draft = self.state.draft_harness
+        src_bundle = (
+            self.repo.load_bundle(int(draft.source_harness_id))
+            if (draft is not None and draft.source_harness_id is not None)
+            else None
+        )
+        if src_bundle is not None:
+            base_h = src_bundle.harness
+            clean_base, same_base, _fb = self._resolve_revision_target(
+                base_h.dwg_no, base_h.rev, chosen_t, chosen_s
+            )
+            if same_base:
+                next_r = normalize_alpha_revision(base_h.rev)
+                next_d = base_h.dwg_no
+            else:
+                next_r = self.repo.next_revision_for_base(clean_base, fallback_rev=None)
+                next_d = f"{clean_base}-R{next_r}"
+        else:
+            cur_dwg = str(self.state.dwg_no or "").strip()
+            clean_base = strip_revision_suffix(rebuild_dwg_with_type_stage(self.repo, cur_dwg, chosen_t, chosen_s))
+            next_r = DEFAULT_REV
+            next_d = clean_base
         self._set_builder_dwg_rev(next_d, next_r)
-        if self.state.draft_harness is not None:
-            h = self.state.draft_harness.bundle.harness
+        if draft is not None:
+            h = draft.bundle.harness
             h.cat_l1 = chosen_t
             h.cat_l2 = chosen_s
             h.dwg_no = next_d
@@ -648,7 +678,7 @@ class BuilderTab:
                     ).props("flat dense round size=xs color=negative").tooltip(f"Remove {cab.cable_key}")
 
     def refresh_all(self, reload_form_fields: bool = False) -> None:
-        conns_by_id, wires_by_id = load_catalog_maps(self.db_path)
+        conns_by_id, wires_by_id = load_catalog_maps(self.db_path, include_blobs=False)
         bundle = self._current_bundle()
         if bundle is None:
             self.endpoints_container.clear()
@@ -722,21 +752,20 @@ class BuilderTab:
             n += 1
         desig = f"X{n}"
         cid = next(iter(self.state.conn_options))
-        self._sync_draft_meta_from_inputs()
-        draft = self._get_draft()
-        draft.bundle.endpoints.append(
-            HarnessEndpoint(
-                harness_id=draft.bundle.harness.id or 0,
-                designator=desig,
-                connector_id=cid,
-                role=EndpointRole.SOURCE if not bundle.endpoints else EndpointRole.BRANCH,
-                sort_order=n,
+
+        def _do_add(draft: DraftHarness) -> None:
+            draft.bundle.endpoints.append(
+                HarnessEndpoint(
+                    harness_id=draft.bundle.harness.id or 0,
+                    designator=desig,
+                    connector_id=cid,
+                    role=EndpointRole.SOURCE if not draft.bundle.endpoints else EndpointRole.BRANCH,
+                    sort_order=n,
+                )
             )
-        )
-        self._mark_draft_dirty()
-        self.set_status(f"Added connector {desig} (unsaved draft)")
+
+        self._apply_draft_mutation(_do_add, f"Added connector {desig} (unsaved draft)")
         ui.notify(f"Added connector {desig}", type="positive")
-        self.refresh_all(reload_form_fields=False)
 
     def add_cable(self) -> None:
         bundle = self._current_bundle()
@@ -751,21 +780,20 @@ class BuilderTab:
             n += 1
         ckey = f"W{n}"
         wid = next(iter(self.state.wire_options))
-        self._sync_draft_meta_from_inputs()
-        draft = self._get_draft()
-        draft.bundle.cables.append(
-            HarnessCable(
-                harness_id=draft.bundle.harness.id or 0,
-                cable_key=ckey,
-                wire_id=wid,
-                length_m=float(bundle.harness.length_m),
-                sort_order=n,
+
+        def _do_add(draft: DraftHarness) -> None:
+            draft.bundle.cables.append(
+                HarnessCable(
+                    harness_id=draft.bundle.harness.id or 0,
+                    cable_key=ckey,
+                    wire_id=wid,
+                    length_m=float(draft.bundle.harness.length_m),
+                    sort_order=n,
+                )
             )
-        )
-        self._mark_draft_dirty()
-        self.set_status(f"Added cable {ckey} (unsaved draft)")
+
+        self._apply_draft_mutation(_do_add, f"Added cable {ckey} (unsaved draft)")
         ui.notify(f"Added cable {ckey}", type="positive")
-        self.refresh_all(reload_form_fields=False)
 
     def _start_empty_new_harness(
         self,
@@ -915,10 +943,9 @@ class BuilderTab:
         norm_cat2 = normalize_cat_l2(str(self.cat2_sel.value or dh.cat_l2 or base_h.cat_l2))
         entered_title = (str(self.title_inp.value or "") or dh.title or base_h.title).strip() or base_h.title
         entered_len = float(dh.length_m or base_h.length_m)
-        rebuilt_dwg = rebuild_dwg_with_type_stage(self.repo, base_h.dwg_no, norm_cat1, norm_cat2)
-        clean_base_dwg = strip_revision_suffix(rebuilt_dwg)
-        same_base = clean_base_dwg.upper() == strip_revision_suffix(base_h.dwg_no).upper()
-        fallback_rev = base_h.rev if same_base else None
+        clean_base_dwg, _same_base, fallback_rev = self._resolve_revision_target(
+            base_h.dwg_no, base_h.rev, norm_cat1, norm_cat2
+        )
         notes_val = dh.notes
 
         try:
@@ -1014,22 +1041,19 @@ class BuilderTab:
         norm_cat1 = normalize_cat_l1(str(self.cat1_sel.value or (bundle.harness.cat_l1 if bundle else HarnessType.STANDARD.value)))
         norm_cat2 = normalize_cat_l2(str(self.cat2_sel.value or (bundle.harness.cat_l2 if bundle else HarnessStage.PRODUCTION.value)))
         proposed_dwg = next_dwg_for_type(self.repo, norm_cat1, norm_cat2)
-        proposed_rev = DEFAULT_REV
-        self.save_dlg.clear()
-        with self.save_dlg, ui.card().classes("w-[30rem] max-w-full p-4 gap-3"):
-            ui.label("Confirm Save as New Drawing").classes("text-base font-bold text-slate-800")
-            ui.label(
-                f"Save the current Harness Builder draft as a new drawing ({format_drawing_rev_label(proposed_dwg, proposed_rev)}, Type: {norm_cat1}, Stage: {norm_cat2})?"
-            ).classes("text-xs text-slate-600")
-
-            def _confirm_save_new() -> None:
-                self.save_dlg.close()
-                self.save_builder_as_new_drawing()
-
-            with ui.row().classes("w-full justify-end gap-2 pt-1"):
-                ui.button("Cancel", on_click=self.save_dlg.close).props("flat dense color=secondary")
-                ui.button("Save as New Drawing", icon="save_as", on_click=_confirm_save_new).props("unelevated color=positive")
-        self.save_dlg.open()
+        open_confirm_modal(
+            self.save_dlg,
+            title="Confirm Save as New Drawing",
+            body=(
+                f"Save the current Harness Builder draft as a new drawing "
+                f"({format_drawing_rev_label(proposed_dwg, DEFAULT_REV)}, Type: {norm_cat1}, Stage: {norm_cat2})?"
+            ),
+            confirm_label="Save as New Drawing",
+            confirm_icon="save_as",
+            confirm_color="positive",
+            destructive=False,
+            on_confirm=self.save_builder_as_new_drawing,
+        )
 
     def prompt_new_revision_modal(self) -> None:
         draft = self._ensure_draft_loaded()
@@ -1042,36 +1066,31 @@ class BuilderTab:
             ui.notify("Source drawing no longer exists; save as a new drawing instead.", type="warning")
             return
         base_h = src_bundle.harness
-        rebuilt_dwg = rebuild_dwg_with_type_stage(
-            self.repo,
+        clean_base_dwg, _same_base, fallback_rev = self._resolve_revision_target(
             base_h.dwg_no,
+            base_h.rev,
             normalize_cat_l1(str(self.cat1_sel.value or base_h.cat_l1)),
             normalize_cat_l2(str(self.cat2_sel.value or base_h.cat_l2)),
         )
-        clean_base_dwg = strip_revision_suffix(rebuilt_dwg)
-        same_base = clean_base_dwg.upper() == strip_revision_suffix(base_h.dwg_no).upper()
-        proposed_rev = self.repo.next_revision_for_base(clean_base_dwg, base_h.rev if same_base else None)
+        proposed_rev = self.repo.next_revision_for_base(clean_base_dwg, fallback_rev)
         proposed_dwg = f"{clean_base_dwg}-R{proposed_rev}"
-        self.confirm_dlg.clear()
-        with self.confirm_dlg, ui.card().classes("w-[30rem] max-w-full p-4 gap-3"):
-            ui.label("Confirm Save as New Revision").classes("text-base font-bold text-slate-800")
-            ui.label(
+        open_confirm_modal(
+            self.confirm_dlg,
+            title="Confirm Save as New Revision",
+            body=(
                 f"Are you sure you want to save {format_drawing_rev_label(proposed_dwg, proposed_rev)} from "
                 f"{format_drawing_rev_label(base_h.dwg_no, base_h.rev)}? The existing revision will remain untouched."
-            ).classes("text-xs text-slate-600")
-
-            def _confirm_yes() -> None:
-                self.confirm_dlg.close()
-                self.commit_new_revision()
-
-            with ui.row().classes("w-full justify-end gap-2 pt-1"):
-                ui.button("Cancel", on_click=self.confirm_dlg.close).props("flat dense color=secondary")
-                ui.button("Save as New Revision", icon="library_add", on_click=_confirm_yes).props("unelevated color=primary")
-        self.confirm_dlg.open()
+            ),
+            confirm_label="Save as New Revision",
+            confirm_icon="library_add",
+            confirm_color="primary",
+            destructive=False,
+            on_confirm=self.commit_new_revision,
+        )
 
     def save_builder_as_new_drawing(self) -> int | None:
         self._sync_draft_meta_from_inputs()
-        conns_by_id, wires_by_id = load_catalog_maps(self.db_path)
+        conns_by_id, wires_by_id = load_catalog_maps(self.db_path, include_blobs=False)
         draft = self._get_draft()
         dh = draft.bundle.harness
         norm_cat1 = normalize_cat_l1(str(self.cat1_sel.value or dh.cat_l1 or HarnessType.STANDARD.value))
@@ -1119,9 +1138,11 @@ class BuilderTab:
 
     def open_active_in_builder(self) -> None:
         hid = self.get_selected_harness_id()
-        if hid is not None:
-            self.load_harness_as_draft(int(hid))
-            self.top_tabs.value = self.tab_builder
+        if hid is None:
+            ui.notify("Select a harness or template drawing first.", type="warning")
+            return
+        self.load_harness_as_draft(int(hid))
+        self.top_tabs.value = self.tab_builder
 
     def to_controller(self) -> BuilderTabController:
         return BuilderTabController(

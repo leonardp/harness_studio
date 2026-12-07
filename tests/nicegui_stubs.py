@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from pathlib import Path
 import sys
+import tempfile
 import types
 from unittest import mock
 
@@ -10,7 +13,8 @@ _SLOT_STACK: list[DummyElem] = []
 
 
 class DummyElem:
-    def __init__(self, value=None, options=None, text: str = "", on_click=None) -> None:
+    def __init__(self, value=None, options=None, text: str = "", on_click=None, kind: str = "") -> None:
+        self._kind = kind
         self.value = value
         self.options = options if options is not None else []
         self.text = text
@@ -23,6 +27,8 @@ class DummyElem:
         self._on_click = on_click
         self._children: list[DummyElem] = []
         self.deleted = False
+        self.open_count = 0
+        self.is_open = False
         if _SLOT_STACK:
             _SLOT_STACK[-1]._children.append(self)
 
@@ -85,9 +91,12 @@ class DummyElem:
 
     def open(self) -> None:
         self._check_not_deleted()
+        self.open_count += 1
+        self.is_open = True
 
     def close(self) -> None:
         self._check_not_deleted()
+        self.is_open = False
 
     def set_visibility(self, val: bool = True, *_a, **_kw) -> None:
         self.visible = bool(val)
@@ -103,6 +112,27 @@ class DummyElem:
         if _SLOT_STACK and _SLOT_STACK[-1] is self:
             _SLOT_STACK.pop()
         return False
+
+
+def walk_elems(root: DummyElem) -> list[DummyElem]:
+    """Return root and all descendant DummyElem nodes in pre-order."""
+    out = [root]
+    for ch in root._children:
+        out.extend(walk_elems(ch))
+    return out
+
+
+def find_button(root: DummyElem, label: str) -> DummyElem | None:
+    """Find the first clickable button with matching label text inside a DummyElem subtree."""
+    for el in walk_elems(root):
+        if el.text == label and el._on_click is not None:
+            return el
+    return None
+
+
+def collect_texts(root: DummyElem) -> list[str]:
+    """Collect all non-empty text labels inside a DummyElem subtree."""
+    return [str(el.text) for el in walk_elems(root) if el.text]
 
 
 
@@ -158,17 +188,17 @@ def install_nicegui_stubs() -> None:
         ng_app = mock.MagicMock()
         ng_app.storage = types.SimpleNamespace(user={})
 
-        def _make_elem(default_val=None, text=""):
-            return DummyElem(value=default_val, text=text)
+        def _make_elem(default_val=None, text="", kind=""):
+            return DummyElem(value=default_val, text=text, kind=kind)
 
         def _select(options=None, value=None, **_kw):
-            el = DummyElem(value=value, options=options if options is not None else [])
+            el = DummyElem(value=value, options=options if options is not None else [], kind="select")
             for k, v in _kw.items():
                 setattr(el, k, v)
             return el
 
-        def _input(*args, value="", **_kw):
-            el = DummyElem(value=value)
+        def _input(*args, value="", _kind="input", **_kw):
+            el = DummyElem(value=value, kind=_kind)
             if args and isinstance(args[0], str):
                 el.label = args[0]
             for k, v in _kw.items():
@@ -176,31 +206,25 @@ def install_nicegui_stubs() -> None:
             return el
 
         def _number(*args, value=None, **_kw):
-            el = DummyElem(value=value)
-            if args and isinstance(args[0], str):
-                el.label = args[0]
-            for k, v in _kw.items():
-                setattr(el, k, v)
-            return el
+            return _input(*args, value=value, _kind="number", **_kw)
 
         def _button(*args, on_click=None, **_kw):
-            txt = str(args[0]) if args else ""
-            el = DummyElem(text=txt, on_click=on_click)
+            el = DummyElem(text=str(args[0]) if args else "", on_click=on_click, kind="button")
             for k, v in _kw.items():
                 setattr(el, k, v)
             return el
 
-        def _label(text="", **_kw):
-            return DummyElem(text=str(text))
-
-        def _badge(text="", **_kw):
-            return DummyElem(text=str(text))
-
         def _table(columns=None, rows=None, **_kw):
-            el = DummyElem()
+            el = DummyElem(kind="table")
             el.columns = columns or []
             el.rows = rows or []
             el.selected = []
+            return el
+
+        def _upload(*_a, **_kw):
+            el = DummyElem(kind="upload")
+            for k, v in _kw.items():
+                setattr(el, k, v)
             return el
 
         ui_ns = types.SimpleNamespace(
@@ -210,27 +234,27 @@ def install_nicegui_stubs() -> None:
             row=mock.MagicMock(side_effect=lambda *_a, **_kw: _make_elem()),
             card=mock.MagicMock(side_effect=lambda *_a, **_kw: _make_elem()),
             tabs=mock.MagicMock(side_effect=lambda *_a, **_kw: _make_elem()),
-            tab=mock.MagicMock(side_effect=lambda label="", **_kw: _make_elem(text=str(label))),
+            tab=mock.MagicMock(side_effect=lambda label="", **_kw: _make_elem(text=str(label), kind="tab")),
             tab_panels=mock.MagicMock(side_effect=lambda *_a, **_kw: _make_elem()),
             tab_panel=mock.MagicMock(side_effect=lambda *_a, **_kw: _make_elem()),
             separator=lambda *_a, **_kw: _make_elem(),
             select=mock.MagicMock(side_effect=_select),
             input=mock.MagicMock(side_effect=_input),
-            textarea=mock.MagicMock(side_effect=_input),
-            upload=lambda *_a, **_kw: _make_elem(),
+            textarea=mock.MagicMock(side_effect=lambda *a, **kw: _input(*a, _kind="textarea", **kw)),
+            upload=_upload,
             number=mock.MagicMock(side_effect=_number),
             button=_button,
-            label=_label,
-            badge=_badge,
+            label=lambda text="", **_kw: _make_elem(text=str(text), kind="label"),
+            badge=lambda text="", **_kw: _make_elem(text=str(text), kind="badge"),
             icon=mock.MagicMock(side_effect=lambda *_a, **_kw: _make_elem()),
             table=_table,
-            checkbox=lambda *a, value=False, **_kw: _make_elem(value, text=str(a[0]) if a else ""),
-            switch=lambda *a, value=False, **_kw: _make_elem(value, text=str(a[0]) if a else ""),
+            checkbox=lambda *a, value=False, **_kw: _make_elem(value, text=str(a[0]) if a else "", kind="checkbox"),
+            switch=lambda *a, value=False, **_kw: _make_elem(value, text=str(a[0]) if a else "", kind="switch"),
             expansion=lambda *_a, value=False, **_kw: _make_elem(value),
             html=lambda *_a, **_kw: _make_elem(),
             markdown=lambda *_a, **_kw: _make_elem(),
             image=lambda *_a, **_kw: _make_elem(),
-            dialog=lambda *_a, **_kw: _make_elem(),
+            dialog=lambda *_a, **_kw: _make_elem(kind="dialog"),
             log=lambda *_a, **_kw: _make_elem(),
             timer=lambda *_a, **_kw: _make_elem(),
             notify=lambda *_a, **_kw: None,
@@ -241,3 +265,56 @@ def install_nicegui_stubs() -> None:
         ng_mod.app = ng_app
         ng_mod.ui = ui_ns
         sys.modules["nicegui"] = ng_mod
+
+
+def fire_change(el: DummyElem, value) -> None:
+    """Set element value and invoke all registered NiceGUI on_value_change callbacks."""
+    el.value = value
+    evt = types.SimpleNamespace(value=value)
+    for cb in list(el._change_cbs):
+        cb(evt)
+
+
+@contextmanager
+def open_studio(
+    db_path: Path | None = None,
+    *,
+    bootstrap: bool = False,
+    role: str | None = None,
+    reactive_select: bool = False,
+    validate_select: bool = False,
+):
+    """Launch headless main_page() against a temp or caller DB, yielding (ctrl, db_path, boot_res)."""
+    install_nicegui_stubs()
+    import app as app_mod
+
+    tmp_ctx = tempfile.TemporaryDirectory() if db_path is None else None
+    try:
+        db = Path(tmp_ctx.name) / "studio.db" if tmp_ctx is not None else Path(db_path)
+        boot_res = None
+        if bootstrap:
+            from bootstrap import bootstrap_all
+
+            boot_res = bootstrap_all(db)
+        ui_mod = sys.modules["nicegui"].ui
+        orig_select = ui_mod.select
+        if reactive_select or validate_select:
+            ui_mod.select = lambda options=None, value=None, **_kw: ReactiveSelect(
+                options=options, value=value, validate_on_update=validate_select, **_kw
+            )
+        try:
+            with mock.patch.object(app_mod, "DEFAULT_DB_PATH", db):
+                with DummyElem(kind="page") as page_root:
+                    if role is not None:
+                        with mock.patch.object(app_mod, "get_app_role", return_value=role):
+                            ctrl = app_mod.main_page()
+                    else:
+                        ctrl = app_mod.main_page()
+                ctrl._page_root = page_root
+                yield ctrl, db, boot_res
+        finally:
+            if reactive_select or validate_select:
+                ui_mod.select = orig_select
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()

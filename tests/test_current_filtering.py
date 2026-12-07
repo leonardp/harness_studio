@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import unittest
 
+from nicegui_stubs import fire_change, open_studio, walk_elems
 from studio.catalog import (
     add_signal_to_group,
     ensure_catalog_tables,
@@ -25,6 +26,7 @@ from studio.harness import (
     HarnessRepository,
     pin_signal_lookup,
 )
+from studio.views.builder_draft import compatible_signal_choices, max_path_current_a
 
 
 class TestCurrentFilteringAndPinPropagation(unittest.TestCase):
@@ -38,58 +40,15 @@ class TestCurrentFilteringAndPinPropagation(unittest.TestCase):
 
     def test_current_filtering_and_pin_label_propagation(self) -> None:
         with sqlite3.connect(str(self.db_path)) as conn:
-            c_low = upsert_connector(
-                conn,
-                part_number="CONN-1A",
-                name="1A Signal Header",
-                conn_type="Molex",
-                subtype="female",
-                pins=["1", "2"],
-                rated_current_a=1.0,
-            )
-            c_high = upsert_connector(
-                conn,
-                part_number="CONN-25A",
-                name="25A Power Header",
-                conn_type="Molex",
-                subtype="male",
-                pins=["1", "2"],
-                rated_current_a=25.0,
-            )
-            w_low = upsert_wire(
-                conn,
-                part_number="WIRE-1A",
-                name="1A Signal Cable",
-                gauge="24 AWG",
-                wire_type="Multi-core",
-                colors=["WH", "BU"],
-                rated_current_a=1.0,
-            )
-            w_high = upsert_wire(
-                conn,
-                part_number="WIRE-20A",
-                name="20A Power Cable",
-                gauge="12 AWG",
-                wire_type="Multi-core",
-                colors=["RD", "BK"],
-                rated_current_a=20.0,
-            )
+            c_low = upsert_connector(conn, "CONN-1A", "1A Signal Header", "Molex", "female", ["1", "2"], rated_current_a=1.0)
+            c_high = upsert_connector(conn, "CONN-25A", "25A Power Header", "Molex", "male", ["1", "2"], rated_current_a=25.0)
+            w_low = upsert_wire(conn, "WIRE-1A", "1A Signal Cable", "24 AWG", "Multi-core", ["WH", "BU"], rated_current_a=1.0)
+            w_high = upsert_wire(conn, "WIRE-20A", "20A Power Cable", "12 AWG", "Multi-core", ["RD", "BK"], rated_current_a=20.0)
             conn.commit()
 
-        g_sig = upsert_signal_group(
-            self.db_path,
-            name="CAN Bus",
-            max_current_a=1.0,
-            description="Low-current differential bus",
-        )
+        g_sig = upsert_signal_group(self.db_path, name="CAN Bus", max_current_a=1.0, description="Low-current differential bus")
         add_signal_to_group(self.db_path, g_sig, "CAN_H", typical_current_a=0.25)
-
-        g_pwr = upsert_signal_group(
-            self.db_path,
-            name="Servo Power",
-            max_current_a=20.0,
-            description="High-current motor rail",
-        )
+        g_pwr = upsert_signal_group(self.db_path, name="Servo Power", max_current_a=20.0, description="High-current motor rail")
         add_signal_to_group(self.db_path, g_pwr, "M_PWR_24V", typical_current_a=15.0)
 
         conns_map, wires_map = load_catalog_maps(self.db_path)
@@ -97,236 +56,87 @@ class TestCurrentFilteringAndPinPropagation(unittest.TestCase):
 
         repo = HarnessRepository(self.db_path)
         hid = repo.upsert_harness(Harness(dwg_no="DWG-500", rev="A", title="Current Filter Harness"))
-        repo.upsert_endpoint(
-            HarnessEndpoint(harness_id=hid, designator="X1", connector_id=c_low, role=EndpointRole.SOURCE, sort_order=1),
-        )
-        repo.upsert_endpoint(
-            HarnessEndpoint(harness_id=hid, designator="X2", connector_id=c_high, role=EndpointRole.ENDPOINT, sort_order=2),
-        )
+        repo.upsert_endpoint(HarnessEndpoint(harness_id=hid, designator="X1", connector_id=c_low, role=EndpointRole.SOURCE, sort_order=1))
+        repo.upsert_endpoint(HarnessEndpoint(harness_id=hid, designator="X2", connector_id=c_high, role=EndpointRole.BRANCH, sort_order=2))
+        repo.upsert_endpoint(HarnessEndpoint(harness_id=hid, designator="X3", connector_id=c_high, role=EndpointRole.ENDPOINT, sort_order=3))
         repo.upsert_cable(HarnessCable(harness_id=hid, cable_key="W1", wire_id=w_low, sort_order=1))
-        repo.replace_connections(
-            hid,
-            [
-                HarnessConnection(
-                    harness_id=hid,
-                    seq=1,
-                    signal_name="",
-                    from_endpoint="X1",
-                    from_pin="1",
-                    cable_key="W1",
-                    cable_core="1",
-                    to_endpoint="X2",
-                    to_pin="1",
-                )
-            ],
-        )
-
-        # Low-current path (min(1.0, 25.0, 1.0) = 1.0 A) excludes 15.0 A M_PWR_24V
-        low_path_max_a = min(conns_map[c_low].rated_current_a, conns_map[c_high].rated_current_a, wires_map[w_low].rated_current_a)
-        allowed_low = [
-            s["signal_name"]
-            for g in groups
-            for s in g["signals"]
-            if float(s["typical_current_a"]) <= low_path_max_a + 1e-6
-        ]
-        self.assertIn("CAN_H", allowed_low)
-        self.assertNotIn("M_PWR_24V", allowed_low)
-
-        # High-current path (min(25.0, 25.0, 20.0) = 20.0 A) includes 15.0 A M_PWR_24V
-        high_path_max_a = min(conns_map[c_high].rated_current_a, conns_map[c_high].rated_current_a, wires_map[w_high].rated_current_a)
-        allowed_high = [
-            s["signal_name"]
-            for g in groups
-            for s in g["signals"]
-            if float(s["typical_current_a"]) <= high_path_max_a + 1e-6
-        ]
-        self.assertIn("M_PWR_24V", allowed_high)
-
-        # Pin labels are derived directly from connection signal_name on both endpoints
-        repo.replace_connections(
-            hid,
-            [HarnessConnection(hid, 1, "X1", "1", "1", "CAN_H", "W1", "X2", "1")],
-        )
+        repo.upsert_cable(HarnessCable(harness_id=hid, cable_key="W2", wire_id=w_high, sort_order=2))
+        repo.replace_connections(hid, [HarnessConnection(hid, 1, "X1", "1", "1", "CAN_H", "W1", "X2", "1")])
         loaded = repo.load_bundle(hid)
         assert loaded is not None
-        derived = pin_signal_lookup(loaded)
-        self.assertEqual(derived[("X1", "1")], "CAN_H")
-        self.assertEqual(derived[("X2", "1")], "CAN_H")
 
+        # Low-current path (min(1.0, 25.0, 1.0) = 1.0 A) excludes 15.0 A M_PWR_24V via production helpers
+        low_path_max_a = max_path_current_a(loaded, "X1", "W1", "X2", conns_map, wires_map)
+        self.assertAlmostEqual(low_path_max_a, 1.0)
+        low_choices = compatible_signal_choices(groups, low_path_max_a, current_value="CUSTOM_PIN")
+        self.assertIn("CAN_H", low_choices)
+        self.assertNotIn("M_PWR_24V", low_choices)
+        self.assertIn("CUSTOM_PIN", low_choices)
+
+        # High-current path (min(25.0, 25.0, 20.0) = 20.0 A) includes 15.0 A M_PWR_24V
+        high_path_max_a = max_path_current_a(loaded, "X2", "W2", "X3", conns_map, wires_map)
+        self.assertAlmostEqual(high_path_max_a, 20.0)
+        self.assertIn("M_PWR_24V", compatible_signal_choices(groups, high_path_max_a))
+
+        # Explicit group filter surfaces group's signals even on lower-current paths
+        self.assertIn("M_PWR_24V", compatible_signal_choices(groups, low_path_max_a, group_filter="Servo Power"))
+
+        # Pin labels are derived directly from connection signal_name on both endpoints
+        derived = pin_signal_lookup(loaded)
+        self.assertEqual((derived[("X1", "1")], derived[("X2", "1")]), ("CAN_H", "CAN_H"))
 
     def test_multiselect_signal_dropdown_populates_text_field_and_persists(self) -> None:
-        import sys
-        from nicegui_stubs import install_nicegui_stubs as _install_nicegui_stubs
+        with open_studio(self.db_path) as (ctrl, _, _):
+            assert ctrl.builder_tab is not None and ctrl.builder_tab.view is not None
+            pin_table = ctrl.builder_tab.view.pin_table.view
+            assert pin_table is not None
 
-        _install_nicegui_stubs()
-        ui_mod = sys.modules["nicegui"].ui
-        created_selects = []
-        created_inputs = []
-        orig_select = ui_mod.select
-        orig_input = ui_mod.input
+            qa_multi = pin_table.sig_preset_sel
+            self.assertTrue(getattr(qa_multi, "multiple", False))
+            self.assertTrue(getattr(qa_multi, "with_input", False))
 
-        def _rec_select(*a, **kw):
-            el = orig_select(*a, **kw)
-            el._kw = kw
-            created_selects.append(el)
-            return el
-
-        def _rec_input(*a, **kw):
-            el = orig_input(*a, **kw)
-            created_inputs.append(el)
-            return el
-
-        from unittest import mock
-
-        ui_mod.select = _rec_select
-        ui_mod.input = _rec_input
-
-        import app as app_mod
-
-        try:
-            with mock.patch.object(app_mod, "DEFAULT_DB_PATH", self.db_path):
-                app_mod.main_page()
-        finally:
-            ui_mod.select = orig_select
-            ui_mod.input = orig_input
-
-        multi_selects = [s for s in created_selects if getattr(s, "label", "") == "Signals (Multi)"]
-        self.assertEqual(len(multi_selects), 1)
-        qa_multi = multi_selects[0]
-        self.assertTrue(qa_multi._kw.get("multiple"))
-        self.assertTrue(qa_multi._kw.get("with_input"))
-
-        qa_inputs = [inp for inp in created_inputs if getattr(inp, "placeholder", "") == "Signal or A/B"]
-        self.assertEqual(len(qa_inputs), 1)
-        qa_text = qa_inputs[0]
-
-        qa_multi.value = ["CAN_H", "CAN_L"]
-        for cb in qa_multi._change_cbs:
-            cb(type("Evt", (), {"value": ["CAN_H", "CAN_L"]})())
-        self.assertEqual(qa_text.value, "CAN_H/CAN_L")
-
+            fire_change(qa_multi, ["CAN_H", "CAN_L"])
+            self.assertEqual(pin_table.qa_sig.value, "CAN_H/CAN_L")
 
     def test_row_custom_signal_entry_and_multisignal_persistence(self) -> None:
-        import importlib
-        import os
-        import sys
-        from nicegui_stubs import install_nicegui_stubs as _install_nicegui_stubs
+        repo = HarnessRepository(self.db_path)
+        with sqlite3.connect(str(self.db_path)) as conn:
+            c_id = upsert_connector(conn, "CONN-TEST-4", "Test 4-Pin Header", "Molex", "female", ["1", "2", "3", "4"], rated_current_a=3.0)
+            w_id = upsert_wire(conn, "WIRE-TEST-4", "Test 4-Core Cable", "22 AWG", "Multi-core", ["RD", "BK", "WH", "BU"], rated_current_a=3.0)
+            conn.commit()
+        hid = repo.upsert_harness(Harness(dwg_no="STD-PROD-6601", rev="A", title="Row MultiSig Harness"))
+        repo.upsert_endpoint(HarnessEndpoint(harness_id=hid, designator="X1", connector_id=c_id, role=EndpointRole.SOURCE, sort_order=1))
+        repo.upsert_endpoint(HarnessEndpoint(harness_id=hid, designator="X2", connector_id=c_id, role=EndpointRole.ENDPOINT, sort_order=2))
+        repo.upsert_cable(HarnessCable(harness_id=hid, cable_key="W1", wire_id=w_id, sort_order=1))
+        repo.replace_connections(hid, [HarnessConnection(hid, 1, "X1", "1", "1", "", "W1", "X2", "1")])
 
-        db_file = str(self.db_path)
-        prev_db = os.environ.get("HARNESS_DB_PATH")
-        os.environ["HARNESS_DB_PATH"] = db_file
-        try:
-            _install_nicegui_stubs()
-            ui_mod = sys.modules["nicegui"].ui
-            created_selects = []
-            orig_select = ui_mod.select
-
-            def _rec_select(*a, **kw):
-                el = orig_select(*a, **kw)
-                el._kw = kw
-                created_selects.append(el)
-                return el
-
-            ui_mod.select = _rec_select
-
-            repo = HarnessRepository(db_file)
-            with sqlite3.connect(db_file) as conn:
-                c_id = upsert_connector(
-                    conn,
-                    part_number="CONN-TEST-4",
-                    name="Test 4-Pin Header",
-                    conn_type="Molex",
-                    subtype="female",
-                    pins=["1", "2", "3", "4"],
-                    rated_current_a=3.0,
-                )
-                w_id = upsert_wire(
-                    conn,
-                    part_number="WIRE-TEST-4",
-                    name="Test 4-Core Cable",
-                    gauge="22 AWG",
-                    wire_type="Multi-core",
-                    colors=["RD", "BK", "WH", "BU"],
-                    rated_current_a=3.0,
-                )
-                conn.commit()
-            hid = repo.upsert_harness(Harness(dwg_no="DWG-6601", rev="A", title="Row MultiSig Harness"))
-            repo.upsert_endpoint(
-                HarnessEndpoint(harness_id=hid, designator="X1", connector_id=c_id, role=EndpointRole.SOURCE, sort_order=1),
-            )
-            repo.upsert_endpoint(
-                HarnessEndpoint(harness_id=hid, designator="X2", connector_id=c_id, role=EndpointRole.ENDPOINT, sort_order=2),
-            )
-            repo.upsert_cable(HarnessCable(harness_id=hid, cable_key="W1", wire_id=w_id, sort_order=1))
-            repo.replace_connections(
-                hid,
-                [
-                    HarnessConnection(
-                        harness_id=hid,
-                        seq=1,
-                        signal_name="",
-                        from_endpoint="X1",
-                        from_pin="1",
-                        cable_key="W1",
-                        cable_core="1",
-                        to_endpoint="X2",
-                        to_pin="1",
-                    )
-                ],
-            )
-
-            import app as app_mod
-            importlib.reload(app_mod)
-            app_mod.main_page()
+        with open_studio(self.db_path) as (ctrl, _, _):
+            assert ctrl.builder_tab is not None and ctrl.builder_tab.view is not None
+            pin_table = ctrl.builder_tab.view.pin_table.view
+            assert pin_table is not None
 
             row_sig_selects = [
-                s for s in created_selects
-                if getattr(s, "label", "") == "Signal" and s._kw.get("multiple") is True
+                el for el in walk_elems(pin_table.pin_table_container)
+                if getattr(el, "label", "") == "Signal" and getattr(el, "multiple", False) is True
             ]
-            self.assertTrue(len(row_sig_selects) >= 1)
-            row_sig = row_sig_selects[-1]
-            self.assertTrue(row_sig._kw.get("with_input"))
-            self.assertEqual(row_sig._kw.get("new_value_mode"), "add-unique")
+            self.assertEqual(len(row_sig_selects), 1)
+            row_sig = row_sig_selects[0]
+            self.assertTrue(getattr(row_sig, "with_input", False))
+            self.assertEqual(getattr(row_sig, "new_value_mode", None), "add-unique")
 
-            # Simulate selecting a signal plus typing a custom signal name
-            selected_signals = ["CAN_H", "AUX_SENSE"]
-            row_sig.value = selected_signals
-            for cb in row_sig._change_cbs:
-                cb(type("Evt", (), {"value": selected_signals})())
+            # Selecting a catalog signal plus a custom signal updates the draft in place and persists on revision save
+            fire_change(row_sig, ["CAN_H", "AUX_SENSE"])
+            assert ctrl.state.draft_harness is not None
+            self.assertEqual(ctrl.state.draft_harness.bundle.connections[0].signal_name, "CAN_H/AUX_SENSE")
+            self.assertTrue(ctrl.state.draft_harness.dirty)
 
-            joined_sig = "/".join(selected_signals)
-            loaded_before = repo.load_bundle(hid)
-            self.assertIsNotNone(loaded_before)
-            assert loaded_before is not None
-            repo.replace_connections(
-                hid,
-                [
-                    HarnessConnection(
-                        harness_id=hid,
-                        seq=1,
-                        signal_name=joined_sig,
-                        from_endpoint="X1",
-                        from_pin="1",
-                        cable_key="W1",
-                        cable_core="1",
-                        to_endpoint="X2",
-                        to_pin="1",
-                    )
-                ],
-            )
-
-            reloaded = repo.load_bundle(hid)
+            new_hid = ctrl.builder_tab.commit_new_revision()
+            assert new_hid is not None
+            reloaded = repo.load_bundle(new_hid)
             assert reloaded is not None
-            self.assertEqual(len(reloaded.connections), 1)
             self.assertEqual(reloaded.connections[0].signal_name, "CAN_H/AUX_SENSE")
             derived = pin_signal_lookup(reloaded)
-            self.assertEqual(derived[("X1", "1")], "CAN_H/AUX_SENSE")
-            self.assertEqual(derived[("X2", "1")], "CAN_H/AUX_SENSE")
-        finally:
-            if prev_db is None:
-                os.environ.pop("HARNESS_DB_PATH", None)
-            else:
-                os.environ["HARNESS_DB_PATH"] = prev_db
+            self.assertEqual((derived[("X1", "1")], derived[("X2", "1")]), ("CAN_H/AUX_SENSE", "CAN_H/AUX_SENSE"))
 
 
 if __name__ == "__main__":

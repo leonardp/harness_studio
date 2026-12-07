@@ -348,6 +348,40 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
             _atr2, mfg2 = render_harness_reports_html(reloaded, conns_map, wires_map)
             self.assertNotEqual(mfg1, mfg2)
 
+    def test_probe_image_dimensions_never_reads_local_filesystem(self) -> None:
+        import struct
+        from studio.harness import probe_image_dimensions
+
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + struct.pack(">II", 64, 32) + b"\x08\x02\x00\x00\x00"
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "secret.png"
+            fp.write_bytes(png_bytes)
+            self.assertIsNone(probe_image_dimensions(None, str(fp)))
+            self.assertEqual(probe_image_dimensions(png_bytes, ""), (64.0, 32.0))
+
+    def test_numeric_blue_core_bu_label_and_collapsed_net_header_count(self) -> None:
+        from studio.harness import ConnectorSpec, HarnessBundle, WireSpec, build_electrical_nets
+
+        c1 = ConnectorSpec(id=1, part_number="C-2P", name="2P Conn", conn_type="Molex", subtype="female", pin_count=2, pins=["1", "2"])
+        w1 = WireSpec(id=1, part_number="W-3C", name="3C Wire", gauge="0.25 mm2", wire_type="Multi-core", colors=["BN", "BU", "BK"])
+        bundle = HarnessBundle(
+            harness=Harness(id=1, dwg_no="SC-PROD-2000-RA", title="Blue & Collapsed Nets", rev="A"),
+            endpoints=[
+                HarnessEndpoint(id=1, harness_id=1, designator="X1", connector_id=1, role=EndpointRole.SOURCE, sort_order=1),
+                HarnessEndpoint(id=2, harness_id=1, designator="X2", connector_id=1, role=EndpointRole.ENDPOINT, sort_order=2),
+            ],
+            cables=[HarnessCable(id=1, harness_id=1, cable_key="W1", wire_id=1, length_m=0.5, sort_order=1)],
+            connections=[
+                HarnessConnection(id=1, harness_id=1, seq=1, signal_name="SIG_A", from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="1", to_endpoint="X2", to_pin="1"),
+                HarnessConnection(id=2, harness_id=1, seq=2, signal_name="SIG_A", from_endpoint="X1", from_pin="2", cable_key="W1", cable_core="2", to_endpoint="X2", to_pin="2"),
+                HarnessConnection(id=3, harness_id=1, seq=3, signal_name="SIG_A", from_endpoint="X1", from_pin="1", cable_key="", cable_core="", to_endpoint="X1", to_pin="2"),
+            ],
+        )
+        self.assertEqual(len(build_electrical_nets(bundle)), 1)
+        svg = generate_harness_diagram_svg(bundle, {1: c1}, {1: w1})
+        self.assertIn(">BU</text>", svg)
+        self.assertIn("Nets: 1 · Loops: 1", svg)
+
 
 if __name__ == "__main__":
     unittest.main()

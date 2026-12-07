@@ -12,21 +12,28 @@ from studio.catalog import (
     delete_connector,
     delete_wire,
     load_catalog_maps,
+    load_connector,
+    load_wire,
     normalize_pin_labels,
     parse_alt_part_numbers,
     save_connector,
     save_wire,
 )
+from studio.harness import validate_uploaded_image
 from studio.report_service import clear_report_cache
 from studio.state import (
     MAX_IMAGE_UPLOAD_BYTES,
+    RowSelectDedup,
     SessionState,
+    apply_editor_mode,
     check_upload_size,
     extract_selected_id,
     extract_upload_payload,
+    open_confirm_modal,
     safe_float,
     safe_int,
     selected_table_row_id,
+    sync_table_rows,
 )
 
 
@@ -75,8 +82,8 @@ class AdminCatalogTabs:
         self.can_update = bool(state.caps.can_update_catalog)
         self.can_delete = bool(state.caps.can_delete_catalog)
         self._syncing_filters = False
-        self._loaded_conn_id: int | None = None
-        self._loaded_wire_id: int | None = None
+        self._conn_dedup = RowSelectDedup()
+        self._wire_dedup = RowSelectDedup()
         self._del_dlg = ui.dialog()
 
         self._build_connectors_panel()
@@ -99,8 +106,12 @@ class AdminCatalogTabs:
             if size_err:
                 ui.notify(size_err, type="warning")
                 return
+            safe_mime, mime_err = validate_uploaded_image(raw_bytes, mtype)
+            if mime_err or not safe_mime:
+                ui.notify(mime_err or "Unsupported image format.", type="warning")
+                return
             setattr(self.state, blob_attr, raw_bytes)
-            setattr(self.state, mime_attr, mtype)
+            setattr(self.state, mime_attr, safe_mime)
             get_inp().value = fname or f"db://image/{len(raw_bytes)}B"
             ui.notify(f"Loaded {kind_label} image ({len(raw_bytes)} B) for DB storage.", type="positive")
 
@@ -111,78 +122,125 @@ class AdminCatalogTabs:
 
         return _on_upload, _on_clear
 
+    def _build_builder_header(
+        self,
+        *,
+        title: str,
+        entity_label: str,
+        clear_tip: str,
+        on_clear: Callable[[], None],
+        on_save: Callable[[bool], None],
+        on_delete: Callable[[], None],
+    ) -> tuple[Any, Any, Any]:
+        with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
+            with ui.row().classes("items-center gap-2"):
+                ui.label(title).classes("font-bold text-xs uppercase tracking-wider text-slate-600")
+                mode_badge = ui.badge(f"New {entity_label}", color="primary").props("outline")
+            with ui.row().classes("items-center gap-2"):
+                ui.button("Clear Form", icon="backspace", on_click=on_clear).props("dense outline size=sm color=secondary").tooltip(clear_tip)
+                save_btn = ui.button(f"Create {entity_label}", icon="save", on_click=lambda: on_save(False)).props("dense size=sm color=primary")
+                copy_btn = ui.button("Save as New", icon="content_copy", on_click=lambda: on_save(True)).props("dense outline size=sm color=primary")
+                copy_btn.visible = False
+                if self.can_delete:
+                    ui.button("Delete", icon="delete", on_click=on_delete).props("dense flat size=sm color=negative")
+        return mode_badge, save_btn, copy_btn
+
+    def _build_name_pn_row(self, name_ph: str, pn_ph: str, alt_ph: str) -> tuple[Any, Any, Any]:
+        with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+            name_inp = ui.input("Name", placeholder=name_ph).classes("flex-1 min-w-52").props("dense outlined")
+            pn_inp = ui.input("Part Number", placeholder=pn_ph).classes("w-48").props("dense outlined")
+            alt_inp = ui.input("Alternative Part Numbers", placeholder=alt_ph).classes("flex-1 min-w-64").props("dense outlined clearable")
+        return name_inp, pn_inp, alt_inp
+
+    def _build_shield_and_image_controls(
+        self,
+        *,
+        kind_label: str,
+        shield_tip: str,
+        blob_attr: str,
+        mime_attr: str,
+    ) -> tuple[Any, Any]:
+        shield_chk = ui.checkbox("CASE / SHLD", value=False).props("dense").tooltip(shield_tip)
+        img_inp = ui.input("Stored Image Ref", placeholder="Uploaded DB image ref or path").classes("w-52").props("dense outlined clearable readonly")
+        on_upload, on_clear = self._make_image_handlers(kind_label, blob_attr, mime_attr, lambda: img_inp)
+        ui.upload(
+            label=f"Upload {kind_label.title()} Image",
+            on_upload=on_upload,
+            auto_upload=True,
+            max_files=1,
+            max_file_size=MAX_IMAGE_UPLOAD_BYTES,
+        ).classes("w-60").props("dense outlined accept=image/*")
+        ui.button("Clear Image", icon="hide_image", on_click=on_clear).props("dense flat size=sm color=negative")
+        return shield_chk, img_inp
+
+    def _build_catalog_table_card(
+        self,
+        *,
+        title: str,
+        new_label: str,
+        on_new: Callable[[], None],
+        on_edit: Callable[[], None],
+        filter_specs: list[tuple[str, str, str]],
+        columns: list[dict[str, Any]],
+    ) -> tuple[list[Any], Any]:
+        with ui.card().classes("w-full p-3 gap-2"):
+            with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
+                ui.label(title).classes("font-bold text-xs uppercase tracking-wider text-slate-600")
+                with ui.row().classes("items-center gap-2"):
+                    ui.button(new_label, icon="add", on_click=on_new).props("dense outline size=sm color=primary")
+                    if self.can_update:
+                        ui.button("Edit in Builder", icon="edit", on_click=on_edit).props("dense size=sm color=primary")
+            with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                filters = [
+                    ui.input(label=lbl, placeholder=ph).classes(cls).props("dense outlined clearable")
+                    for lbl, ph, cls in filter_specs
+                ]
+            table = ui.table(columns=columns, rows=[], row_key="id", selection="single").classes("w-full text-xs").props(
+                "dense flat bordered separator=cell"
+            )
+        return filters, table
+
     def _build_connectors_panel(self) -> None:
-        on_conn_upload, on_clear_conn_img = self._make_image_handlers(
-            "connector", "conn_img_blob", "conn_img_mime", lambda: self.comp_conn_img
-        )
         with ui.tab_panel(self.tab_connectors).classes("p-0 gap-3"):
             self.conn_builder_card = ui.card().classes("w-full p-4 gap-3 scroll-mt-16")
             with self.conn_builder_card:
-                with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
-                    with ui.row().classes("items-center gap-2"):
-                        ui.label("Connector / Termination Builder").classes("font-bold text-xs uppercase tracking-wider text-slate-600")
-                        self.conn_mode_badge = ui.badge("New Connector", color="primary").props("outline")
-                    with ui.row().classes("items-center gap-2"):
-                        ui.button("Clear Form", icon="backspace", on_click=self.start_new_connector).props("dense outline size=sm color=secondary").tooltip("Clear fields to create a new connector")
-                        self.save_conn_btn = ui.button("Create Connector", icon="save", on_click=lambda: self.save_connector(as_new=False)).props("dense size=sm color=primary")
-                        self.save_conn_copy_btn = ui.button("Save as New", icon="content_copy", on_click=lambda: self.save_connector(as_new=True)).props("dense outline size=sm color=primary")
-                        self.save_conn_copy_btn.visible = False
-                        if self.can_delete:
-                            ui.button("Delete", icon="delete", on_click=self._confirm_delete_selected_connector).props("dense flat size=sm color=negative")
-
-                with ui.row().classes("w-full items-center gap-2 flex-wrap"):
-                    self.comp_conn_name = ui.input("Name", placeholder="e.g. D-Sub DE-9 Male").classes("flex-1 min-w-52").props("dense outlined")
-                    self.comp_conn_pn = ui.input("Part Number", placeholder="e.g. CONN-DE9-M").classes("w-48").props("dense outlined")
-                    self.comp_conn_alt_pn = ui.input(
-                        "Alternative Part Numbers",
-                        placeholder="Comma-separated (e.g. AMP-1734248-1, TE-747904-2)",
-                    ).classes("flex-1 min-w-64").props("dense outlined clearable")
-
+                self.conn_mode_badge, self.save_conn_btn, self.save_conn_copy_btn = self._build_builder_header(
+                    title="Connector / Termination Builder",
+                    entity_label="Connector",
+                    clear_tip="Clear fields to create a new connector",
+                    on_clear=self.start_new_connector,
+                    on_save=lambda as_new: self.save_connector(as_new=as_new),
+                    on_delete=self._confirm_delete_selected_connector,
+                )
+                self.comp_conn_name, self.comp_conn_pn, self.comp_conn_alt_pn = self._build_name_pn_row(
+                    "e.g. D-Sub DE-9 Male",
+                    "e.g. CONN-DE9-M",
+                    "Comma-separated (e.g. AMP-1734248-1, TE-747904-2)",
+                )
                 with ui.row().classes("w-full items-center gap-2 flex-wrap"):
                     self.comp_conn_type = ui.input("Type", value="D-Sub").classes("w-40").props("dense outlined")
                     self.comp_conn_sub = ui.input("Subtype / Gender", value="male").classes("w-40").props("dense outlined")
                     self.comp_conn_pins_cnt = ui.number("Pin Count", value=4, min=1, max=128, step=1).classes("w-28").props("dense outlined")
                     self.comp_conn_cur_a = ui.number("Rated Current (A)", value=3.0, min=0.0, max=200.0, step=0.25, format="%.2f").classes("w-36").props("dense outlined")
-                    self.comp_conn_pins_csv = ui.input(
-                        "Pin Labels (comma-separated)",
-                        placeholder="Blank for 1..N (e.g. T, R, S)",
-                    ).classes("flex-1 min-w-52").props("dense outlined")
-                    self.comp_conn_has_case = (
-                        ui.checkbox("CASE / SHLD", value=False)
-                        .props("dense")
-                        .tooltip("Include a CASE / shell shield terminal on this connector")
+                    self.comp_conn_pins_csv = ui.input("Pin Labels (comma-separated)", placeholder="Blank for 1..N (e.g. T, R, S)").classes("flex-1 min-w-52").props("dense outlined")
+                    self.comp_conn_has_case, self.comp_conn_img = self._build_shield_and_image_controls(
+                        kind_label="connector",
+                        shield_tip="Include a CASE / shell shield terminal on this connector",
+                        blob_attr="conn_img_blob",
+                        mime_attr="conn_img_mime",
                     )
-                    self.comp_conn_img = ui.input(
-                        "Stored Image Ref",
-                        placeholder="Uploaded DB image ref or path",
-                    ).classes("w-52").props("dense outlined clearable readonly")
-                    ui.upload(
-                        label="Upload Connector Image",
-                        on_upload=on_conn_upload,
-                        auto_upload=True,
-                        max_files=1,
-                        max_file_size=MAX_IMAGE_UPLOAD_BYTES,
-                    ).classes("w-60").props("dense outlined accept=image/*")
-                    ui.button(
-                        "Clear Image",
-                        icon="hide_image",
-                        on_click=on_clear_conn_img,
-                    ).props("dense flat size=sm color=negative")
 
-            with ui.card().classes("w-full p-3 gap-2"):
-                with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
-                    ui.label("Connectors & Terminations").classes("font-bold text-xs uppercase tracking-wider text-slate-600")
-                    with ui.row().classes("items-center gap-2"):
-                        ui.button("New Connector", icon="add", on_click=self._new_connector_and_open).props("dense outline size=sm color=primary")
-                        if self.can_update:
-                            ui.button("Edit in Builder", icon="edit", on_click=self._edit_selected_connector_in_builder).props("dense size=sm color=primary")
-
-                with ui.row().classes("w-full items-center gap-2 flex-wrap"):
-                    self.fc_name_inp = ui.input(label="Name", placeholder="Filter name...").classes("w-48").props("dense outlined clearable")
-                    self.fc_type_inp = ui.input(label="Type", placeholder="Filter type...").classes("w-36").props("dense outlined clearable")
-                    self.fc_pn_inp = ui.input(label="Part Number", placeholder="Filter PN or Alt PN...").classes("w-44").props("dense outlined clearable")
-
-                conn_columns = [
+            (self.fc_name_inp, self.fc_type_inp, self.fc_pn_inp), self.conn_table = self._build_catalog_table_card(
+                title="Connectors & Terminations",
+                new_label="New Connector",
+                on_new=self._new_connector_and_open,
+                on_edit=self._edit_selected_connector_in_builder,
+                filter_specs=[
+                    ("Name", "Filter name...", "w-48"),
+                    ("Type", "Filter type...", "w-36"),
+                    ("Part Number", "Filter PN or Alt PN...", "w-44"),
+                ],
+                columns=[
                     {"name": "name", "label": "Name", "field": "name", "sortable": True, "align": "left"},
                     {"name": "conn_type", "label": "Type", "field": "conn_type", "sortable": True, "align": "left"},
                     {"name": "subtype", "label": "Gender / Subtype", "field": "subtype", "sortable": True, "align": "left"},
@@ -193,86 +251,49 @@ class AdminCatalogTabs:
                     {"name": "image_path", "label": "Image", "field": "image_path", "sortable": True, "align": "left"},
                     {"name": "part_number", "label": "Part Number", "field": "part_number", "sortable": True, "align": "left"},
                     {"name": "alt_part_numbers_str", "label": "Alt Part Numbers", "field": "alt_part_numbers_str", "sortable": True, "align": "left"},
-                ]
-                self.conn_table = ui.table(
-                    columns=conn_columns,
-                    rows=[],
-                    row_key="id",
-                    selection="single",
-                ).classes("w-full text-xs").props("dense flat bordered separator=cell")
+                ],
+            )
 
     def _build_wires_panel(self) -> None:
-        on_wire_upload, on_clear_wire_img = self._make_image_handlers(
-            "wire", "wire_img_blob", "wire_img_mime", lambda: self.comp_wire_img
-        )
         with ui.tab_panel(self.tab_wires).classes("p-0 gap-3"):
             self.wire_builder_card = ui.card().classes("w-full p-4 gap-3 scroll-mt-16")
             with self.wire_builder_card:
-                with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
-                    with ui.row().classes("items-center gap-2"):
-                        ui.label("Wire / Cable Builder").classes("font-bold text-xs uppercase tracking-wider text-slate-600")
-                        self.wire_mode_badge = ui.badge("New Wire Spec", color="primary").props("outline")
-                    with ui.row().classes("items-center gap-2"):
-                        ui.button("Clear Form", icon="backspace", on_click=self.start_new_wire).props("dense outline size=sm color=secondary").tooltip("Clear fields to create a new wire spec")
-                        self.save_wire_btn = ui.button("Create Wire Spec", icon="save", on_click=lambda: self.save_wire(as_new=False)).props("dense size=sm color=primary")
-                        self.save_wire_copy_btn = ui.button("Save as New", icon="content_copy", on_click=lambda: self.save_wire(as_new=True)).props("dense outline size=sm color=primary")
-                        self.save_wire_copy_btn.visible = False
-                        if self.can_delete:
-                            ui.button("Delete", icon="delete", on_click=self._confirm_delete_selected_wire).props("dense flat size=sm color=negative")
-
-                with ui.row().classes("w-full items-center gap-2 flex-wrap"):
-                    self.comp_wire_name = ui.input("Name", placeholder="e.g. 4-Core Sensor Cable").classes("flex-1 min-w-52").props("dense outlined")
-                    self.comp_wire_pn = ui.input("Part Number", placeholder="e.g. WIRE-4C-0.25").classes("w-48").props("dense outlined")
-                    self.comp_wire_alt_pn = ui.input(
-                        "Alternative Part Numbers",
-                        placeholder="Comma-separated (e.g. LAPP-0026101, HELU-1234)",
-                    ).classes("flex-1 min-w-64").props("dense outlined clearable")
-
+                self.wire_mode_badge, self.save_wire_btn, self.save_wire_copy_btn = self._build_builder_header(
+                    title="Wire / Cable Builder",
+                    entity_label="Wire Spec",
+                    clear_tip="Clear fields to create a new wire spec",
+                    on_clear=self.start_new_wire,
+                    on_save=lambda as_new: self.save_wire(as_new=as_new),
+                    on_delete=self._confirm_delete_selected_wire,
+                )
+                self.comp_wire_name, self.comp_wire_pn, self.comp_wire_alt_pn = self._build_name_pn_row(
+                    "e.g. 4-Core Sensor Cable",
+                    "e.g. WIRE-4C-0.25",
+                    "Comma-separated (e.g. LAPP-0026101, HELU-1234)",
+                )
                 with ui.row().classes("w-full items-center gap-2 flex-wrap"):
                     self.comp_wire_gauge = ui.input("Gauge", value="0.25 mm2").classes("w-36").props("dense outlined")
                     self.comp_wire_type = ui.input("Cable Type", value="Multi-core").classes("w-40").props("dense outlined")
                     self.comp_wire_cur_a = ui.number("Rated Current (A)", value=3.0, min=0.0, max=200.0, step=0.25, format="%.2f").classes("w-36").props("dense outlined")
-                    self.comp_wire_colors = ui.input(
-                        "Core Colors (comma-separated)",
-                        value="BN, WH, BU, BK",
-                        placeholder="e.g. WH, BN, GN, YE",
-                    ).classes("flex-1 min-w-52").props("dense outlined")
-                    self.comp_wire_has_shield = (
-                        ui.checkbox("CASE / SHLD", value=False)
-                        .props("dense")
-                        .tooltip("Include a SHLD (shield) core on this wire/cable")
+                    self.comp_wire_colors = ui.input("Core Colors (comma-separated)", value="BN, WH, BU, BK", placeholder="e.g. WH, BN, GN, YE").classes("flex-1 min-w-52").props("dense outlined")
+                    self.comp_wire_has_shield, self.comp_wire_img = self._build_shield_and_image_controls(
+                        kind_label="wire",
+                        shield_tip="Include a SHLD (shield) core on this wire/cable",
+                        blob_attr="wire_img_blob",
+                        mime_attr="wire_img_mime",
                     )
-                    self.comp_wire_img = ui.input(
-                        "Stored Image Ref",
-                        placeholder="Uploaded DB image ref or path",
-                    ).classes("w-52").props("dense outlined clearable readonly")
-                    ui.upload(
-                        label="Upload Wire Image",
-                        on_upload=on_wire_upload,
-                        auto_upload=True,
-                        max_files=1,
-                        max_file_size=MAX_IMAGE_UPLOAD_BYTES,
-                    ).classes("w-60").props("dense outlined accept=image/*")
-                    ui.button(
-                        "Clear Image",
-                        icon="hide_image",
-                        on_click=on_clear_wire_img,
-                    ).props("dense flat size=sm color=negative")
 
-            with ui.card().classes("w-full p-3 gap-2"):
-                with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
-                    ui.label("Wires & Cables").classes("font-bold text-xs uppercase tracking-wider text-slate-600")
-                    with ui.row().classes("items-center gap-2"):
-                        ui.button("New Wire Spec", icon="add", on_click=self._new_wire_and_open).props("dense outline size=sm color=primary")
-                        if self.can_update:
-                            ui.button("Edit in Builder", icon="edit", on_click=self._edit_selected_wire_in_builder).props("dense size=sm color=primary")
-
-                with ui.row().classes("w-full items-center gap-2 flex-wrap"):
-                    self.fw_name_inp = ui.input(label="Name", placeholder="Filter name...").classes("w-48").props("dense outlined clearable")
-                    self.fw_gauge_inp = ui.input(label="Gauge", placeholder="Filter gauge...").classes("w-36").props("dense outlined clearable")
-                    self.fw_pn_inp = ui.input(label="Part Number", placeholder="Filter PN or Alt PN...").classes("w-44").props("dense outlined clearable")
-
-                wire_columns = [
+            (self.fw_name_inp, self.fw_gauge_inp, self.fw_pn_inp), self.wire_table = self._build_catalog_table_card(
+                title="Wires & Cables",
+                new_label="New Wire Spec",
+                on_new=self._new_wire_and_open,
+                on_edit=self._edit_selected_wire_in_builder,
+                filter_specs=[
+                    ("Name", "Filter name...", "w-48"),
+                    ("Gauge", "Filter gauge...", "w-36"),
+                    ("Part Number", "Filter PN or Alt PN...", "w-44"),
+                ],
+                columns=[
                     {"name": "name", "label": "Name", "field": "name", "sortable": True, "align": "left"},
                     {"name": "gauge", "label": "Gauge", "field": "gauge", "sortable": True, "align": "left"},
                     {"name": "wire_type", "label": "Cable Type", "field": "wire_type", "sortable": True, "align": "left"},
@@ -282,13 +303,8 @@ class AdminCatalogTabs:
                     {"name": "image_path", "label": "Image", "field": "image_path", "sortable": True, "align": "left"},
                     {"name": "part_number", "label": "Part Number", "field": "part_number", "sortable": True, "align": "left"},
                     {"name": "alt_part_numbers_str", "label": "Alt Part Numbers", "field": "alt_part_numbers_str", "sortable": True, "align": "left"},
-                ]
-                self.wire_table = ui.table(
-                    columns=wire_columns,
-                    rows=[],
-                    row_key="id",
-                    selection="single",
-                ).classes("w-full text-xs").props("dense flat bordered separator=cell")
+                ],
+            )
 
     def _bind_events(self) -> None:
         self._bind_img_ref_clear(self.comp_conn_img, "conn_img_blob", "conn_img_mime")
@@ -328,33 +344,13 @@ class AdminCatalogTabs:
         else:
             card.classes(remove=self._EDIT_CARD_HIGHLIGHT)
 
-    def _set_editor_mode(
-        self,
-        *,
-        item_id: int | None,
-        entity_label: str,
-        badge_el: Any,
-        save_btn: Any,
-        copy_btn: Any,
-    ) -> int | None:
-        if item_id is not None and self.can_update:
-            badge_el.text = f"Editing #{item_id}"
-            badge_el.props("color=secondary")
-            save_btn.text = f"Update {entity_label}"
-            copy_btn.visible = True
-            return item_id
-        badge_el.text = f"Copied from #{item_id} (Add New)" if item_id is not None else f"New {entity_label}"
-        badge_el.props("color=primary")
-        save_btn.text = f"Create {entity_label}"
-        copy_btn.visible = False
-        return None
-
     def _populate_connector_editor(self, cid: int | None) -> None:
-        conns_map, _ = load_catalog_maps(self.db_path)
-        c = conns_map.get(cid) if cid is not None else None
-        self._loaded_conn_id = int(cid) if c is not None else None
-        self.state.conn_id = self._set_editor_mode(
+        c = load_connector(self.db_path, int(cid)) if cid is not None else None
+        if c is None:
+            self._conn_dedup.reset()
+        self.state.conn_id = apply_editor_mode(
             item_id=cid if c is not None else None,
+            can_update=self.can_update,
             entity_label="Connector",
             badge_el=self.conn_mode_badge,
             save_btn=self.save_conn_btn,
@@ -369,18 +365,24 @@ class AdminCatalogTabs:
         self.comp_conn_sub.value = c.subtype if c else "female"
         self.comp_conn_pins_cnt.value = c.pin_count if c else 4
         self.comp_conn_cur_a.value = float(c.rated_current_a) if c else 3.0
-        self.comp_conn_pins_csv.value = ", ".join(normalize_pin_labels(c.pins, c.pin_count)) if c else ""
+        if c is not None:
+            norm_pins = normalize_pin_labels(c.pins, c.pin_count)
+            default_pins = [str(i) for i in range(1, max(1, int(c.pin_count)) + 1)]
+            self.comp_conn_pins_csv.value = "" if norm_pins == default_pins else ", ".join(norm_pins)
+        else:
+            self.comp_conn_pins_csv.value = ""
         self.comp_conn_has_case.value = bool(c.has_case) if c else False
         self.state.conn_img_blob = bytes(c.image_blob) if c else b""
         self.state.conn_img_mime = c.image_mime if c else ""
         self.comp_conn_img.value = c.image_path if c else ""
 
     def _populate_wire_editor(self, wid: int | None) -> None:
-        _, wires_map = load_catalog_maps(self.db_path)
-        w = wires_map.get(wid) if wid is not None else None
-        self._loaded_wire_id = int(wid) if w is not None else None
-        self.state.wire_id = self._set_editor_mode(
+        w = load_wire(self.db_path, int(wid)) if wid is not None else None
+        if w is None:
+            self._wire_dedup.reset()
+        self.state.wire_id = apply_editor_mode(
             item_id=wid if w is not None else None,
+            can_update=self.can_update,
             entity_label="Wire Spec",
             badge_el=self.wire_mode_badge,
             save_btn=self.save_wire_btn,
@@ -403,7 +405,7 @@ class AdminCatalogTabs:
     def _refresh_catalog_tables(self) -> None:
         if self._syncing_filters:
             return
-        conns_map, wires_map = load_catalog_maps(self.db_path)
+        conns_map, wires_map = load_catalog_maps(self.db_path, include_blobs=False)
 
         f_cpn = str(self.fc_pn_inp.value or "").strip().lower()
         f_cname = str(self.fc_name_inp.value or "").strip().lower()
@@ -433,10 +435,7 @@ class AdminCatalogTabs:
                     "image_path": c.image_path,
                 }
             )
-        self.conn_table.rows = c_rows
-        sel_c = next((r for r in c_rows if r["id"] == self.state.conn_id), None)
-        self.conn_table.selected = [sel_c] if sel_c else []
-        self.conn_table.update()
+        sync_table_rows(self.conn_table, c_rows, self.state.conn_id)
 
         f_wpn = str(self.fw_pn_inp.value or "").strip().lower()
         f_wname = str(self.fw_name_inp.value or "").strip().lower()
@@ -465,10 +464,7 @@ class AdminCatalogTabs:
                     "image_path": w.image_path,
                 }
             )
-        self.wire_table.rows = w_rows
-        sel_w = next((r for r in w_rows if r["id"] == self.state.wire_id), None)
-        self.wire_table.selected = [sel_w] if sel_w else []
-        self.wire_table.update()
+        sync_table_rows(self.wire_table, w_rows, self.state.wire_id)
 
     def refresh_catalog_ui(self) -> None:
         self.reload_catalog_options()
@@ -561,26 +557,18 @@ class AdminCatalogTabs:
         if row_id is None:
             ui.notify(f"Select a {kind_label} row to delete.", type="warning")
             return
-        self._del_dlg.clear()
-        with self._del_dlg, ui.card().classes("w-[420px] max-w-[95vw] p-4 gap-3"):
-            ui.label(f"Delete {kind_label.title()}").classes("font-bold text-base text-red-700")
-            ui.label(f"Permanently delete {item_desc}? This cannot be undone.").classes("text-sm text-slate-700")
-            with ui.row().classes("w-full justify-end gap-2 mt-1"):
-                ui.button("Cancel", on_click=self._del_dlg.close).props("flat dense size=sm")
-
-                def _confirm() -> None:
-                    self._del_dlg.close()
-                    self._execute_delete_catalog_row(
-                        row_id=int(row_id),
-                        kind_label=kind_label,
-                        delete_fn=delete_fn,
-                        on_deleted=on_deleted,
-                    )
-
-                ui.button(f"Delete {kind_label.title()}", icon="delete_forever", on_click=_confirm).props(
-                    "dense size=sm color=negative"
-                )
-        self._del_dlg.open()
+        open_confirm_modal(
+            self._del_dlg,
+            title=f"Delete {kind_label.title()}",
+            body=f"Permanently delete {item_desc}? This cannot be undone.",
+            confirm_label=f"Delete {kind_label.title()}",
+            on_confirm=lambda: self._execute_delete_catalog_row(
+                row_id=int(row_id),
+                kind_label=kind_label,
+                delete_fn=delete_fn,
+                on_deleted=on_deleted,
+            ),
+        )
 
     def start_new_connector(self) -> None:
         self._start_new_catalog_item(self._populate_connector_editor, self.conn_table)
@@ -649,10 +637,12 @@ class AdminCatalogTabs:
         )
 
     def _confirm_delete_selected_connector(self) -> None:
-        pn = (self.comp_conn_pn.value or "").strip()
-        desc = f"connector #{self.state.conn_id} ({pn})" if pn else f"connector #{self.state.conn_id}"
+        cid = self.state.conn_id
+        c = load_connector(self.db_path, int(cid)) if cid is not None else None
+        pn = c.part_number.strip() if c is not None else ""
+        desc = f"connector #{cid} ({pn})" if pn else f"connector #{cid}"
         self._open_delete_confirm_modal(
-            row_id=self.state.conn_id,
+            row_id=cid,
             kind_label="connector",
             item_desc=desc,
             delete_fn=delete_connector,
@@ -724,10 +714,12 @@ class AdminCatalogTabs:
         )
 
     def _confirm_delete_selected_wire(self) -> None:
-        pn = (self.comp_wire_pn.value or "").strip()
-        desc = f"wire spec #{self.state.wire_id} ({pn})" if pn else f"wire spec #{self.state.wire_id}"
+        wid = self.state.wire_id
+        w = load_wire(self.db_path, int(wid)) if wid is not None else None
+        pn = w.part_number.strip() if w is not None else ""
+        desc = f"wire spec #{wid} ({pn})" if pn else f"wire spec #{wid}"
         self._open_delete_confirm_modal(
-            row_id=self.state.wire_id,
+            row_id=wid,
             kind_label="wire",
             item_desc=desc,
             delete_fn=delete_wire,
@@ -736,12 +728,12 @@ class AdminCatalogTabs:
 
     def _on_conn_select(self, e: Any) -> None:
         cid = extract_selected_id(e, self.conn_table)
-        if cid is not None and cid != self._loaded_conn_id:
+        if cid is not None and self._conn_dedup.accept(cid):
             self._populate_connector_editor(cid)
 
     def _on_wire_select(self, e: Any) -> None:
         wid = extract_selected_id(e, self.wire_table)
-        if wid is not None and wid != self._loaded_wire_id:
+        if wid is not None and self._wire_dedup.accept(wid):
             self._populate_wire_editor(wid)
 
     def clear_filters(self) -> None:

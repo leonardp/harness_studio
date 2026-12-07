@@ -17,7 +17,7 @@ from studio.catalog import (
     ensure_catalog_tables,
     load_catalog_maps,
 )
-from studio.harness import HarnessRepository
+from studio.harness import HarnessRepository, is_viewer_visible_harness
 from studio.report_service import register_api_and_report_routes
 from studio.state import RoleCapabilities, SessionState
 from studio.views.tabs import build_top_tabs
@@ -58,8 +58,12 @@ def reset_app_config() -> None:
     _APP_CONFIG.reload = False
 
 
-def _build_cli_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(add_help=False)
+def _build_cli_parser(*, add_help: bool = False) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="harness-studio",
+        description="Launch Harness Engineering Studio (NiceGUI + SQLite).",
+        add_help=add_help,
+    )
     parser.add_argument(
         "--role",
         choices=list(VALID_APP_ROLES),
@@ -166,7 +170,7 @@ class StudioController:
 
 
 def _load_catalog_option_labels(db_path: Path) -> tuple[dict[int, str], dict[int, str]]:
-    conns_map, wires_map = load_catalog_maps(db_path)
+    conns_map, wires_map = load_catalog_maps(db_path, include_blobs=False)
     c_opts: dict[int, str] = {}
     for cid, c in conns_map.items():
         pn_label = c.part_number or f"CONN-{cid}"
@@ -189,6 +193,8 @@ def main_page() -> StudioController:
 
     caps = RoleCapabilities.for_role(get_app_role())
     existing_harnesses = repo.list_harnesses()
+    if caps.is_viewer:
+        existing_harnesses = [h for h in existing_harnesses if is_viewer_visible_harness(h)]
     state = SessionState(
         db_path=db_path,
         caps=caps,
@@ -255,13 +261,9 @@ def main_page() -> StudioController:
             )
 
         def _on_select_harness(hid: int) -> None:
-            if state.harness_id != hid:
-                if builder_ctrl is not None:
-                    builder_ctrl.load_harness_as_draft(int(hid))
-                else:
-                    state.draft_harness = None
-                    state.harness_id = int(hid)
-                    _refresh_all(reload_form_fields=True)
+            # Clicking a row in Tab 1 selects it for Tab 1 actions only;
+            # Tab 2's active Builder draft is only replaced when clicking 'Open in Builder'.
+            state.harness_id = int(hid)
 
         with ui.tab_panels(top_tabs, value=app_tabs.harnesses).classes("w-full bg-transparent p-0"):
             with ui.tab_panel(app_tabs.harnesses).classes("p-0 gap-3"):
@@ -324,6 +326,9 @@ def main(argv: list[str] | None = None, *, default_role: str | None = None) -> N
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if any(tok in ("-h", "--help") for tok in raw_argv):
+        _build_cli_parser(add_help=True).print_help()
+        return
     if default_role in VALID_APP_ROLES and not any(
         tok == "--role" or tok.startswith("--role=") for tok in raw_argv
     ):

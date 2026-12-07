@@ -15,6 +15,7 @@ from studio.harness import (
     WireSpec,
     build_image_data_uri,
     normalize_int_ids,
+    sanitize_image_mime,
     sqlite_schema_cache_key,
     sqlite_transaction,
 )
@@ -35,23 +36,6 @@ def parse_alt_part_numbers(raw: str | list[str] | None) -> list[str]:
             seen.add(cleaned)
             out.append(cleaned)
     return out
-
-
-def normalize_numeric_pins(pins: list[str] | None, pin_count: int) -> list[str]:
-    """Normalize connector pins to strictly numeric pin numbers '1'..'N' in ascending order."""
-    count = max(1, int(pin_count))
-    if not pins:
-        return [str(i) for i in range(1, count + 1)]
-    valid_nums: set[int] = set()
-    for p in pins:
-        s = str(p).strip()
-        if s.isdigit():
-            n = int(s)
-            if 1 <= n <= count:
-                valid_nums.add(n)
-    if not valid_nums:
-        return [str(i) for i in range(1, count + 1)]
-    return [str(i) for i in sorted(valid_nums)]
 
 
 def normalize_pin_labels(pins: list[str] | None, pin_count: int) -> list[str]:
@@ -83,7 +67,8 @@ def catalog_connection(
 
 
 _CATALOG_SCHEMA_LOCK = threading.Lock()
-_INITIALIZED_CATALOG_SCHEMAS: set[tuple[str, int, int, int]] = set()
+# Maps (resolved_path, st_dev, st_ino) -> last initialized SQLite schema_cookie (bounded per file).
+_INITIALIZED_CATALOG_SCHEMAS: dict[tuple[str, int, int], int] = {}
 
 
 def clear_catalog_schema_cache() -> None:
@@ -95,8 +80,9 @@ def clear_catalog_schema_cache() -> None:
 def ensure_catalog_tables(db_path: Path = DEFAULT_DB_PATH) -> None:
     key = sqlite_schema_cache_key(db_path)
     if key is not None:
+        file_id, cookie = key[:3], key[3]
         with _CATALOG_SCHEMA_LOCK:
-            if key in _INITIALIZED_CATALOG_SCHEMAS:
+            if _INITIALIZED_CATALOG_SCHEMAS.get(file_id) == cookie:
                 return
     with catalog_connection(db_path) as conn:
         conn.execute(
@@ -172,7 +158,7 @@ def ensure_catalog_tables(db_path: Path = DEFAULT_DB_PATH) -> None:
     post_key = sqlite_schema_cache_key(db_path)
     if post_key is not None:
         with _CATALOG_SCHEMA_LOCK:
-            _INITIALIZED_CATALOG_SCHEMAS.add(post_key)
+            _INITIALIZED_CATALOG_SCHEMAS[post_key[:3]] = post_key[3]
 
 
 def _normalize_blob_and_mime(
@@ -184,12 +170,15 @@ def _normalize_blob_and_mime(
     mime_val = str(image_mime or "").strip()
     path_val = str(image_path or "").strip()
     if blob_bytes:
-        uri = build_image_data_uri(blob_bytes, mime_type=mime_val)
+        safe_mime = sanitize_image_mime(blob_bytes, mime_val, strict=False)
+        if not safe_mime:
+            raise ValueError("Unsupported image format or MIME type.")
+        uri = build_image_data_uri(blob_bytes, mime_type=safe_mime)
         if uri.startswith("data:") and ";base64," in uri:
-            mime_val = uri.split(":", 1)[1].split(";base64,", 1)[0]
+            safe_mime = uri.split(":", 1)[1].split(";base64,", 1)[0]
         if not path_val:
             path_val = f"db://image/{len(blob_bytes)}B"
-        return sqlite3.Binary(blob_bytes), mime_val, path_val
+        return sqlite3.Binary(blob_bytes), safe_mime, path_val
     # Clear BLOB when image_path is explicitly cleared or set to a non-db path
     if not path_val or not path_val.startswith("db://"):
         return None, "", path_val
@@ -294,12 +283,17 @@ def _delete_catalog_record(
     ensure_catalog_tables(db_path)
     try:
         with catalog_connection(db_path) as conn:
-            in_use = conn.execute(
-                f"SELECT COUNT(*) FROM {ref_table} WHERE {ref_col} = ?",
-                (int(record_id),),
-            ).fetchone()[0]
-            if in_use:
-                raise ValueError(in_use_msg)
+            has_ref_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (ref_table,),
+            ).fetchone()
+            if has_ref_table is not None:
+                in_use = conn.execute(
+                    f"SELECT COUNT(*) FROM {ref_table} WHERE {ref_col} = ?",
+                    (int(record_id),),
+                ).fetchone()[0]
+                if in_use:
+                    raise ValueError(in_use_msg)
             conn.execute(f"DELETE FROM {table} WHERE id = ?", (int(record_id),))
     except sqlite3.IntegrityError as exc:
         raise ValueError(in_use_msg) from exc
@@ -486,62 +480,102 @@ def delete_wire(db_path: Path, wire_id: int) -> None:
     )
 
 
-def load_catalog_maps(
-    db_path: Path = DEFAULT_DB_PATH,
-) -> tuple[dict[int, ConnectorSpec], dict[int, WireSpec]]:
+def _row_to_connector(row: Sequence[Any]) -> ConnectorSpec:
+    cid, pn, alts_json, name, ctype, sub, pcnt, pjson, cur_a, img_p, img_b, img_m, has_case_v = row
+    pins = json.loads(pjson) if pjson else [str(i) for i in range(1, int(pcnt) + 1)]
+    alts = json.loads(alts_json) if alts_json else []
+    return ConnectorSpec(
+        id=int(cid),
+        name=str(name),
+        conn_type=str(ctype),
+        subtype=str(sub),
+        pin_count=int(pcnt),
+        pins=[str(x) for x in pins],
+        part_number=str(pn or ""),
+        alt_part_numbers=[str(x) for x in alts],
+        rated_current_a=float(cur_a if cur_a is not None else 3.0),
+        image_path=str(img_p or ""),
+        image_blob=bytes(img_b) if img_b else b"",
+        image_mime=str(img_m or ""),
+        has_case=bool(has_case_v),
+    )
+
+
+def _row_to_wire(row: Sequence[Any]) -> WireSpec:
+    wid, pn, alts_json, name, gauge, wtype, cols_json, cur_a, img_p, img_b, img_m, has_shld_v = row
+    cols = json.loads(cols_json) if cols_json else []
+    alts = json.loads(alts_json) if alts_json else []
+    return WireSpec(
+        id=int(wid),
+        name=str(name),
+        gauge=str(gauge),
+        colors=[str(x) for x in cols],
+        wire_type=str(wtype or ""),
+        part_number=str(pn or ""),
+        alt_part_numbers=[str(x) for x in alts],
+        rated_current_a=float(cur_a if cur_a is not None else 3.0),
+        image_path=str(img_p or ""),
+        image_blob=bytes(img_b) if img_b else b"",
+        image_mime=str(img_m or ""),
+        has_shield=bool(has_shld_v),
+    )
+
+
+def load_connector(db_path: Path, connector_id: int) -> ConnectorSpec | None:
+    """Load a single connector (including its image BLOB) by ID."""
     ensure_catalog_tables(db_path)
     with catalog_connection(db_path) as conn:
-        c_rows = conn.execute(
+        row = conn.execute(
             """
-            SELECT id, part_number, alt_part_numbers_json, name, conn_type, subtype, pin_count, pins_json, rated_current_a, image_path, image_blob, image_mime, has_case
+            SELECT id, part_number, alt_part_numbers_json, name, conn_type, subtype, pin_count, pins_json,
+                   rated_current_a, image_path, image_blob, image_mime, has_case
+            FROM connectors WHERE id = ?
+            """,
+            (int(connector_id),),
+        ).fetchone()
+    return _row_to_connector(row) if row is not None else None
+
+
+def load_wire(db_path: Path, wire_id: int) -> WireSpec | None:
+    """Load a single wire spec (including its image BLOB) by ID."""
+    ensure_catalog_tables(db_path)
+    with catalog_connection(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT id, part_number, alt_part_numbers_json, name, gauge, wire_type, colors_json,
+                   rated_current_a, image_path, image_blob, image_mime, has_shield
+            FROM wires WHERE id = ?
+            """,
+            (int(wire_id),),
+        ).fetchone()
+    return _row_to_wire(row) if row is not None else None
+
+
+def load_catalog_maps(
+    db_path: Path = DEFAULT_DB_PATH,
+    *,
+    include_blobs: bool = True,
+) -> tuple[dict[int, ConnectorSpec], dict[int, WireSpec]]:
+    ensure_catalog_tables(db_path)
+    blob_col = "image_blob" if include_blobs else "NULL AS image_blob"
+    with catalog_connection(db_path) as conn:
+        c_rows = conn.execute(
+            f"""
+            SELECT id, part_number, alt_part_numbers_json, name, conn_type, subtype, pin_count, pins_json,
+                   rated_current_a, image_path, {blob_col}, image_mime, has_case
             FROM connectors ORDER BY id
             """
         ).fetchall()
         w_rows = conn.execute(
-            """
-            SELECT id, part_number, alt_part_numbers_json, name, gauge, wire_type, colors_json, rated_current_a, image_path, image_blob, image_mime, has_shield
+            f"""
+            SELECT id, part_number, alt_part_numbers_json, name, gauge, wire_type, colors_json,
+                   rated_current_a, image_path, {blob_col}, image_mime, has_shield
             FROM wires ORDER BY id
             """
         ).fetchall()
 
-    conns: dict[int, ConnectorSpec] = {}
-    for cid, pn, alts_json, name, ctype, sub, pcnt, pjson, cur_a, img_p, img_b, img_m, has_case_v in c_rows:
-        pins = json.loads(pjson) if pjson else [str(i) for i in range(1, int(pcnt) + 1)]
-        alts = json.loads(alts_json) if alts_json else []
-        conns[int(cid)] = ConnectorSpec(
-            id=int(cid),
-            name=str(name),
-            conn_type=str(ctype),
-            subtype=str(sub),
-            pin_count=int(pcnt),
-            pins=[str(x) for x in pins],
-            part_number=str(pn or ""),
-            alt_part_numbers=[str(x) for x in alts],
-            rated_current_a=float(cur_a if cur_a is not None else 3.0),
-            image_path=str(img_p or ""),
-            image_blob=bytes(img_b) if img_b else b"",
-            image_mime=str(img_m or ""),
-            has_case=bool(has_case_v),
-        )
-
-    wires: dict[int, WireSpec] = {}
-    for wid, pn, alts_json, name, gauge, wtype, cols_json, cur_a, img_p, img_b, img_m, has_shld_v in w_rows:
-        cols = json.loads(cols_json) if cols_json else []
-        alts = json.loads(alts_json) if alts_json else []
-        wires[int(wid)] = WireSpec(
-            id=int(wid),
-            name=str(name),
-            gauge=str(gauge),
-            colors=[str(x) for x in cols],
-            wire_type=str(wtype or ""),
-            part_number=str(pn or ""),
-            alt_part_numbers=[str(x) for x in alts],
-            rated_current_a=float(cur_a if cur_a is not None else 3.0),
-            image_path=str(img_p or ""),
-            image_blob=bytes(img_b) if img_b else b"",
-            image_mime=str(img_m or ""),
-            has_shield=bool(has_shld_v),
-        )
+    conns = {int(row[0]): _row_to_connector(row) for row in c_rows}
+    wires = {int(row[0]): _row_to_wire(row) for row in w_rows}
     return conns, wires
 
 
@@ -634,6 +668,24 @@ def upsert_signal_group(
     if group_id is not None and not allow_update:
         raise ValueError("Only admins can update existing signal groups.")
 
+    def _check_existing_members(conn: sqlite3.Connection, target_gid: int) -> None:
+        over = conn.execute(
+            """
+            SELECT sd.signal_name, sd.typical_current_a
+            FROM signal_group_members sgm
+            JOIN signal_definitions sd ON sd.id = sgm.signal_id
+            WHERE sgm.group_id = ? AND sd.typical_current_a > ?
+            ORDER BY sd.typical_current_a DESC
+            LIMIT 1
+            """,
+            (target_gid, max_c + 1e-6),
+        ).fetchone()
+        if over is not None:
+            raise ValueError(
+                f"Cannot lower group '{gname}' max current to {max_c:g} A: "
+                f"member signal '{over[0]}' is rated at {float(over[1]):g} A."
+            )
+
     with catalog_connection(db_path) as conn:
         if group_id is not None:
             dup = conn.execute(
@@ -642,6 +694,7 @@ def upsert_signal_group(
             ).fetchone()
             if dup is not None:
                 raise ValueError(f"Signal group '{gname}' already exists.")
+            _check_existing_members(conn, int(group_id))
             cur = conn.execute(
                 "UPDATE signal_groups SET name = ?, max_current_a = ?, description = ? WHERE id = ?",
                 (gname, max_c, desc_s, int(group_id)),
@@ -658,6 +711,7 @@ def upsert_signal_group(
                 if not allow_update:
                     raise ValueError(f"Signal group '{gname}' already exists; only admins can update existing groups.")
                 gid = int(existing_row[0])
+                _check_existing_members(conn, gid)
                 conn.execute(
                     "UPDATE signal_groups SET name = ?, max_current_a = ?, description = ? WHERE id = ?",
                     (gname, max_c, desc_s, gid),
@@ -677,11 +731,16 @@ def upsert_signal_group(
                 if not s_clean:
                     continue
                 ex_sig = conn.execute(
-                    "SELECT id FROM signal_definitions WHERE signal_name = ?",
+                    "SELECT id, typical_current_a FROM signal_definitions WHERE signal_name = ?",
                     (s_clean,),
                 ).fetchone()
                 if ex_sig is not None:
                     sid = int(ex_sig[0])
+                    ex_cur = float(ex_sig[1] if ex_sig[1] is not None else 0.1)
+                    if ex_cur > max_c + 1e-6:
+                        raise ValueError(
+                            f"Signal '{s_clean}' ({ex_cur:g} A) exceeds group '{gname}' max current ({max_c:g} A)."
+                        )
                 else:
                     cur_s = conn.execute(
                         "INSERT INTO signal_definitions (signal_name, typical_current_a, sort_order) VALUES (?, ?, ?)",

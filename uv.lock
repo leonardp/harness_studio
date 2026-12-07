@@ -718,7 +718,7 @@ dev = [
 requires-dist = [
     { name = "fastapi", specifier = ">=0.109" },
     { name = "markdown2", specifier = ">=2.4" },
-    { name = "nicegui", specifier = ">=2.0" },
+    { name = "nicegui", specifier = ">=3.0" },
     { name = "requests", specifier = ">=2.31" },
 ]
 

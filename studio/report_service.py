@@ -16,11 +16,13 @@ import zipfile
 from studio.catalog import catalog_connection, load_catalog_maps
 from studio.diagram import render_harness_diagram_svg
 from studio.harness import (
+    ALLOWED_IMAGE_MIMES,
     HarnessBundle,
     HarnessRepository,
     artifact_bundle_filename_for_harness,
     harness_slug,
     is_viewer_visible_harness,
+    sanitize_image_mime,
     validate_harness_bundle,
 )
 from studio.reports import (
@@ -341,7 +343,7 @@ def render_primary_image_by_filename(
     harness, img = loaded
     if released_only and not is_viewer_visible_harness(harness):
         return None
-    mime = str(img.image_mime or "").strip() or "image/png"
+    mime = sanitize_image_mime(img.image_blob, str(img.image_mime or ""), strict=False) or "application/octet-stream"
     return img.image_blob, mime
 
 
@@ -415,15 +417,15 @@ def register_api_and_report_routes(
             if img_res is None:
                 raise HTTPException(status_code=404, detail="Image not found.")
             img_bytes, img_mime = img_res
+            safe_mime = img_mime if img_mime in ALLOWED_IMAGE_MIMES else "application/octet-stream"
             img_headers = {
                 "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "sandbox",
             }
-            if "svg" in img_mime.lower():
-                img_headers["Content-Security-Policy"] = "sandbox"
             return Response(
                 content=img_bytes,
-                media_type=img_mime,
+                media_type=safe_mime,
                 headers=img_headers,
             )
         html_doc = render_report_by_filename(

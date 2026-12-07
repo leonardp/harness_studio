@@ -46,6 +46,7 @@ class PinTableSection:
     auto_map_1to1: Callable[[], None]
     add_loop_row: Callable[..., bool]
     set_row_resistor: Callable[..., bool]
+    view: PinTableView | None = None
 
 
 @dataclass
@@ -78,7 +79,6 @@ class PinTableView:
         get_current_bundle: Callable[[], HarnessBundle | None],
         refresh_validation: Callable[[HarnessBundle, dict[int, Any], dict[int, Any]], set[int]],
         on_refresh_all: Callable[[bool], None],
-        on_harnesses_changed: Callable[[], None] | None = None,
         set_status: Callable[[str], None],
     ) -> None:
         self.state = state
@@ -89,7 +89,6 @@ class PinTableView:
         self.get_current_bundle = get_current_bundle
         self.refresh_validation = refresh_validation
         self.on_refresh_all = on_refresh_all
-        self.on_harnesses_changed = on_harnesses_changed
         self.set_status = set_status
         self._syncing_qa = False
 
@@ -175,7 +174,7 @@ class PinTableView:
             next_grp = self.sig_group_sel.value if self.sig_group_sel.value in valid_names else "All"
             set_select_options(self.sig_group_sel, valid_names, value=next_grp)
 
-            c_map, w_map = load_catalog_maps(self.db_path)
+            c_map, w_map = load_catalog_maps(self.db_path, include_blobs=False)
             b_now = self.get_current_bundle()
             max_allowed = (
                 max_path_current_a(
@@ -303,14 +302,14 @@ class PinTableView:
         bundle = self.get_current_bundle()
         if bundle is None:
             return
-        conns_by_id, wires_by_id = load_catalog_maps(self.db_path)
+        conns_by_id, wires_by_id = load_catalog_maps(self.db_path, include_blobs=False)
         self.sync_quick_add(bundle, conns_by_id, wires_by_id)
 
     def _quick_add_wire(self) -> None:
         bundle = self.get_current_bundle()
         if not bundle:
             return
-        conns_by_id, wires_by_id = load_catalog_maps(self.db_path)
+        conns_by_id, wires_by_id = load_catalog_maps(self.db_path, include_blobs=False)
         fe = str(self.qa_fe.value or "").strip() or (bundle.endpoints[0].designator if bundle.endpoints else "")
         fp = str(self.qa_fp.value or "1").strip() or "1"
         ck = str(self.qa_ck.value if self.qa_ck.value is not None else "").strip()
@@ -401,7 +400,7 @@ class PinTableView:
         bundle = self.get_current_bundle()
         if not bundle:
             return
-        conns_by_id, wires_by_id = load_catalog_maps(self.db_path)
+        conns_by_id, wires_by_id = load_catalog_maps(self.db_path, include_blobs=False)
         ordered_eps = sorted(bundle.endpoints, key=lambda e: (e.sort_order, e.id or 0))
         src_ep = next((e.designator for e in ordered_eps if e.role == EndpointRole.SOURCE), ordered_eps[0].designator if ordered_eps else "X1")
         dst_eps = [e.designator for e in ordered_eps if e.designator != src_ep]
@@ -450,7 +449,7 @@ class PinTableView:
         if not bundle or not bundle.endpoints:
             ui.notify("Add at least one connector before adding a loop.", type="warning")
             return False
-        conns_by_id, _ = load_catalog_maps(self.db_path)
+        conns_by_id, _ = load_catalog_maps(self.db_path, include_blobs=False)
         ordered_eps = sorted(bundle.endpoints, key=lambda e: (e.sort_order, e.id or 0))
         target_ep = (endpoint or "").strip() or next(
             (e.designator for e in ordered_eps if e.role == EndpointRole.SOURCE),
@@ -643,7 +642,7 @@ class PinTableView:
         bundle = self.get_current_bundle()
         if not bundle:
             return
-        conns_by_id, wires_by_id = load_catalog_maps(self.db_path)
+        conns_by_id, wires_by_id = load_catalog_maps(self.db_path, include_blobs=False)
         ep_list = sorted(bundle.endpoints, key=lambda e: (e.sort_order, e.id or 0))
         if not ep_list:
             ui.notify("Add at least one connector first.", type="warning")
@@ -723,7 +722,7 @@ class PinTableView:
         bundle = self.get_current_bundle()
         if not bundle:
             return
-        conns_by_id, wires_by_id = load_catalog_maps(self.db_path)
+        conns_by_id, wires_by_id = load_catalog_maps(self.db_path, include_blobs=False)
         ordered_eps = sorted(bundle.endpoints, key=lambda e: (e.sort_order, e.id or 0))
         if not ordered_eps:
             return
@@ -817,7 +816,7 @@ class PinTableView:
         structural: bool = False,
         field_hint: str | None = None,
     ) -> None:
-        c_by_id, w_by_id = load_catalog_maps(self.db_path)
+        c_by_id, w_by_id = load_catalog_maps(self.db_path, include_blobs=False)
         cur_b = self.get_current_bundle()
         if cur_b is None:
             return
@@ -1023,6 +1022,7 @@ class PinTableView:
             auto_map_1to1=self.auto_map_1to1,
             add_loop_row=self.add_loop_row,
             set_row_resistor=self.set_row_resistor,
+            view=self,
         )
 
 
@@ -1035,7 +1035,6 @@ def build_pin_table_section(
     get_current_bundle: Callable[[], HarnessBundle | None],
     refresh_validation: Callable[[HarnessBundle, dict[int, Any], dict[int, Any]], set[int]],
     on_refresh_all: Callable[[bool], None],
-    on_harnesses_changed: Callable[[], None] | None = None,
     set_status: Callable[[str], None],
 ) -> PinTableSection:
     """Build the Pin-Mapping & Netlist card; all edits stay strictly in the active draft."""
@@ -1047,6 +1046,5 @@ def build_pin_table_section(
         get_current_bundle=get_current_bundle,
         refresh_validation=refresh_validation,
         on_refresh_all=on_refresh_all,
-        on_harnesses_changed=on_harnesses_changed,
         set_status=set_status,
     ).to_section()

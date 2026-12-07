@@ -18,7 +18,16 @@ from studio.catalog import (
     upsert_signal_group,
 )
 from studio.harness import normalize_int_ids
-from studio.state import SessionState, extract_selected_id, safe_float, set_select_options
+from studio.state import (
+    RowSelectDedup,
+    SessionState,
+    apply_editor_mode,
+    extract_selected_id,
+    open_confirm_modal,
+    safe_float,
+    set_select_options,
+    sync_table_rows,
+)
 
 
 logger = logging.getLogger("harness_studio")
@@ -54,8 +63,9 @@ class AdminSignalsTab:
         self.can_update = bool(state.caps.can_update_catalog)
         self.can_delete = bool(state.caps.can_delete_catalog)
         self._syncing = False
-        self._loaded_grp_id: int | None = None
-        self._loaded_sig_id: int | None = None
+        self._grp_dedup = RowSelectDedup()
+        self._sig_dedup = RowSelectDedup()
+        self._del_dlg = ui.dialog()
         self.del_grp_btn: Any = None
         self.del_sig_btn: Any = None
 
@@ -69,70 +79,99 @@ class AdminSignalsTab:
             self._build_groups_card()
             self._build_signals_card(groups_init)
 
+    def _build_card_header(
+        self,
+        *,
+        title: str,
+        count_text: str,
+        count_color: str,
+        entity_label: str,
+        clear_icon: str,
+        on_clear: Callable[[], None],
+        on_save: Callable[[bool], None],
+        on_delete: Callable[[], None],
+    ) -> tuple[Any, Any, Any, Any, Any]:
+        with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
+            with ui.row().classes("items-center gap-2"):
+                ui.label(title).classes("font-bold text-xs uppercase tracking-wider text-slate-600")
+                count_badge = ui.badge(count_text, color=count_color).props("outline")
+                edit_badge = ui.badge(f"New {entity_label}", color="primary").props("outline")
+            with ui.row().classes("items-center gap-2"):
+                ui.button("Clear / New", icon=clear_icon, on_click=on_clear).props("dense outline size=sm color=secondary")
+                save_btn = ui.button(f"Create {entity_label}", icon="save", on_click=lambda: on_save(False)).props("dense size=sm color=primary")
+                copy_btn = ui.button("Save as New", icon="content_copy", on_click=lambda: on_save(True)).props("dense outline size=sm color=primary")
+                copy_btn.visible = False
+                del_btn = None
+                if self.can_delete:
+                    del_btn = ui.button(f"Delete {entity_label}", icon="delete", on_click=on_delete).props("dense flat size=sm color=negative")
+                    del_btn.visible = False
+        return count_badge, edit_badge, save_btn, copy_btn, del_btn
+
+    def _build_entity_table(self, columns: list[dict[str, Any]], delete_event: str) -> Any:
+        cols = list(columns)
+        if self.can_delete:
+            cols.append({"name": "actions", "label": "", "field": "id", "sortable": False, "align": "center"})
+        tbl = ui.table(columns=cols, rows=[], row_key="id", selection="single").classes("w-full text-xs").props(
+            "dense flat bordered separator=cell"
+        )
+        if self.can_delete:
+            tbl.add_slot(
+                "body-cell-actions",
+                f'<q-td :props="props"><q-btn flat dense round size="xs" color="negative" icon="delete" '
+                f'@click.stop="$parent.$emit(\'{delete_event}\', props.row)" /></q-td>',
+            )
+        return tbl
+
     def _build_groups_card(self) -> None:
         with ui.card().classes("w-full p-4 gap-3"):
-            with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
-                with ui.row().classes("items-center gap-2"):
-                    ui.label("Signal Groups").classes("font-bold text-xs uppercase tracking-wider text-slate-600")
-                    self.grp_count_badge = ui.badge("0 groups", color="secondary").props("outline")
-                    self.grp_edit_badge = ui.badge("New Group", color="primary").props("outline")
-                with ui.row().classes("items-center gap-2"):
-                    ui.button("Clear / New", icon="create_new_folder", on_click=self._clear_group_editor).props("dense outline size=sm color=secondary")
-                    self.save_grp_btn = ui.button("Create Group", icon="save", on_click=lambda: self._save_group(as_new=False)).props("dense size=sm color=primary")
-                    self.save_grp_copy_btn = ui.button("Save as New", icon="content_copy", on_click=lambda: self._save_group(as_new=True)).props("dense outline size=sm color=primary")
-                    self.save_grp_copy_btn.visible = False
-                    if self.can_delete:
-                        self.del_grp_btn = ui.button("Delete Group", icon="delete", on_click=self._delete_editing_group).props("dense flat size=sm color=negative")
-                        self.del_grp_btn.visible = False
-
+            (
+                self.grp_count_badge,
+                self.grp_edit_badge,
+                self.save_grp_btn,
+                self.save_grp_copy_btn,
+                self.del_grp_btn,
+            ) = self._build_card_header(
+                title="Signal Groups",
+                count_text="0 groups",
+                count_color="secondary",
+                entity_label="Group",
+                clear_icon="create_new_folder",
+                on_clear=self._clear_group_editor,
+                on_save=lambda as_new: self._save_group(as_new=as_new),
+                on_delete=self._confirm_delete_editing_group,
+            )
             with ui.row().classes("w-full items-center gap-2 flex-wrap"):
                 self.grp_name_inp = ui.input("Group Name", placeholder="e.g. Power Rails, CAN Bus").classes("w-52").props("dense outlined")
                 self.grp_max_a_inp = ui.number("Max Current (A)", value=5.0, min=0.0, max=200.0, step=0.5, format="%.2f").classes("w-36").props("dense outlined")
                 self.grp_desc_inp = ui.input("Description", placeholder="Optional group description or electrical notes").classes("flex-1 min-w-52").props("dense outlined")
-
-            grp_columns: list[dict[str, Any]] = [
-                {"name": "name", "label": "Group Name", "field": "name", "sortable": True, "align": "left"},
-                {"name": "max_current_a", "label": "Max Current (A)", "field": "max_current_a", "sortable": True, "align": "right"},
-                {"name": "signal_count", "label": "Signals", "field": "signal_count", "sortable": True, "align": "right"},
-                {"name": "description", "label": "Description", "field": "description", "sortable": False, "align": "left"},
-            ]
-            if self.can_delete:
-                grp_columns.append({"name": "actions", "label": "", "field": "id", "sortable": False, "align": "center"})
-            self.grp_table = ui.table(
-                columns=grp_columns,
-                rows=[],
-                row_key="id",
-                selection="single",
-            ).classes("w-full text-xs").props("dense flat bordered separator=cell")
-            if self.can_delete:
-                self.grp_table.add_slot(
-                    "body-cell-actions",
-                    r"""
-                    <q-td :props="props">
-                        <q-btn
-                            flat dense round size="xs" color="negative" icon="delete"
-                            @click.stop="$parent.$emit('delete_group', props.row)"
-                        />
-                    </q-td>
-                    """,
-                )
+            self.grp_table = self._build_entity_table(
+                [
+                    {"name": "name", "label": "Group Name", "field": "name", "sortable": True, "align": "left"},
+                    {"name": "max_current_a", "label": "Max Current (A)", "field": "max_current_a", "sortable": True, "align": "right"},
+                    {"name": "signal_count", "label": "Signals", "field": "signal_count", "sortable": True, "align": "right"},
+                    {"name": "description", "label": "Description", "field": "description", "sortable": False, "align": "left"},
+                ],
+                "delete_group",
+            )
 
     def _build_signals_card(self, groups_init: list[dict[str, Any]]) -> None:
         with ui.card().classes("w-full p-4 gap-3"):
-            with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
-                with ui.row().classes("items-center gap-2"):
-                    ui.label("Signals").classes("font-bold text-xs uppercase tracking-wider text-slate-600")
-                    self.sig_count_badge = ui.badge("0 signals", color="primary").props("outline")
-                    self.sig_edit_badge = ui.badge("New Signal", color="primary").props("outline")
-                with ui.row().classes("items-center gap-2"):
-                    ui.button("Clear / New", icon="add", on_click=self._clear_signal_editor).props("dense outline size=sm color=secondary")
-                    self.save_sig_btn = ui.button("Create Signal", icon="save", on_click=lambda: self._save_signal(as_new=False)).props("dense size=sm color=primary")
-                    self.save_sig_copy_btn = ui.button("Save as New", icon="content_copy", on_click=lambda: self._save_signal(as_new=True)).props("dense outline size=sm color=primary")
-                    self.save_sig_copy_btn.visible = False
-                    if self.can_delete:
-                        self.del_sig_btn = ui.button("Delete Signal", icon="delete", on_click=self._delete_editing_signal).props("dense flat size=sm color=negative")
-                        self.del_sig_btn.visible = False
-
+            (
+                self.sig_count_badge,
+                self.sig_edit_badge,
+                self.save_sig_btn,
+                self.save_sig_copy_btn,
+                self.del_sig_btn,
+            ) = self._build_card_header(
+                title="Signals",
+                count_text="0 signals",
+                count_color="primary",
+                entity_label="Signal",
+                clear_icon="add",
+                on_clear=self._clear_signal_editor,
+                on_save=lambda as_new: self._save_signal(as_new=as_new),
+                on_delete=self._confirm_delete_editing_signal,
+            )
             with ui.row().classes("w-full items-center gap-2 flex-wrap"):
                 self.sig_name_inp = ui.input("Signal Name", placeholder="e.g. CAN_H, +24V").classes("w-48").props("dense outlined")
                 self.sig_grps_sel = (
@@ -151,12 +190,8 @@ class AdminSignalsTab:
                 self.sig_notes_inp = ui.input("Notes", placeholder="Optional signal notes").classes("flex-1 min-w-52").props("dense outlined")
 
             ui.separator()
-
             with ui.row().classes("w-full items-center gap-2 flex-wrap"):
-                self.sig_search_inp = ui.input(
-                    "Search Signals",
-                    placeholder="Filter by signal name, group, current, or notes...",
-                ).classes("flex-1 min-w-56").props("dense outlined clearable")
+                self.sig_search_inp = ui.input("Search Signals", placeholder="Filter by signal name, group, current, or notes...").classes("flex-1 min-w-56").props("dense outlined clearable")
                 self.sig_grp_filter_sel = ui.select(
                     {"__ALL__": "All Groups"} | {str(g["name"]): str(g["name"]) for g in groups_init},
                     label="Filter Group",
@@ -164,56 +199,28 @@ class AdminSignalsTab:
                 ).classes("w-52").props("dense outlined")
                 ui.button("Clear Filters", icon="filter_alt_off", on_click=self.clear_filters).props("flat dense size=sm color=slate")
 
-            sig_columns: list[dict[str, Any]] = [
-                {"name": "signal_name", "label": "Signal", "field": "signal_name", "sortable": True, "align": "left"},
-                {"name": "groups_disp", "label": "Groups", "field": "groups_disp", "sortable": True, "align": "left"},
-                {"name": "typical_current_a", "label": "Rated (A)", "field": "typical_current_a", "sortable": True, "align": "right"},
-                {"name": "notes", "label": "Notes", "field": "notes", "sortable": False, "align": "left"},
-            ]
-            if self.can_delete:
-                sig_columns.append({"name": "actions", "label": "", "field": "id", "sortable": False, "align": "center"})
-            self.sig_table = ui.table(
-                columns=sig_columns,
-                rows=[],
-                row_key="id",
-                selection="single",
-            ).classes("w-full text-xs").props("dense flat bordered separator=cell")
+            self.sig_table = self._build_entity_table(
+                [
+                    {"name": "signal_name", "label": "Signal", "field": "signal_name", "sortable": True, "align": "left"},
+                    {"name": "groups_disp", "label": "Groups", "field": "groups_disp", "sortable": True, "align": "left"},
+                    {"name": "typical_current_a", "label": "Rated (A)", "field": "typical_current_a", "sortable": True, "align": "right"},
+                    {"name": "notes", "label": "Notes", "field": "notes", "sortable": False, "align": "left"},
+                ],
+                "delete_signal",
+            )
             self.sig_table.add_slot(
                 "body-cell-signal_name",
-                r"""
-                <q-td :props="props">
-                    <span class="font-mono font-bold text-slate-800">{{ props.row.signal_name }}</span>
-                </q-td>
-                """,
+                '<q-td :props="props"><span class="font-mono font-bold text-slate-800">{{ props.row.signal_name }}</span></q-td>',
             )
-            if self.can_delete:
-                self.sig_table.add_slot(
-                    "body-cell-actions",
-                    r"""
-                    <q-td :props="props">
-                        <q-btn
-                            flat dense round size="xs" color="negative" icon="delete"
-                            @click.stop="$parent.$emit('delete_signal', props.row)"
-                        />
-                    </q-td>
-                    """,
-                )
 
     def _bind_events(self) -> None:
         self.grp_table.on("selection", self._on_grp_select)
         self.grp_table.on("row-click", self._on_grp_select)
-        if self.can_delete:
-            self.grp_table.on(
-                "delete_group",
-                lambda e: self._delete_group_by_id(int(e.args["id"])) if isinstance(e.args, dict) and "id" in e.args else None,
-            )
         self.sig_table.on("selection", self._on_sig_select)
         self.sig_table.on("row-click", self._on_sig_select)
         if self.can_delete:
-            self.sig_table.on(
-                "delete_signal",
-                lambda e: self._delete_signal_by_id(int(e.args["id"])) if isinstance(e.args, dict) and "id" in e.args else None,
-            )
+            self.grp_table.on("delete_group", lambda e: self._confirm_delete_group_by_id(int(e.args["id"])) if isinstance(e.args, dict) and "id" in e.args else None)
+            self.sig_table.on("delete_signal", lambda e: self._confirm_delete_signal_by_id(int(e.args["id"])) if isinstance(e.args, dict) and "id" in e.args else None)
         self.sig_search_inp.on_value_change(self._on_filter_change)
         self.sig_grp_filter_sel.on_value_change(self._on_filter_change)
 
@@ -221,14 +228,20 @@ class AdminSignalsTab:
         return normalize_int_ids(self.sig_grps_sel.value, positive_only=True)
 
     def _reset_group_editor_chrome(self) -> None:
-        self.state.editing_group_id = None
-        self._loaded_grp_id = None
-        self.grp_edit_badge.text = "New Group"
-        self.grp_edit_badge.props("color=primary")
-        self.save_grp_btn.text = "Create Group"
-        self.save_grp_copy_btn.visible = False
-        if self.del_grp_btn is not None:
-            self.del_grp_btn.visible = False
+        self._grp_dedup.reset()
+        self.state.editing_group_id = apply_editor_mode(
+            item_id=None, can_update=self.can_update, entity_label="Group",
+            badge_el=self.grp_edit_badge, save_btn=self.save_grp_btn,
+            copy_btn=self.save_grp_copy_btn, del_btn=self.del_grp_btn,
+        )
+
+    def _reset_signal_editor_chrome(self) -> None:
+        self._sig_dedup.reset()
+        self.state.editing_signal_id = apply_editor_mode(
+            item_id=None, can_update=self.can_update, entity_label="Signal",
+            badge_el=self.sig_edit_badge, save_btn=self.save_sig_btn,
+            copy_btn=self.save_sig_copy_btn, del_btn=self.del_sig_btn,
+        )
 
     def _clear_group_editor(self) -> None:
         self._reset_group_editor_chrome()
@@ -239,14 +252,7 @@ class AdminSignalsTab:
         self.grp_table.update()
 
     def _clear_signal_editor(self) -> None:
-        self.state.editing_signal_id = None
-        self._loaded_sig_id = None
-        self.sig_edit_badge.text = "New Signal"
-        self.sig_edit_badge.props("color=primary")
-        self.save_sig_btn.text = "Create Signal"
-        self.save_sig_copy_btn.visible = False
-        if self.del_sig_btn is not None:
-            self.del_sig_btn.visible = False
+        self._reset_signal_editor_chrome()
         self.sig_name_inp.value = ""
         self.sig_cur_a_inp.value = 0.25
         self.sig_notes_inp.value = ""
@@ -254,52 +260,37 @@ class AdminSignalsTab:
         self.sig_table.update()
 
     def _load_group_into_editor(self, g_item: dict[str, Any]) -> None:
-        gid = int(g_item["id"])
-        self._loaded_grp_id = gid
-        if self.can_update:
-            self.state.editing_group_id = gid
-            self.grp_edit_badge.text = f"Editing #{gid}"
-            self.grp_edit_badge.props("color=secondary")
-            self.save_grp_btn.text = "Update Group"
-            self.save_grp_copy_btn.visible = True
-            if self.del_grp_btn is not None:
-                self.del_grp_btn.visible = True
-        else:
-            self.state.editing_group_id = None
-            self.grp_edit_badge.text = f"Copied from #{gid} (Add New)"
-            self.grp_edit_badge.props("color=primary")
-            self.save_grp_btn.text = "Create Group"
-            self.save_grp_copy_btn.visible = False
+        self.state.editing_group_id = apply_editor_mode(
+            item_id=int(g_item["id"]), can_update=self.can_update, entity_label="Group",
+            badge_el=self.grp_edit_badge, save_btn=self.save_grp_btn,
+            copy_btn=self.save_grp_copy_btn, del_btn=self.del_grp_btn,
+        )
         self.grp_name_inp.value = str(g_item["name"])
         self.grp_max_a_inp.value = float(g_item.get("max_current_a", 5.0))
         self.grp_desc_inp.value = str(g_item.get("description", ""))
 
     def _load_signal_into_editor(self, s_item: dict[str, Any]) -> None:
-        sid = int(s_item["id"])
-        self._loaded_sig_id = sid
-        if self.can_update:
-            self.state.editing_signal_id = sid
-            self.sig_edit_badge.text = f"Editing #{sid}"
-            self.sig_edit_badge.props("color=secondary")
-            self.save_sig_btn.text = "Update Signal"
-            self.save_sig_copy_btn.visible = True
-            if self.del_sig_btn is not None:
-                self.del_sig_btn.visible = True
-        else:
-            self.state.editing_signal_id = None
-            self.sig_edit_badge.text = f"Copied from #{sid} (Add New)"
-            self.sig_edit_badge.props("color=primary")
-            self.save_sig_btn.text = "Create Signal"
-            self.save_sig_copy_btn.visible = False
+        self.state.editing_signal_id = apply_editor_mode(
+            item_id=int(s_item["id"]), can_update=self.can_update, entity_label="Signal",
+            badge_el=self.sig_edit_badge, save_btn=self.save_sig_btn,
+            copy_btn=self.save_sig_copy_btn, del_btn=self.del_sig_btn,
+        )
         self.sig_name_inp.value = str(s_item["signal_name"])
         valid_opts = self.sig_grps_sel.options or {}
-        gids = [int(g) for g in (s_item.get("group_ids") or []) if int(g) in valid_opts]
-        self.sig_grps_sel.value = gids
+        self.sig_grps_sel.value = [int(g) for g in (s_item.get("group_ids") or []) if int(g) in valid_opts]
         self.sig_cur_a_inp.value = float(s_item.get("typical_current_a", 0.25))
         self.sig_notes_inp.value = str(s_item.get("notes", ""))
 
     def _refresh_signals_table(self) -> None:
         all_sigs = load_signal_definitions(self.db_path)
+        if self.state.editing_signal_id is not None and not any(
+            int(s["id"]) == self.state.editing_signal_id for s in all_sigs
+        ):
+            self._reset_signal_editor_chrome()
+            self.sig_name_inp.value = ""
+            self.sig_cur_a_inp.value = 0.25
+            self.sig_notes_inp.value = ""
+
         q = str(self.sig_search_inp.value or "").strip().lower()
         grp_f = str(self.sig_grp_filter_sel.value or "__ALL__")
 
@@ -325,10 +316,7 @@ class AdminSignalsTab:
                 }
             )
         self.sig_count_badge.text = f"{len(rows)} / {len(all_sigs)} signals"
-        self.sig_table.rows = rows
-        sel_s = next((r for r in rows if r["id"] == self.state.editing_signal_id), None)
-        self.sig_table.selected = [sel_s] if sel_s else []
-        self.sig_table.update()
+        sync_table_rows(self.sig_table, rows, self.state.editing_signal_id)
 
     def refresh_signals_ui(self, _e: Any = None) -> None:
         if self._syncing:
@@ -358,42 +346,39 @@ class AdminSignalsTab:
                 for g in groups_now
             ]
             self.grp_count_badge.text = f"{len(grp_rows)} groups"
-            self.grp_table.rows = grp_rows
             if self.state.editing_group_id is not None and not any(r["id"] == self.state.editing_group_id for r in grp_rows):
                 self._reset_group_editor_chrome()
-            sel_g = next((r for r in grp_rows if r["id"] == self.state.editing_group_id), None)
-            self.grp_table.selected = [sel_g] if sel_g else []
-            self.grp_table.update()
+            sync_table_rows(self.grp_table, grp_rows, self.state.editing_group_id)
 
             self._refresh_signals_table()
         finally:
             self._syncing = False
 
-    def _on_grp_select(self, e: Any) -> None:
-        gid = extract_selected_id(e, self.grp_table)
-        if gid is None or gid == self._loaded_grp_id:
+    def _handle_table_select(
+        self,
+        e: Any,
+        table: Any,
+        dedup: RowSelectDedup,
+        loader: Callable[[Any], list[dict[str, Any]]],
+        on_loaded: Callable[[dict[str, Any]], None],
+    ) -> None:
+        row_id = extract_selected_id(e, table)
+        if row_id is None or not dedup.accept(row_id):
             return
-        picked = next((g for g in load_signal_groups(self.db_path) if int(g["id"]) == int(gid)), None)
+        picked = next((item for item in loader(self.db_path) if int(item["id"]) == int(row_id)), None)
         if picked is not None:
-            self._load_group_into_editor(picked)
+            on_loaded(picked)
             if self.can_update:
-                sel_g = next((r for r in self.grp_table.rows if r["id"] == int(gid)), None)
-                if sel_g is not None:
-                    self.grp_table.selected = [sel_g]
-                    self.grp_table.update()
+                sel = next((r for r in table.rows if r["id"] == int(row_id)), None)
+                if sel is not None:
+                    table.selected = [sel]
+                    table.update()
+
+    def _on_grp_select(self, e: Any) -> None:
+        self._handle_table_select(e, self.grp_table, self._grp_dedup, load_signal_groups, self._load_group_into_editor)
 
     def _on_sig_select(self, e: Any) -> None:
-        sid = extract_selected_id(e, self.sig_table)
-        if sid is None or sid == self._loaded_sig_id:
-            return
-        picked = next((s for s in load_signal_definitions(self.db_path) if int(s["id"]) == int(sid)), None)
-        if picked is not None:
-            self._load_signal_into_editor(picked)
-            if self.can_update:
-                sel_s = next((r for r in self.sig_table.rows if r["id"] == int(sid)), None)
-                if sel_s is not None:
-                    self.sig_table.selected = [sel_s]
-                    self.sig_table.update()
+        self._handle_table_select(e, self.sig_table, self._sig_dedup, load_signal_definitions, self._load_signal_into_editor)
 
     def _save_group(self, as_new: bool = False) -> None:
         if not self.state.caps.can_add_catalog:
@@ -435,6 +420,29 @@ class AdminSignalsTab:
         self.set_status(f"{action_word} group '{gname}'")
         ui.notify(f"{action_word} group '{gname}'", type="positive")
 
+    def _confirm_delete_group_by_id(self, gid: int) -> None:
+        if not self.state.caps.can_delete_catalog:
+            ui.notify("Only admins can delete signal groups.", type="negative")
+            return
+        picked = next((g for g in load_signal_groups(self.db_path) if int(g["id"]) == int(gid)), None)
+        gname = str(picked["name"]) if picked else f"#{gid}"
+        open_confirm_modal(
+            self._del_dlg,
+            title="Delete Signal Group",
+            body=(
+                f"Permanently delete signal group '{gname}'? "
+                "Any signals that belong solely to this group will also be removed. This cannot be undone."
+            ),
+            confirm_label="Delete Group",
+            on_confirm=lambda: self._delete_group_by_id(int(gid)),
+        )
+
+    def _confirm_delete_editing_group(self) -> None:
+        if self.state.editing_group_id is None:
+            ui.notify("Select a group row to delete.", type="warning")
+            return
+        self._confirm_delete_group_by_id(int(self.state.editing_group_id))
+
     def _delete_group_by_id(self, gid: int) -> None:
         if not self.state.caps.can_delete_catalog:
             ui.notify("Only admins can delete signal groups.", type="negative")
@@ -450,12 +458,6 @@ class AdminSignalsTab:
         self.set_status(f"Deleted group '{gname}'")
         ui.notify(f"Deleted group '{gname}'", type="info")
 
-    def _delete_editing_group(self) -> None:
-        if self.state.editing_group_id is None:
-            ui.notify("Select a group row to delete.", type="warning")
-            return
-        self._delete_group_by_id(int(self.state.editing_group_id))
-
     def _save_signal(self, as_new: bool = False) -> None:
         if not self.state.caps.can_add_catalog:
             ui.notify("Editor or Admin role required.", type="negative")
@@ -466,11 +468,11 @@ class AdminSignalsTab:
             return
         chosen_gids = self._selected_group_ids()
         if not chosen_gids:
-            existing_grps = load_signal_groups(self.db_path)
-            if not existing_grps:
-                ui.notify("Create a Signal Group first.", type="warning")
-                return
-            chosen_gids = [int(existing_grps[0]["id"])]
+            ui.notify(
+                "Create a Signal Group first." if not load_signal_groups(self.db_path) else "Select at least one Signal Group.",
+                type="warning",
+            )
+            return
         target_sid = None if (as_new or not self.can_update) else self.state.editing_signal_id
         if target_sid is not None and not self.state.caps.can_update_catalog:
             ui.notify("Only admins can update existing signals.", type="negative")
@@ -508,6 +510,26 @@ class AdminSignalsTab:
         self.set_status(f"{action_word} signal '{sname}'")
         ui.notify(f"{action_word} signal '{sname}'", type="positive")
 
+    def _confirm_delete_signal_by_id(self, sid: int) -> None:
+        if not self.state.caps.can_delete_catalog:
+            ui.notify("Only admins can delete signals.", type="negative")
+            return
+        picked = next((s for s in load_signal_definitions(self.db_path) if int(s["id"]) == int(sid)), None)
+        sname = str(picked["signal_name"]) if picked else f"#{sid}"
+        open_confirm_modal(
+            self._del_dlg,
+            title="Delete Signal",
+            body=f"Permanently delete signal '{sname}' from all signal groups? This cannot be undone.",
+            confirm_label="Delete Signal",
+            on_confirm=lambda: self._delete_signal_by_id(int(sid)),
+        )
+
+    def _confirm_delete_editing_signal(self) -> None:
+        if self.state.editing_signal_id is None:
+            ui.notify("Select a signal row to delete.", type="warning")
+            return
+        self._confirm_delete_signal_by_id(int(self.state.editing_signal_id))
+
     def _delete_signal_by_id(self, sid: int) -> None:
         if not self.state.caps.can_delete_catalog:
             ui.notify("Only admins can delete signals.", type="negative")
@@ -520,12 +542,6 @@ class AdminSignalsTab:
         logger.info("catalog.signal.deleted id=%s", sid)
         self.set_status(f"Removed signal #{sid}")
         ui.notify(f"Removed signal #{sid}", type="info")
-
-    def _delete_editing_signal(self) -> None:
-        if self.state.editing_signal_id is None:
-            ui.notify("Select a signal row to delete.", type="warning")
-            return
-        self._delete_signal_by_id(int(self.state.editing_signal_id))
 
     def _on_filter_change(self, _e: Any = None) -> None:
         if self._syncing:

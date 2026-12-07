@@ -34,6 +34,9 @@ from studio.harness import (
 
 COPPER_RHO_20C_OHM_M = 1.724e-8
 AWG_AREA_MM2: dict[str, float] = {
+    "AWG 10": 5.261,
+    "AWG 12": 3.309,
+    "AWG 14": 2.081,
     "AWG 16": 1.309,
     "AWG 18": 0.823,
     "AWG 20": 0.518,
@@ -41,6 +44,7 @@ AWG_AREA_MM2: dict[str, float] = {
     "AWG 24": 0.205,
     "AWG 26": 0.129,
     "AWG 28": 0.081,
+    "AWG 30": 0.051,
 }
 DEFAULT_MAX_RESISTANCE_OHM = 0.10
 DEFAULT_LOOP_MAX_RESISTANCE_OHM = 0.05
@@ -109,9 +113,16 @@ _BASE_REPORT_CSS = """    body { font-family: system-ui, -apple-system, sans-ser
 
 
 
-_MD_SAFE_URL_RE = re.compile(r"^(?:https?://|mailto:|/|#\S)", re.IGNORECASE)
+_MD_SAFE_URL_RE = re.compile(r"^(?:https?://|mailto:|/(?!/|\s)|#\S)", re.IGNORECASE)
+_MD_SAFE_IMG_SRC_RE = re.compile(
+    r"^(?:data:image/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+|/(?!/|\s)\S*)$",
+    re.IGNORECASE,
+)
 _MD_ANCHOR_RE = re.compile(r"<a\b([^>]*)>(.*?)</a>", re.IGNORECASE | re.DOTALL)
+_MD_IMG_RE = re.compile(r"<img\b([^>]*)/?>", re.IGNORECASE)
 _MD_HREF_RE = re.compile(r"""href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+_MD_SRC_RE = re.compile(r"""src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+_MD_ALT_RE = re.compile(r"""alt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
 MARKDOWN2_EXTRAS = [
     "fenced-code-blocks",
     "tables",
@@ -122,19 +133,25 @@ MARKDOWN2_EXTRAS = [
 ]
 
 
+def _extract_attr(pattern: re.Pattern[str], attrs: str) -> str | None:
+    m = pattern.search(attrs)
+    if not m:
+        return None
+    if m.group(1) is not None:
+        return m.group(1)
+    if m.group(2) is not None:
+        return m.group(2)
+    return m.group(3) or ""
+
+
 def _sanitize_markdown_links(rendered: str) -> str:
-    """Strip unsafe/neutralized link schemes and harden external http(s) links."""
+    """Strip unsafe/neutralized link and image schemes and harden external http(s) links."""
 
     def _replace_anchor(m: re.Match[str]) -> str:
         attrs, inner = m.group(1), m.group(2)
-        m_href = _MD_HREF_RE.search(attrs)
-        if not m_href:
+        raw_href = _extract_attr(_MD_HREF_RE, attrs)
+        if raw_href is None:
             return inner
-        raw_href = (
-            m_href.group(1)
-            if m_href.group(1) is not None
-            else (m_href.group(2) if m_href.group(2) is not None else (m_href.group(3) or ""))
-        )
         decoded = html_lib.unescape(raw_href).strip()
         scheme_check = re.sub(r"[\x00-\x20]+", "", decoded)
         if not _MD_SAFE_URL_RE.match(scheme_check):
@@ -144,7 +161,22 @@ def _sanitize_markdown_links(rendered: str) -> str:
             return f'<a href="{safe_href}" target="_blank" rel="noopener noreferrer">{inner}</a>'
         return f'<a href="{safe_href}">{inner}</a>'
 
-    return _MD_ANCHOR_RE.sub(_replace_anchor, rendered)
+    def _replace_img(m: re.Match[str]) -> str:
+        attrs = m.group(1)
+        raw_src = _extract_attr(_MD_SRC_RE, attrs)
+        raw_alt = _extract_attr(_MD_ALT_RE, attrs) or ""
+        alt_text = html_lib.escape(html_lib.unescape(raw_alt).strip(), quote=True)
+        if raw_src is None:
+            return alt_text
+        decoded = html_lib.unescape(raw_src).strip()
+        scheme_check = re.sub(r"[\x00-\x20]+", "", decoded)
+        if not _MD_SAFE_IMG_SRC_RE.match(scheme_check):
+            return alt_text
+        safe_src = html_lib.escape(decoded, quote=True)
+        return f'<img src="{safe_src}" alt="{alt_text}" />'
+
+    cleaned = _MD_IMG_RE.sub(_replace_img, rendered)
+    return _MD_ANCHOR_RE.sub(_replace_anchor, cleaned)
 
 
 def render_markdown_html(text: str | None) -> str:
@@ -480,10 +512,11 @@ def _build_signal_group_reference(
         ]
         eff_a = f"{min(ratings):g} A" if ratings else "N/A"
         if len(parts) > 1 or "/" in sig or "GEN_" in sig.upper() or "SPARE" in sig.upper():
+            via_str = _format_connection_via(conn, include_resistor=False)
             rows.append(
                 {
                     "seq": str(conn.seq),
-                    "net": f"{conn.from_endpoint}:{conn.from_pin} -> {conn.cable_key}:{conn.cable_core}"
+                    "net": f"{conn.from_endpoint}:{conn.from_pin} -> {via_str}"
                     + (f" -> {conn.to_endpoint}:{conn.to_pin}" if conn.to_endpoint else " -> NC/STUB"),
                     "rating_a": eff_a,
                     "primary_label": sig or "-",
@@ -670,6 +703,7 @@ def render_continuity_html_form(
     function parseDmmResistance(raw, defaultMult) {
       const s = String(raw || '').trim().replace(',', '.');
       if (!s) return NaN;
+      if (/^(?:ol|o\.l\.?|open|inf|infinity|∞)$/i.test(s)) return Infinity;
       const infix = s.match(/^(\d+)\s*([rRkKmM])\s*(\d+)$/);
       if (infix) {
         const base = parseFloat(infix[1] + '.' + infix[3]);
@@ -679,7 +713,7 @@ def render_continuity_html_form(
         if (u === 'M') return base * 1e6;
         return base;
       }
-      const m = s.match(/^(\d+(?:\.\d+)?)\s*([kKmM](?:[Ωω]|ohms?)?|[rRΩω]|ohms?)?$/i);
+      const m = s.match(/^((?:\d+(?:\.\d+)?|\.\d+))\s*([kKmM](?:[Ωω]|ohms?)?|[rRΩω]|ohms?)?$/i);
       if (!m) return NaN;
       const num = parseFloat(m[1]);
       const unit = (m[2] || '').trim();
@@ -707,11 +741,13 @@ def render_continuity_html_form(
       const maxR = parseFloat(tr.dataset.maxR || '0.1');
       const mult = parseFloat(tr.dataset.defaultMult || '1');
       const val = parseDmmResistance(inp.value, mult);
-      if (!isNaN(val)) {
-        const ok = val >= minR && val <= maxR;
-        sel.value = ok ? 'PASS' : 'FAIL';
-        tr.classList.toggle('row-fail', !ok);
+      if (isNaN(val)) {
+        resetRowVerdict(tr, sel);
+        return;
       }
+      const ok = val >= minR && val <= maxR;
+      sel.value = ok ? 'PASS' : 'FAIL';
+      tr.classList.toggle('row-fail', !ok);
     }
     function evalIsoRow(inp) {
       const tr = inp.closest('tr');
@@ -723,11 +759,13 @@ def render_continuity_html_form(
       }
       const minIso = parseFloat(tr.dataset.minIso || '50');
       const val = parseFloat(inp.value);
-      if (!isNaN(val)) {
-        const ok = val >= minIso;
-        sel.value = ok ? 'PASS' : 'FAIL';
-        tr.classList.toggle('row-fail', !ok);
+      if (isNaN(val)) {
+        resetRowVerdict(tr, sel);
+        return;
       }
+      const ok = val >= minIso;
+      sel.value = ok ? 'PASS' : 'FAIL';
+      tr.classList.toggle('row-fail', !ok);
     }
   </script>
 """

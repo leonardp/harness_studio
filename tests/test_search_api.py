@@ -132,36 +132,24 @@ class TestHarnessSearchApi(unittest.TestCase):
         self.assertIsNone(render_report_by_filename(self.db_path, preview_fname))
 
     def test_register_routes_is_idempotent(self) -> None:
-        class _FakeApp:
-            def __init__(self) -> None:
-                self.posts: list[str] = []
-                self.gets: list[str] = []
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
 
-            def post(self, path: str):
-                self.posts.append(path)
-                return lambda fn: fn
+        fapp = FastAPI()
+        r1 = register_api_and_report_routes(fapp, lambda: self.db_path)
+        r2 = register_api_and_report_routes(fapp, lambda: self.db_path)
+        self.assertTrue(r1)
+        self.assertFalse(r2)
 
-            def get(self, path: str):
-                self.gets.append(path)
-                return lambda fn: fn
+        client = TestClient(fapp)
+        h_resp = client.get("/healthz")
+        self.assertEqual(h_resp.status_code, 200)
+        self.assertEqual(h_resp.json()["status"], "ok")
+        self.assertEqual(h_resp.json()["journal_mode"], "wal")
 
-        try:
-            import fastapi  # noqa: F401
-            has_fastapi = True
-        except ImportError:
-            has_fastapi = False
-
-        fake = _FakeApp()
-        r1 = register_api_and_report_routes(fake, lambda: self.db_path)
-        r2 = register_api_and_report_routes(fake, lambda: self.db_path)
-        if has_fastapi:
-            self.assertTrue(r1)
-            self.assertFalse(r2)
-            self.assertEqual(fake.posts, ["/api/harnesses/search"])
-            self.assertEqual(fake.gets, ["/healthz", "/reports/{filename}"])
-        else:
-            self.assertFalse(r1)
-            self.assertFalse(r2)
+        s_resp = client.post("/api/harnesses/search", json={"pairs": [["1", "1"]]})
+        self.assertEqual(s_resp.status_code, 200)
+        self.assertEqual({m["dwg_no"] for m in s_resp.json()["matches"]}, {"DWG-2001", "DWG-2002"})
 
     def test_dsub9_extension_template_subset_vs_exact_1_to_1(self) -> None:
         with tempfile.TemporaryDirectory() as tmp2:
@@ -531,8 +519,28 @@ class TestHarnessSearchApi(unittest.TestCase):
 
     def test_search_client_primary_picture_and_released_only_default(self) -> None:
         from unittest import mock
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        import requests
         import search_client
         from studio.harness import HarnessStatus
+
+        # Token parser separates inline L:a:b loops while parse_cli_pairs rejects loop tokens
+        tok_pairs, tok_loops = search_client.parse_cli_tokens(["1:1", "L:3:4"])
+        self.assertEqual(tok_pairs, [["1", "1"]])
+        self.assertEqual(tok_loops, [["3", "4"]])
+        with self.assertRaises(ValueError):
+            search_client.parse_cli_pairs(["1:1", "L:3:4"])
+
+        # Empty report URLs render dash rather than base_url + "/"
+        html_empty = search_client.build_overview_html(
+            "http://127.0.0.1:8080",
+            [["1", "1"]],
+            False,
+            {"released_only": True, "matches": [{"dwg_no": "D1", "rev": "A", "title": "T"}]},
+        )
+        self.assertNotIn("http://127.0.0.1:8080/", html_empty)
+        self.assertIn("scope=Released only", html_empty)
 
         sample_png = (
             b"\x89PNG\r\n\x1a\n"
@@ -540,9 +548,18 @@ class TestHarnessSearchApi(unittest.TestCase):
             b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
             b"\x00\x00\x00\x00IEND\xaeB`\x82"
         )
-        # Mark hid_a as released non-template with a photo; keep hid_b as draft without photo; add a released template
+        # Mark hid_a as released non-template with a photo + loop 3:4; keep hid_b as draft; add released template
         self.repo.update_harness_status(self.hid_a, HarnessStatus.RELEASED)
         self.repo.replace_harness_images(self.hid_a, [HarnessImage(self.hid_a, sample_png, "image/png", "first.png")])
+        b_a = self.repo.load_bundle(self.hid_a)
+        assert b_a is not None
+        self.repo.replace_connections(
+            self.hid_a,
+            [
+                *b_a.connections,
+                HarnessConnection(self.hid_a, len(b_a.connections) + 1, "X1", "3", "", "LOOP34", "", "X1", "4"),
+            ],
+        )
 
         hid_tpl = self.repo.upsert_harness(
             Harness(dwg_no="TPL-PROD-0099", title="Released Template", rev="A", cat_l1="Template", status=HarnessStatus.RELEASED)
@@ -555,49 +572,39 @@ class TestHarnessSearchApi(unittest.TestCase):
             [HarnessConnection(hid_tpl, 1, "X1", "1", "1", "SIG1", "W1", "X2", "1")],
         )
 
-        # Payload released_only=True returns ONLY released non-template (hid_a) and includes primary_image_url
-        rel_resp = search_compatible_harnesses_payload(self.repo, {"pairs": [["1", "1"]], "released_only": True})
-        self.assertTrue(rel_resp["released_only"])
-        self.assertEqual([m["dwg_no"] for m in rel_resp["matches"]], ["DWG-2001"])
-        self.assertEqual(rel_resp["matches"][0]["image_count"], 1)
-        self.assertTrue(rel_resp["matches"][0]["primary_image_url"].startswith(f"/reports/photo_{self.hid_a}.img"))
+        # Route search_client HTTP calls directly into real FastAPI apps (admin + viewer) — no hardcoded fake responses
+        admin_app = FastAPI()
+        register_api_and_report_routes(admin_app, lambda: self.db_path, role_provider=lambda: "admin")
+        admin_client = TestClient(admin_app)
 
-        # Server-enforced released_only=True cannot be bypassed by client payload released_only=False
-        viewer_resp = search_compatible_harnesses_payload(
-            self.repo, {"pairs": [["1", "1"]], "released_only": False}, released_only=True
-        )
-        self.assertTrue(viewer_resp["released_only"])
-        self.assertEqual([m["dwg_no"] for m in viewer_resp["matches"]], ["DWG-2001"])
+        viewer_app = FastAPI()
+        register_api_and_report_routes(viewer_app, lambda: self.db_path, role_provider=lambda: "viewer")
+        viewer_client = TestClient(viewer_app)
 
-        # All-scope payload returns released, draft, and template; hid_b has no photo
-        all_resp = search_compatible_harnesses_payload(self.repo, {"pairs": [["1", "1"]], "released_only": False})
-        self.assertFalse(all_resp["released_only"])
-        self.assertEqual({m["dwg_no"] for m in all_resp["matches"]}, {"DWG-2001", "DWG-2002", "TPL-PROD-0099"})
-        match_b = next(m for m in all_resp["matches"] if m["id"] == self.hid_b)
-        self.assertEqual(match_b["image_count"], 0)
-        self.assertEqual(match_b["primary_image_url"], "")
-
-        # search_client.main defaults to released_only=True and emits the first picture in HTML; --all sets released_only=False
         sent_payloads: list[dict] = []
 
-        def _fake_post(_url, *, json=None, timeout=None):
-            sent_payloads.append(dict(json or {}))
-            res_data = search_compatible_harnesses_payload(self.repo, json or {})
-            resp_obj = mock.MagicMock()
-            resp_obj.json.return_value = res_data
-            resp_obj.raise_for_status.return_value = None
-            return resp_obj
+        def _make_bridge(client: TestClient):
+            def _post(_url, *, json=None, timeout=None):
+                sent_payloads.append(dict(json or {}))
+                return client.post("/api/harnesses/search", json=json or {})
+            return _post
 
         out_default = Path(self.tmp.name) / "default_out.html"
         out_all = Path(self.tmp.name) / "all_out.html"
-        with mock.patch.object(search_client.requests, "post", side_effect=_fake_post):
+        out_loop = Path(self.tmp.name) / "loop_out.html"
+        out_viewer_all = Path(self.tmp.name) / "viewer_all_out.html"
+
+        with mock.patch.object(search_client.requests, "post", side_effect=_make_bridge(admin_client)):
             self.assertEqual(search_client.main(["1:1", "-u", "127.0.0.1:8080", "-o", str(out_default)]), 0)
             self.assertEqual(search_client.main(["1:1", "--all", "-u", "127.0.0.1:8080", "-o", str(out_all)]), 0)
+            self.assertEqual(search_client.main(["1:1", "L:3:4", "-u", "127.0.0.1:8080", "-o", str(out_loop)]), 0)
 
         self.assertTrue(sent_payloads[0]["released_only"])
         self.assertFalse(sent_payloads[1]["released_only"])
+        self.assertEqual(sent_payloads[2]["loops"], [["3", "4"]])
 
         default_html = out_default.read_text(encoding="utf-8")
+        self.assertIn("scope=Released only", default_html)
         self.assertIn("<th>Picture</th>", default_html)
         self.assertIn(f"<img src='http://127.0.0.1:8080/reports/photo_{self.hid_a}.img", default_html)
         self.assertIn("DWG-2001-RA", default_html)
@@ -605,10 +612,28 @@ class TestHarnessSearchApi(unittest.TestCase):
         self.assertNotIn("TPL-PROD-0099", default_html)
 
         all_html = out_all.read_text(encoding="utf-8")
+        self.assertIn("scope=All (incl. drafts/templates)", all_html)
         self.assertIn("DWG-2001-RA", all_html)
         self.assertIn("DWG-2002-RA", all_html)
         self.assertIn("TPL-PROD-0099", all_html)
         self.assertIn("—</td>", all_html)
+
+        loop_html = out_loop.read_text(encoding="utf-8")
+        self.assertIn("DWG-2001-RA", loop_html)
+        self.assertIn("loops=[[&#x27;3&#x27;, &#x27;4&#x27;]]", loop_html)
+
+        # Against a real viewer server, even --all enforces released_only=True AND reports Released only in HTML
+        with mock.patch.object(search_client.requests, "post", side_effect=_make_bridge(viewer_client)):
+            self.assertEqual(search_client.main(["1:1", "--all", "-u", "127.0.0.1:8081", "-o", str(out_viewer_all)]), 0)
+        viewer_html = out_viewer_all.read_text(encoding="utf-8")
+        self.assertIn("scope=Released only", viewer_html)
+        self.assertIn("DWG-2001-RA", viewer_html)
+        self.assertNotIn("DWG-2002-RA", viewer_html)
+        self.assertNotIn("TPL-PROD-0099", viewer_html)
+
+        # Network errors exit cleanly with return code 1 instead of raising uncaught tracebacks
+        with mock.patch.object(search_client.requests, "post", side_effect=requests.ConnectionError("refused")):
+            self.assertEqual(search_client.main(["1:1", "-o", str(out_default)]), 1)
 
 
 if __name__ == "__main__":

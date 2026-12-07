@@ -6,9 +6,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 import inspect
 from pathlib import Path
-from typing import Any
+import time
+from typing import Any, Callable
 
-from studio.harness import DraftHarness, HarnessStage, HarnessType
+from studio.models import DraftHarness, HarnessStage, HarnessType
 
 CAT_L1_OPTIONS = [t.value for t in HarnessType]
 CAT_L2_OPTIONS = [s.value for s in HarnessStage]
@@ -219,3 +220,87 @@ def set_select_options(sel: Any, options: Any, value: Any = _UNSET) -> None:
         sel.value = value
         if hasattr(sel, "update"):
             sel.update()
+
+
+class RowSelectDedup:
+    """Suppress back-to-back duplicate row-click/selection events while letting deliberate re-clicks pass."""
+
+    def __init__(self, window_s: float = 0.15) -> None:
+        self._window_s = float(window_s)
+        self._last: tuple[int, float] | None = None
+
+    def accept(self, row_id: int) -> bool:
+        now = time.monotonic()
+        if self._last is not None and self._last[0] == row_id and (now - self._last[1]) < self._window_s:
+            return False
+        self._last = (row_id, now)
+        return True
+
+    def reset(self) -> None:
+        self._last = None
+
+
+def apply_editor_mode(
+    *,
+    item_id: int | None,
+    can_update: bool,
+    entity_label: str,
+    badge_el: Any,
+    save_btn: Any,
+    copy_btn: Any,
+    del_btn: Any = None,
+) -> int | None:
+    """Update editor header badge/button chrome for Editing vs Add-New/Copy mode."""
+    editing = item_id is not None and can_update
+    badge_el.text = (
+        f"Editing #{item_id}"
+        if editing
+        else (f"Copied from #{item_id} (Add New)" if item_id is not None else f"New {entity_label}")
+    )
+    badge_el.props("color=secondary" if editing else "color=primary")
+    save_btn.text = f"{'Update' if editing else 'Create'} {entity_label}"
+    copy_btn.visible = editing
+    if del_btn is not None:
+        del_btn.visible = editing
+    return int(item_id) if editing else None
+
+
+def sync_table_rows(table: Any, rows: list[dict[str, Any]], selected_id: int | None) -> None:
+    """Update ui.table rows and synchronize single-row selection with selected_id."""
+    table.rows = rows
+    sel = next((r for r in rows if r["id"] == selected_id), None) if selected_id is not None else None
+    table.selected = [sel] if sel else []
+    table.update()
+
+
+def open_confirm_modal(
+    dlg: Any,
+    *,
+    title: str,
+    body: str,
+    confirm_label: str,
+    on_confirm: Callable[[], None],
+    confirm_icon: str = "delete_forever",
+    confirm_color: str = "negative",
+    destructive: bool = True,
+) -> None:
+    """Render and open a standard Cancel / Confirm dialog inside a persistent ui.dialog container."""
+    from nicegui import ui
+
+    dlg.clear()
+    card_cls = "w-[440px] max-w-[95vw] p-4 gap-3" if destructive else "w-[30rem] max-w-full p-4 gap-3"
+    title_cls = "font-bold text-base text-red-700" if destructive else "text-base font-bold text-slate-800"
+    body_cls = "text-sm text-slate-700" if destructive else "text-xs text-slate-600"
+    confirm_props = f"dense size=sm color={confirm_color}" if destructive else f"unelevated color={confirm_color}"
+    with dlg, ui.card().classes(card_cls):
+        ui.label(title).classes(title_cls)
+        ui.label(body).classes(body_cls)
+        with ui.row().classes("w-full justify-end gap-2 mt-1"):
+            ui.button("Cancel", on_click=dlg.close).props("flat dense size=sm color=secondary")
+
+            def _confirm() -> None:
+                dlg.close()
+                on_confirm()
+
+            ui.button(confirm_label, icon=confirm_icon, on_click=_confirm).props(confirm_props)
+    dlg.open()

@@ -14,12 +14,16 @@ from studio.harness import (
     HarnessConnection,
     HarnessEndpoint,
     HarnessRepository,
+    HarnessStatus,
     WireSpec,
     normalize_signal_label,
 )
+from studio.report_service import clear_report_cache, render_harness_reports_html
 from studio.reports import (
+    AWG_AREA_MM2,
     DEFAULT_LOOP_MAX_RESISTANCE_OHM,
     DEFAULT_MIN_INSULATION_MOHM,
+    _build_signal_group_reference,
     _parse_gauge_area_mm2,
     build_collapsed_isolation_rows,
     build_continuity_test_rows,
@@ -78,6 +82,12 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
         self.assertAlmostEqual(_parse_gauge_area_mm2("0.25 mm2") or 0.0, 0.25, places=6)
         r_max = compute_max_resistance_ohm(1.0, "0.25 mm2", base_max_ohm=0.1)
         self.assertGreater(r_max, 0.1)
+        for awg in ("AWG 10", "AWG 12", "AWG 14", "AWG 30"):
+            self.assertIn(awg, AWG_AREA_MM2)
+        r_14 = compute_max_resistance_ohm(10.0, "14 AWG")
+        r_30 = compute_max_resistance_ohm(10.0, "30 AWG")
+        self.assertGreater(r_30, 1.0)
+        self.assertLess(r_14, r_30)
 
     def test_collapsed_net_isolation_rows_deduplicate_daisy_chains(self) -> None:
         c1 = ConnectorSpec(id=1, name="KK254", conn_type="Molex KK 254", subtype="female", pin_count=2, rated_current_a=3.0)
@@ -364,12 +374,24 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
         self.assertIn("<th>Pin</th>", rendered)
         self.assertIn("<td>CAN_H</td>", rendered)
         self.assertIn("<pre><code>pin1 -&gt; pin7\n</code></pre>", rendered)
-        # XSS safety: raw script tag must stay escaped, and unsafe/obfuscated link schemes must not become <a>
+        # XSS safety: raw script tag must stay escaped, unsafe/protocol-relative links & remote/script imgs stripped
         self.assertNotIn("<script>", rendered)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", rendered)
         self.assertNotIn("<a ", render_markdown_html("[bad](javascript:alert(1))"))
         self.assertNotIn("<a ", render_markdown_html("[bad](&#106;avascript:alert(1))"))
         self.assertNotIn("<a ", render_markdown_html("[bad](data:text/html,<script>alert(1)</script>)"))
+        self.assertNotIn('href="//evil.com', render_markdown_html("[phish](//evil.com/login)"))
+        img_out = render_markdown_html(
+            "![xss](javascript:alert(1))\n\n"
+            "![tracker](https://evil.com/px.png)\n\n"
+            "![local](/reports/photo_1.img)"
+        )
+        self.assertNotIn("javascript:", img_out)
+        self.assertNotIn("evil.com/px.png", img_out)
+        self.assertIn("xss", img_out)
+        self.assertIn("tracker", img_out)
+        self.assertIn('<img ', img_out)
+        self.assertIn('src="/reports/photo_1.img"', img_out)
 
         conns_map = {1: ConnectorSpec(id=1, part_number="CONN-2P", name="2-Pin", conn_type="Header", subtype="female", pin_count=2, pins=["1", "2"])}
         wires_map = {1: WireSpec(id=1, part_number="WIRE-2C", name="2-Core", gauge="0.25 mm2", wire_type="Multi-core", colors=["RD", "BK"])}
@@ -548,6 +570,10 @@ const res = {
   k_infix: parseDmmResistance('4k7', 1),
   bare_k: parseDmmResistance('47.1', 1000),
   ohm_word: parseDmmResistance('120 ohm', 1000),
+  dot08: parseDmmResistance('.08', 1),
+  ol: parseDmmResistance('OL', 1) === Infinity,
+  olDot: parseDmmResistance('O.L.', 1) === Infinity,
+  openWord: parseDmmResistance('OPEN', 1) === Infinity,
 };
 function makeRow(dataset) {
   const classes = new Set(dataset.defaultVerdict === 'FAIL' ? ['row-fail'] : []);
@@ -563,8 +589,14 @@ function makeRow(dataset) {
   return { tr, sel, classes };
 }
 const r1 = makeRow({ minR: '0', maxR: '0.1', defaultMult: '1', defaultVerdict: 'PENDING' });
+evalRow({ value: '.08', closest: () => r1.tr });
+const afterDotPass = { v: r1.sel.value, fail: r1.classes.has('row-fail') };
+evalRow({ value: 'OL', closest: () => r1.tr });
+const afterOlFail = { v: r1.sel.value, fail: r1.classes.has('row-fail') };
 evalRow({ value: '50m', closest: () => r1.tr });
 const afterPass = { v: r1.sel.value, fail: r1.classes.has('row-fail') };
+evalRow({ value: 'garbage', closest: () => r1.tr });
+const afterGarbageReset = { v: r1.sel.value, fail: r1.classes.has('row-fail') };
 evalRow({ value: '0.5', closest: () => r1.tr });
 const afterFail = { v: r1.sel.value, fail: r1.classes.has('row-fail') };
 evalRow({ value: '', closest: () => r1.tr });
@@ -573,10 +605,12 @@ const afterClear = { v: r1.sel.value, fail: r1.classes.has('row-fail') };
 const i1 = makeRow({ minIso: '50', defaultVerdict: 'PENDING' });
 evalIsoRow({ value: '20', closest: () => i1.tr });
 const isoFail = { v: i1.sel.value, fail: i1.classes.has('row-fail') };
+evalIsoRow({ value: 'bad_txt', closest: () => i1.tr });
+const isoBadReset = { v: i1.sel.value, fail: i1.classes.has('row-fail') };
 evalIsoRow({ value: '', closest: () => i1.tr });
 const isoClear = { v: i1.sel.value, fail: i1.classes.has('row-fail') };
 
-console.log(JSON.stringify({ res, afterPass, afterFail, afterClear, isoFail, isoClear }));
+console.log(JSON.stringify({ res, afterDotPass, afterOlFail, afterPass, afterGarbageReset, afterFail, afterClear, isoFail, isoBadReset, isoClear }));
 """
             )
             proc = subprocess.run([node_bin, "-e", js_probe], check=True, capture_output=True, text=True)
@@ -590,11 +624,71 @@ console.log(JSON.stringify({ res, afterPass, afterFail, afterClear, isoFail, iso
             self.assertAlmostEqual(data["res"]["k_infix"], 4700.0, places=3)
             self.assertAlmostEqual(data["res"]["bare_k"], 47_100.0, places=3)
             self.assertAlmostEqual(data["res"]["ohm_word"], 120.0, places=3)
+            self.assertAlmostEqual(data["res"]["dot08"], 0.08, places=6)
+            self.assertTrue(data["res"]["ol"])
+            self.assertTrue(data["res"]["olDot"])
+            self.assertTrue(data["res"]["openWord"])
+            self.assertEqual(data["afterDotPass"], {"v": "PASS", "fail": False})
+            self.assertEqual(data["afterOlFail"], {"v": "FAIL", "fail": True})
             self.assertEqual(data["afterPass"], {"v": "PASS", "fail": False})
+            self.assertEqual(data["afterGarbageReset"], {"v": "PENDING", "fail": False})
             self.assertEqual(data["afterFail"], {"v": "FAIL", "fail": True})
             self.assertEqual(data["afterClear"], {"v": "PENDING", "fail": False})
             self.assertEqual(data["isoFail"], {"v": "FAIL", "fail": True})
+            self.assertEqual(data["isoBadReset"], {"v": "PENDING", "fail": False})
             self.assertEqual(data["isoClear"], {"v": "PENDING", "fail": False})
+
+    def test_signal_group_reference_series_min_rating_and_loop_formatting(self) -> None:
+        c_lo = ConnectorSpec(id=1, part_number="C-3A", name="3A Conn", conn_type="Molex", subtype="female", pin_count=2, pins=["1", "2"], rated_current_a=3.0)
+        c_hi = ConnectorSpec(id=2, part_number="C-32A", name="32A Banana", conn_type="Banana", subtype="male", pin_count=2, pins=["1", "2"], rated_current_a=32.0)
+        w1 = WireSpec(id=1, part_number="W-1A", name="1A Wire", gauge="0.25 mm2", wire_type="Multi-core", colors=["BN", "BU", "BK"], rated_current_a=1.0)
+        bundle = HarnessBundle(
+            harness=Harness(id=1, dwg_no="STD-PROD-1002", title="Min Rating & Loop Ref", rev="A"),
+            endpoints=[
+                HarnessEndpoint(id=1, harness_id=1, designator="X1", connector_id=1, role=EndpointRole.SOURCE),
+                HarnessEndpoint(id=2, harness_id=1, designator="X2", connector_id=2, role=EndpointRole.ENDPOINT),
+            ],
+            cables=[HarnessCable(id=1, harness_id=1, cable_key="W1", wire_id=1, length_m=0.5)],
+            connections=[
+                HarnessConnection(id=1, harness_id=1, seq=1, signal_name="SIG_A/SPARE", from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="2", to_endpoint="X2", to_pin="1"),
+                HarnessConnection(id=2, harness_id=1, seq=2, signal_name="CAN_H / CAN_L", from_endpoint="X1", from_pin="1", cable_key="", cable_core="", to_endpoint="X1", to_pin="2"),
+            ],
+        )
+        atr_html = render_continuity_html_form(bundle, {1: c_lo, 2: c_hi}, {1: w1}, include_script=False)
+        self.assertIn("Multi-Role / Signal Group Reference", atr_html)
+        self.assertIn(">1 A<", atr_html)
+        self.assertNotIn(">32 A<", atr_html)
+
+        sig_rows = _build_signal_group_reference(bundle, {1: c_lo, 2: c_hi}, {1: w1})
+        loop_row = next(r for r in sig_rows if "CAN_H" in r["primary_label"])
+        self.assertNotIn(" -> : -> ", loop_row["net"])
+        self.assertIn("LOOP", loop_row["net"])
+
+    def test_report_cache_invalidates_on_catalog_edits(self) -> None:
+        clear_report_cache()
+        c1 = ConnectorSpec(id=1, part_number="PN-OLD", name="Old Name", conn_type="D-Sub", subtype="male", pin_count=2, pins=["1", "2"])
+        w1 = WireSpec(id=1, part_number="W-OLD", name="Old Wire", gauge="0.25 mm2", wire_type="Multi-core", colors=["BN", "BU"])
+        bundle = HarnessBundle(
+            harness=Harness(id=1, dwg_no="STD-PROD-1000", title="Cache Test", rev="A", status=HarnessStatus.RELEASED),
+            endpoints=[
+                HarnessEndpoint(id=1, harness_id=1, designator="X1", connector_id=1, role=EndpointRole.SOURCE),
+                HarnessEndpoint(id=2, harness_id=1, designator="X2", connector_id=1, role=EndpointRole.ENDPOINT),
+            ],
+            cables=[HarnessCable(id=1, harness_id=1, cable_key="W1", wire_id=1, length_m=0.5)],
+            connections=[
+                HarnessConnection(id=1, harness_id=1, seq=1, signal_name="SIG", from_endpoint="X1", from_pin="1", cable_key="W1", cable_core="2", to_endpoint="X2", to_pin="1"),
+            ],
+        )
+        _atr1, mfg1 = render_harness_reports_html(bundle, {1: c1}, {1: w1})
+        self.assertIn("PN-OLD", mfg1)
+        self.assertIn("W-OLD", mfg1)
+
+        c1_new = ConnectorSpec(id=1, part_number="PN-NEW", name="New Name", conn_type="D-Sub", subtype="male", pin_count=2, pins=["1", "2"])
+        w1_new = WireSpec(id=1, part_number="W-NEW", name="New Wire", gauge="0.50 mm2", wire_type="Multi-core", colors=["BN", "BU"])
+        _atr2, mfg2 = render_harness_reports_html(bundle, {1: c1_new}, {1: w1_new})
+        self.assertIn("PN-NEW", mfg2)
+        self.assertIn("W-NEW", mfg2)
+        self.assertNotIn("PN-OLD", mfg2)
 
 
 if __name__ == "__main__":

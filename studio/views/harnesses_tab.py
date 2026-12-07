@@ -20,6 +20,7 @@ from studio.harness import (
     primary_image_url_for_harness,
     report_urls_for_harness,
     resolve_external_link,
+    validate_uploaded_image,
 )
 from studio.search import (
     build_pin_pair_graph_svg,
@@ -37,6 +38,7 @@ from studio.state import (
     extract_upload_payload,
     normalize_cat_l1,
     normalize_cat_l2,
+    open_confirm_modal,
     selected_table_row_id,
     set_select_options,
 )
@@ -495,6 +497,10 @@ class HarnessesTab:
         hid = extract_selected_id(e, self.table)
         if hid is not None and self._on_select_harness is not None:
             self._on_select_harness(hid)
+            active_row = next((r for r in self.table.rows if r["id"] == hid), None)
+            if active_row is not None and self.table.selected != [active_row]:
+                self.table.selected = [active_row]
+                self.table.update()
 
     def selected_or_active_harness_id(self) -> int | None:
         return selected_table_row_id(self.table, self.state.harness_id)
@@ -802,10 +808,14 @@ class HarnessesTab:
                 if size_err:
                     ui.notify(size_err, type="warning")
                     return
+                safe_mime, mime_err = validate_uploaded_image(raw_bytes, mtype)
+                if mime_err or not safe_mime:
+                    ui.notify(mime_err or "Unsupported image format.", type="warning")
+                    return
                 staged_imgs.append(
                     {
                         "blob": raw_bytes,
-                        "mime": mtype or "image/png",
+                        "mime": safe_mime,
                         "path": fname or f"drawing_{hid}_{len(staged_imgs) + 1}.png",
                         "caption": "",
                         "is_existing": False,
@@ -832,21 +842,25 @@ class HarnessesTab:
                 )
 
             def _on_modal_save() -> None:
-                if can_modify_existing:
-                    to_save = [
-                        _item_to_image(item, idx)
-                        for idx, item in enumerate(staged_imgs, start=1)
-                        if item.get("blob")
-                    ]
-                    saved_imgs = self.repo.replace_harness_images(hid, to_save)
-                else:
-                    # Editor add-only: atomically append new uploads after current DB images
-                    new_uploads = [
-                        _item_to_image(item)
-                        for item in staged_imgs
-                        if not item.get("is_existing") and item.get("blob")
-                    ]
-                    saved_imgs = self.repo.append_harness_images(hid, new_uploads)
+                try:
+                    if can_modify_existing:
+                        to_save = [
+                            _item_to_image(item, idx)
+                            for idx, item in enumerate(staged_imgs, start=1)
+                            if item.get("blob")
+                        ]
+                        saved_imgs = self.repo.replace_harness_images(hid, to_save)
+                    else:
+                        # Editor add-only: atomically append new uploads after current DB images
+                        new_uploads = [
+                            _item_to_image(item)
+                            for item in staged_imgs
+                            if not item.get("is_existing") and item.get("blob")
+                        ]
+                        saved_imgs = self.repo.append_harness_images(hid, new_uploads)
+                except ValueError as exc:
+                    ui.notify(str(exc), type="negative")
+                    return
                 logger.info("harness.images.updated id=%s dwg=%s count=%d", hid, format_drawing_rev_label(h.dwg_no, h.rev), len(saved_imgs))
                 clear_report_cache()
                 att_dlg.close()
@@ -966,12 +980,12 @@ class HarnessesTab:
             self.state.draft_harness is not None
             and self.state.draft_harness.source_harness_id == hid
         )
-        if self.state.harness_id == hid or draft_matches:
+        if self.state.harness_id == hid:
             remaining = self.repo.list_harnesses()
-            if self.state.harness_id == hid:
-                self.state.harness_id = remaining[0].id if remaining else None
+            self.state.harness_id = remaining[0].id if remaining else None
+        if draft_matches:
             self.state.draft_harness = None
-        self._on_after_mutation(True)
+        self._on_after_mutation(draft_matches)
         msg = f"Deleted drawing {label}"
         self._set_status(msg)
         ui.notify(msg, type="warning")
@@ -988,18 +1002,10 @@ class HarnessesTab:
         hid, b = resolved
         h = b.harness
         kind_lbl = "Template" if normalize_cat_l1(h.cat_l1).lower() == "template" else "Drawing"
-        del_dlg = self._del_dlg
-        del_dlg.clear()
-        with del_dlg, ui.card().classes("w-[460px] max-w-[95vw] p-4 gap-3"):
-            ui.label(f"Delete {kind_lbl}?").classes("font-bold text-sm text-red-700")
-            ui.label(
-                f"Permanently delete {format_drawing_rev_label(h.dwg_no, h.rev)} — '{h.title}'? This cannot be undone."
-            ).classes("text-xs text-slate-700")
-            with ui.row().classes("w-full justify-end gap-2 pt-1"):
-                ui.button("Cancel", on_click=del_dlg.close).props("flat dense color=secondary")
-                ui.button(
-                    f"Delete {kind_lbl}",
-                    icon="delete_forever",
-                    on_click=lambda: (del_dlg.close(), self.delete_harness_by_id(hid)),
-                ).props("unelevated size=sm color=negative")
-        del_dlg.open()
+        open_confirm_modal(
+            self._del_dlg,
+            title=f"Delete {kind_lbl}?",
+            body=f"Permanently delete {format_drawing_rev_label(h.dwg_no, h.rev)} — '{h.title}'? This cannot be undone.",
+            confirm_label=f"Delete {kind_lbl}",
+            on_confirm=lambda: self.delete_harness_by_id(hid),
+        )
