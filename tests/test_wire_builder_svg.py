@@ -7,7 +7,7 @@ import sqlite3
 import tempfile
 import unittest
 
-from studio.catalog import ensure_catalog_tables, upsert_connector, upsert_wire
+from studio.catalog import ensure_catalog_tables, load_catalog_maps, upsert_connector, upsert_wire
 from studio.diagram import render_harness_diagram_svg as generate_harness_diagram_svg
 from studio.reports import render_continuity_html_form
 from studio.harness import EndpointRole, Harness, HarnessCable, HarnessConnection, HarnessEndpoint, HarnessRepository
@@ -63,7 +63,6 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
     def test_topological_svg_handles_templates_loops_and_cycles_valid_xml(self) -> None:
         import xml.etree.ElementTree as ET
         from bootstrap import bootstrap_all
-        from studio.catalog import load_catalog_maps
         from studio.diagram import render_harness_diagram_svg
         from studio.harness import HarnessConnection
 
@@ -138,7 +137,6 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
         import re
         import xml.etree.ElementTree as ET
         from bootstrap import bootstrap_all
-        from studio.catalog import load_catalog_maps
         from studio.diagram import render_harness_diagram_svg
         from studio.reports import render_manufacturing_overview_html
 
@@ -175,7 +173,6 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
         import re
         import xml.etree.ElementTree as ET
         from bootstrap import bootstrap_all
-        from studio.catalog import load_catalog_maps
         from studio.diagram import render_harness_diagram_svg
         from studio.harness import HarnessConnection
 
@@ -265,7 +262,6 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
 
     def test_hide_unconnected_pins_omits_nc_pins_preserves_loops_stubs_and_persists(self) -> None:
         import xml.etree.ElementTree as ET
-        from studio.catalog import load_catalog_maps
         from studio.diagram import render_harness_diagram_svg
         from studio.report_service import clear_report_cache, render_harness_reports_html
 
@@ -381,6 +377,178 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
         svg = generate_harness_diagram_svg(bundle, {1: c1}, {1: w1})
         self.assertIn(">BU</text>", svg)
         self.assertIn("Nets: 1 · Loops: 1", svg)
+
+    def test_per_drawing_diagram_renderer_disabled_pluggable_and_legacy_migration(self) -> None:
+        import io
+        import zipfile
+        from studio.diagram import (
+            list_diagram_renderers,
+            register_diagram_renderer,
+            render_harness_diagram_svg,
+            unregister_diagram_renderer,
+        )
+        from studio.harness import DEFAULT_DIAGRAM_RENDERER, DISABLED_DIAGRAM_RENDERER
+        from studio.report_service import (
+            build_harness_artifact_zip_bytes,
+            clear_report_cache,
+            render_harness_reports_html,
+        )
+
+        self.assertEqual(
+            list_diagram_renderers(),
+            {DEFAULT_DIAGRAM_RENDERER: "Built-in SVG (Default)", DISABLED_DIAGRAM_RENDERER: "Disabled (None)"},
+        )
+        with self.assertRaises(ValueError):
+            register_diagram_renderer("", "Invalid", lambda *_: "")
+        with self.assertRaises(ValueError):
+            register_diagram_renderer("disabled", "Alias", lambda *_: "")
+        with self.assertRaises(ValueError):
+            register_diagram_renderer(DISABLED_DIAGRAM_RENDERER, "Override None", lambda *_: "<svg/>")
+        with self.assertRaises(TypeError):
+            register_diagram_renderer("not_callable", "Bad", None)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            unregister_diagram_renderer("")
+        with self.assertRaises(ValueError):
+            unregister_diagram_renderer(DEFAULT_DIAGRAM_RENDERER)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Legacy SQLite DB missing diagram_renderer column auto-migrates cleanly on open
+            legacy_db = Path(tmp) / "legacy.db"
+            ensure_catalog_tables(legacy_db)
+            with sqlite3.connect(str(legacy_db)) as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE harnesses (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        dwg_no TEXT NOT NULL UNIQUE,
+                        title TEXT NOT NULL,
+                        rev TEXT NOT NULL DEFAULT 'A',
+                        status TEXT NOT NULL DEFAULT 'draft',
+                        legacy_pn TEXT NOT NULL DEFAULT '',
+                        external_link TEXT NOT NULL DEFAULT '',
+                        cat_l1 TEXT NOT NULL DEFAULT 'Standard',
+                        cat_l2 TEXT NOT NULL DEFAULT 'Production',
+                        length_m REAL NOT NULL DEFAULT 0.50,
+                        tol_m REAL NOT NULL DEFAULT 0.05,
+                        notes TEXT NOT NULL DEFAULT '',
+                        hide_unconnected_pins INTEGER NOT NULL DEFAULT 0,
+                        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                    )
+                    """
+                )
+                conn.execute("INSERT INTO harnesses (dwg_no, title) VALUES ('STD-PROD-1000', 'Legacy Harness')")
+                conn.commit()
+
+            legacy_repo = HarnessRepository(legacy_db)
+            legacy_loaded = legacy_repo.list_harnesses()
+            self.assertEqual(len(legacy_loaded), 1)
+            self.assertEqual(legacy_loaded[0].diagram_renderer, DEFAULT_DIAGRAM_RENDERER)
+
+            # 2. Builtin vs Disabled ('none') rendering across SVG, ATR, Overview, cache, and ZIP
+            db = Path(tmp) / "renderers.db"
+            ensure_catalog_tables(db)
+            with sqlite3.connect(str(db)) as conn:
+                cid = upsert_connector(conn, "C-2P", "2P Header", "Molex", "male", ["1", "2"])
+                wid = upsert_wire(conn, "W-2C", "2C Cable", "0.25 mm2", "Multi-core", ["RD", "BK"])
+                conn.commit()
+            repo = HarnessRepository(db)
+            hid, _, _ = repo.create_bundle(
+                Harness(dwg_no="STD-PROD-1000", title="Renderer Test", rev="A"),
+                endpoints=[
+                    HarnessEndpoint(0, "X1", cid, EndpointRole.SOURCE, 1),
+                    HarnessEndpoint(0, "X2", cid, EndpointRole.ENDPOINT, 2),
+                ],
+                cables=[HarnessCable(0, "W1", wid, 0.5, 1)],
+                connections=[HarnessConnection(0, 1, "X1", "1", "1", "SIG1", "W1", "X2", "1")],
+            )
+            conns_map, wires_map = load_catalog_maps(db)
+            bundle = repo.load_bundle(hid)
+            assert bundle is not None
+
+            clear_report_cache()
+            self.assertIn("<svg", render_harness_diagram_svg(bundle, conns_map, wires_map))
+            atr_on, mfg_on = render_harness_reports_html(bundle, conns_map, wires_map)
+            self.assertIn("Harness Wiring Drawing", atr_on)
+            self.assertIn("Harness Wiring Drawing", mfg_on)
+            self.assertIn("Download SVG", mfg_on)
+            _, zip_on = build_harness_artifact_zip_bytes(bundle, conns_map, wires_map)
+            with zipfile.ZipFile(io.BytesIO(zip_on), "r") as zf:
+                self.assertTrue(any(n.endswith("_diagram.svg") for n in zf.namelist()))
+
+            # Switch drawing to Disabled ('none'), persist, and verify clean omission + cache invalidation
+            bundle.harness.diagram_renderer = DISABLED_DIAGRAM_RENDERER
+            repo.upsert_harness(bundle.harness)
+            reloaded = repo.load_bundle(hid)
+            assert reloaded is not None
+            self.assertEqual(reloaded.harness.diagram_renderer, DISABLED_DIAGRAM_RENDERER)
+            self.assertEqual(render_harness_diagram_svg(reloaded, conns_map, wires_map), "")
+            atr_off, mfg_off = render_harness_reports_html(reloaded, conns_map, wires_map)
+            self.assertNotIn("Harness Wiring Drawing", atr_off)
+            self.assertNotIn("Harness Wiring Drawing", mfg_off)
+            self.assertNotIn("Download SVG", mfg_off)
+            _, zip_off = build_harness_artifact_zip_bytes(reloaded, conns_map, wires_map)
+            with zipfile.ZipFile(io.BytesIO(zip_off), "r") as zf:
+                names_off = zf.namelist()
+                self.assertFalse(any(n.endswith("_diagram.svg") for n in names_off))
+                self.assertTrue(any(n.endswith("_manufacturing_overview.html") for n in names_off))
+                self.assertTrue(any(n.endswith("_atr.html") for n in names_off))
+
+            # 3. Pluggable custom renderer works end-to-end; monotonic version defeats id() ABA reuse
+            register_diagram_renderer(
+                "custom_test",
+                "Custom Test SVG",
+                lambda b, _c, _w: f'<svg data-custom="1"><text>{b.harness.dwg_no}</text></svg>',
+            )
+            try:
+                self.assertIn("custom_test", list_diagram_renderers())
+                reloaded.harness.diagram_renderer = "custom_test"
+                repo.upsert_harness(reloaded.harness)
+                custom_b = repo.load_bundle(hid)
+                assert custom_b is not None
+                self.assertEqual(custom_b.harness.diagram_renderer, "custom_test")
+                atr_c, mfg_c = render_harness_reports_html(custom_b, conns_map, wires_map)
+                self.assertIn('data-custom="1"', atr_c)
+                self.assertIn('data-custom="1"', mfg_c)
+
+                # Unregister + re-register under the same key (CPython may reuse the freed lambda address)
+                self.assertTrue(unregister_diagram_renderer("custom_test"))
+                register_diagram_renderer(
+                    "custom_test",
+                    "Custom Test SVG v2",
+                    lambda b, _c, _w: f'<svg data-custom="2"><text>{b.harness.dwg_no}</text></svg>',
+                )
+                atr_c2, mfg_c2 = render_harness_reports_html(custom_b, conns_map, wires_map)
+                self.assertIn('data-custom="2"', atr_c2)
+                self.assertIn('data-custom="2"', mfg_c2)
+                self.assertNotIn('data-custom="1"', mfg_c2)
+
+                # Non-SVG HTML renderer embeds cleanly in reports without a dead Download SVG button or corrupt .svg
+                register_diagram_renderer(
+                    "custom_test",
+                    "Custom Image HTML",
+                    lambda b, _c, _w: '<img data-custom="img" src="data:image/png;base64,AA==" alt="diagram"/>',
+                )
+                _atr_img, mfg_img = render_harness_reports_html(custom_b, conns_map, wires_map)
+                self.assertIn('data-custom="img"', mfg_img)
+                self.assertNotIn("Download SVG", mfg_img)
+                _, zip_img = build_harness_artifact_zip_bytes(custom_b, conns_map, wires_map)
+                with zipfile.ZipFile(io.BytesIO(zip_img), "r") as zf:
+                    self.assertFalse(any(n.endswith("_diagram.svg") for n in zf.namelist()))
+
+                # Custom renderer returning None coerces cleanly to empty string
+                register_diagram_renderer("custom_test", "None Return", lambda *_: None)  # type: ignore[arg-type,return-value]
+                self.assertEqual(render_harness_diagram_svg(custom_b, conns_map, wires_map), "")
+            finally:
+                self.assertTrue(unregister_diagram_renderer("custom_test"))
+
+            # After unregistering, report cache falls back to built-in SVG automatically (no stale custom output)
+            _atr_fb, mfg_fb = render_harness_reports_html(custom_b, conns_map, wires_map)
+            self.assertNotIn('data-custom="2"', mfg_fb)
+            self.assertIn("<svg", mfg_fb)
+
+            # Unregistered key falls back cleanly to built-in SVG
+            reloaded.harness.diagram_renderer = "removed_plugin"
+            self.assertIn("<svg", render_harness_diagram_svg(reloaded, conns_map, wires_map))
 
 
 if __name__ == "__main__":

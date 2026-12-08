@@ -6,6 +6,7 @@ from dataclasses import replace
 from typing import Any, Sequence
 
 from studio.harness import (
+    DEFAULT_DIAGRAM_RENDERER,
     SHIELD_CORE_LABEL,
     DraftHarness,
     Harness,
@@ -18,6 +19,7 @@ from studio.harness import (
     HarnessType,
     default_length_tolerance_m,
     normalize_alpha_revision,
+    normalize_diagram_renderer,
     normalize_signal_label,
 )
 
@@ -71,6 +73,7 @@ def make_empty_draft(
     external_link: str = "",
     notes: str = "",
     hide_unconnected_pins: bool = False,
+    diagram_renderer: str = DEFAULT_DIAGRAM_RENDERER,
     tol_m: float | None = None,
 ) -> DraftHarness:
     eff_len = round(float(length_m), 4) if (length_m and float(length_m) > 0) else 0.50
@@ -91,6 +94,7 @@ def make_empty_draft(
                 tol_m=eff_tol,
                 notes=notes,
                 hide_unconnected_pins=bool(hide_unconnected_pins),
+                diagram_renderer=normalize_diagram_renderer(diagram_renderer),
             )
         ),
         source_harness_id=None,

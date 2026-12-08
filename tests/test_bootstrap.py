@@ -316,7 +316,7 @@ class TestBootstrapAndSchema(unittest.TestCase):
                 self.assertNotIn(img_col, cols["harnesses"])
             self.assertFalse({"shield_mode", "wirecount", "cable_type"} & cols["harness_cables"])
             self.assertNotIn("is_active", cols["harness_connections"])
-            self.assertTrue({"status", "external_link"}.issubset(cols["harnesses"]))
+            self.assertTrue({"status", "external_link", "diagram_renderer"}.issubset(cols["harnesses"]))
             self.assertIn("has_case", cols["connectors"])
             self.assertIn("has_shield", cols["wires"])
             self.assertFalse({"harness_endpoint_loops", "harness_pin_labels"} & tables)

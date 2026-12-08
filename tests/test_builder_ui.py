@@ -455,6 +455,57 @@ class TestBuilderAndHarnessesUI(unittest.TestCase):
             assert rev_b is not None
             self.assertTrue(rev_b.harness.hide_unconnected_pins)
 
+            # Per-drawing diagram renderer selection (builtin default vs Disabled 'none')
+            conns_map, wires_map = load_catalog_maps(db_file)
+            renderer_sel = ctrl.builder_tab.view.renderer_sel
+            self.assertEqual(renderer_sel.value, "builtin")
+            fire_change(renderer_sel, "none")
+            self.assertEqual(ctrl.state.draft_harness.bundle.harness.diagram_renderer, "none")
+            self.assertTrue(ctrl.state.draft_harness.dirty)
+
+            _url_off, prev_off = store_draft_preview(
+                ctrl.state.draft_harness.bundle, conns_map, wires_map, kind="mfg", banner_text="DRAFT"
+            )
+            self.assertNotIn("Harness Wiring Drawing", prev_off)
+
+            disabled_hid = ctrl.builder_tab.save_builder_as_new_drawing()
+            assert disabled_hid is not None
+            saved_off = repo.load_bundle(int(disabled_hid))
+            assert saved_off is not None
+            self.assertEqual(saved_off.harness.diagram_renderer, "none")
+
+            self.assertTrue(ctrl.builder_tab.load_harness_as_draft(int(disabled_hid)))
+            self.assertEqual(renderer_sel.value, "none")
+            disabled_rev_b = ctrl.builder_tab.commit_new_revision()
+            assert disabled_rev_b is not None
+            reloaded_rev_b = repo.load_bundle(int(disabled_rev_b))
+            assert reloaded_rev_b is not None
+            self.assertEqual(reloaded_rev_b.harness.diagram_renderer, "none")
+
+            fire_change(renderer_sel, "builtin")
+            enabled_rev_c = ctrl.builder_tab.commit_new_revision()
+            assert enabled_rev_c is not None
+            reloaded_rev_c = repo.load_bundle(int(enabled_rev_c))
+            assert reloaded_rev_c is not None
+            self.assertEqual(reloaded_rev_c.harness.diagram_renderer, "builtin")
+
+            # Opening a drawing saved with an unavailable plugin renderer preserves its key instead of clobbering it
+            reloaded_rev_c.harness.diagram_renderer = "wireviz"
+            repo.upsert_harness(reloaded_rev_c.harness)
+            self.assertTrue(ctrl.builder_tab.load_harness_as_draft(int(enabled_rev_c)))
+            self.assertEqual(renderer_sel.value, "wireviz")
+            self.assertIn("wireviz", renderer_sel.options)
+            preserved_rev_d = ctrl.builder_tab.commit_new_revision()
+            assert preserved_rev_d is not None
+            self.assertEqual(repo.load_bundle(int(preserved_rev_d)).harness.diagram_renderer, "wireviz")
+
+            # Refreshing an empty builder state clears stale unavailable plugin options
+            ctrl.state.draft_harness = None
+            ctrl.state.harness_id = None
+            ctrl.builder_tab.refresh_all(reload_form_fields=True)
+            self.assertEqual(renderer_sel.value, "builtin")
+            self.assertNotIn("wireviz", renderer_sel.options)
+
     def test_legacy_pn_field_tab1_searchable_column_order_and_hyphen_only_drawing_numbers(self) -> None:
         with open_studio(bootstrap=True) as (ctrl, db_file, res):
             repo = HarnessRepository(db_file)

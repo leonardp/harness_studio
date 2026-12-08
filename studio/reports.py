@@ -13,6 +13,7 @@ from typing import Any, Sequence
 import markdown2
 
 from studio.harness import (
+    DISABLED_DIAGRAM_RENDERER,
     artifact_bundle_url_for_harness,
     build_electrical_nets,
     build_image_data_uri,
@@ -20,6 +21,7 @@ from studio.harness import (
     format_resistance_ohm,
     format_resistor_summary,
     harness_slug,
+    normalize_diagram_renderer,
     normalize_signal_label,
     pin_signal_lookup,
     ConnectorSpec,
@@ -604,6 +606,15 @@ def _build_findings_section_html(
     )
 
 
+def _build_diagram_section_html(h: Any, diagram_svg: str, empty_msg: str) -> str:
+    """Render the wiring diagram HTML section, omitting it completely when diagram rendering is disabled."""
+    has_svg = bool(diagram_svg and diagram_svg.strip())
+    if not has_svg and normalize_diagram_renderer(getattr(h, "diagram_renderer", "")) == DISABLED_DIAGRAM_RENDERER:
+        return ""
+    inner = diagram_svg if has_svg else f'<span style="color:#64748b;font-size:12px;">{empty_msg}</span>'
+    return f'<h2>Harness Wiring Drawing</h2>\n    <div class="drawing-box">\n      {inner}\n    </div>'
+
+
 def render_continuity_html_form(
     bundle: HarnessBundle,
     connectors_by_id: dict[int, ConnectorSpec] | None = None,
@@ -823,10 +834,7 @@ def render_continuity_html_form(
 
     {issues_html}
 
-    <h2>Harness Wiring Drawing</h2>
-    <div class="drawing-box">
-      {diagram_svg if (diagram_svg and diagram_svg.strip()) else '<span style="color:#64748b;font-size:12px;">No harness diagram available (check harness definition).</span>'}
-    </div>
+    {_build_diagram_section_html(h, diagram_svg, "No harness diagram available (check harness definition).")}
 
     <h2>Continuity &amp; Resistance Measurements</h2>
     <table>
@@ -1158,10 +1166,7 @@ def render_manufacturing_overview_html(
 
     {(_build_harness_photo_section_html(bundle))}
 
-    <h2>Harness Wiring Drawing</h2>
-    <div class="drawing-box">
-      {diagram_svg if (diagram_svg and diagram_svg.strip()) else '<span style="color:#64748b;font-size:12px;">No harness diagram available.</span>'}
-    </div>
+    {_build_diagram_section_html(h, diagram_svg, "No harness diagram available.")}
 
     <h2>Bill of Materials (BOM)</h2>
     <table>
@@ -1204,7 +1209,7 @@ def render_manufacturing_overview_html(
 
     <div class="actions">
       <button type="button" onclick="window.print()">Print / Save PDF</button>
-      {('<button type="button" class="btn-secondary" onclick="downloadDiagramSvg()">Download SVG</button>' if (diagram_svg and diagram_svg.strip()) else '')}
+      {('<button type="button" class="btn-secondary" onclick="downloadDiagramSvg()">Download SVG</button>' if (diagram_svg and '<svg' in diagram_svg.lower()) else '')}
       {_build_artifact_zip_link_html(h, draft_banner_text)}
     </div>
   </div>

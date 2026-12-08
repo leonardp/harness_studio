@@ -5,8 +5,12 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 import html as html_lib
+import threading
+from typing import Callable
 
 from studio.harness import (
+    DEFAULT_DIAGRAM_RENDERER,
+    DISABLED_DIAGRAM_RENDERER,
     SHIELD_CORE_LABEL,
     ConnectorSpec,
     EndpointRole,
@@ -17,6 +21,7 @@ from studio.harness import (
     WireSpec,
     build_electrical_nets,
     format_resistance_ohm,
+    normalize_diagram_renderer,
     normalize_signal_label,
     pin_signal_lookup,
     pin_sort_key,
@@ -1187,14 +1192,30 @@ def _render_svg_layers(
     return "".join(parts)
 
 
-def render_harness_diagram_svg(
+DiagramRendererFn = Callable[
+    [HarnessBundle, dict[int, ConnectorSpec] | None, dict[int, WireSpec] | None],
+    str,
+]
+
+
+@dataclass(frozen=True, slots=True)
+class DiagramRendererSpec:
+    """Registered diagram renderer entry (key persisted per drawing, label shown in UI)."""
+
+    key: str
+    label: str
+    render: DiagramRendererFn
+    version: int = 0
+
+
+def _render_builtin_diagram_svg(
     bundle: HarnessBundle,
     connectors_by_id: dict[int, ConnectorSpec] | None = None,
     wires_by_id: dict[int, WireSpec] | None = None,
     *,
     hide_unconnected_pins: bool | None = None,
 ) -> str:
-    """Render a multi-column topological SVG wiring diagram, auto-folding wide chains for crisp printing."""
+    """Render the built-in multi-column topological SVG wiring diagram."""
     conns_map = connectors_by_id or {}
     wires_map = wires_by_id or {}
     eff_hide_nc = (
@@ -1216,3 +1237,102 @@ def render_harness_diagram_svg(
     plan = _assign_folded_bands(inp, wires_map)
     geo = _compute_band_geometry(inp, plan, conns_map, wires_map)
     return _render_svg_layers(bundle, inp, plan, geo, conns_map, wires_map)
+
+
+def _render_disabled_diagram(
+    _bundle: HarnessBundle,
+    _connectors_by_id: dict[int, ConnectorSpec] | None = None,
+    _wires_by_id: dict[int, WireSpec] | None = None,
+) -> str:
+    return ""
+
+
+_RENDERER_LOCK = threading.RLock()
+_RENDERER_VERSION = 2
+_DIAGRAM_RENDERERS: dict[str, DiagramRendererSpec] = {
+    DEFAULT_DIAGRAM_RENDERER: DiagramRendererSpec(
+        key=DEFAULT_DIAGRAM_RENDERER,
+        label="Built-in SVG (Default)",
+        render=_render_builtin_diagram_svg,
+        version=1,
+    ),
+    DISABLED_DIAGRAM_RENDERER: DiagramRendererSpec(
+        key=DISABLED_DIAGRAM_RENDERER,
+        label="Disabled (None)",
+        render=_render_disabled_diagram,
+        version=2,
+    ),
+}
+
+
+def register_diagram_renderer(key: str, label: str, render_fn: DiagramRendererFn) -> None:
+    """Register (or replace) a pluggable diagram renderer by key without touching other studio logic."""
+    global _RENDERER_VERSION
+    if not callable(render_fn):
+        raise TypeError("Diagram renderer render_fn must be callable.")
+    raw = str(key or "").strip().lower()
+    if not raw:
+        raise ValueError("Diagram renderer key must be non-empty.")
+    norm_key = normalize_diagram_renderer(raw)
+    if raw != norm_key:
+        raise ValueError(f"Renderer key {key!r} is a reserved alias for {norm_key!r}; register under {norm_key!r} directly.")
+    if norm_key == DISABLED_DIAGRAM_RENDERER:
+        raise ValueError(f"Cannot override built-in disabled diagram renderer '{norm_key}'.")
+    with _RENDERER_LOCK:
+        _RENDERER_VERSION += 1
+        _DIAGRAM_RENDERERS[norm_key] = DiagramRendererSpec(
+            key=norm_key,
+            label=str(label or norm_key).strip() or norm_key,
+            render=render_fn,
+            version=_RENDERER_VERSION,
+        )
+
+
+def unregister_diagram_renderer(key: str) -> bool:
+    """Unregister a custom diagram renderer (built-in 'builtin' and 'none' entries cannot be removed)."""
+    raw = str(key or "").strip().lower()
+    if not raw:
+        raise ValueError("Diagram renderer key must be non-empty.")
+    norm_key = normalize_diagram_renderer(raw)
+    if norm_key in {DEFAULT_DIAGRAM_RENDERER, DISABLED_DIAGRAM_RENDERER}:
+        raise ValueError(f"Cannot unregister built-in diagram renderer '{norm_key}'.")
+    with _RENDERER_LOCK:
+        return _DIAGRAM_RENDERERS.pop(norm_key, None) is not None
+
+
+def list_diagram_renderers() -> dict[str, str]:
+    """Return ordered {renderer_key: display_label} options for UI dropdowns."""
+    with _RENDERER_LOCK:
+        return {spec.key: spec.label for spec in _DIAGRAM_RENDERERS.values()}
+
+
+def resolve_diagram_renderer(renderer: str | None) -> DiagramRendererSpec:
+    """Resolve a persisted renderer key to a registered DiagramRendererSpec (falling back to builtin)."""
+    norm_key = normalize_diagram_renderer(renderer)
+    with _RENDERER_LOCK:
+        return _DIAGRAM_RENDERERS.get(norm_key) or _DIAGRAM_RENDERERS[DEFAULT_DIAGRAM_RENDERER]
+
+
+def render_harness_diagram_svg(
+    bundle: HarnessBundle,
+    connectors_by_id: dict[int, ConnectorSpec] | None = None,
+    wires_by_id: dict[int, WireSpec] | None = None,
+    *,
+    hide_unconnected_pins: bool | None = None,
+    renderer: str | DiagramRendererSpec | None = None,
+) -> str:
+    """Render a harness wiring diagram using the drawing's selected renderer (or an explicit override)."""
+    spec = (
+        renderer
+        if isinstance(renderer, DiagramRendererSpec)
+        else resolve_diagram_renderer(bundle.harness.diagram_renderer if renderer is None else renderer)
+    )
+    if spec.render is _render_builtin_diagram_svg:
+        return _render_builtin_diagram_svg(
+            bundle,
+            connectors_by_id,
+            wires_by_id,
+            hide_unconnected_pins=hide_unconnected_pins,
+        )
+    out = spec.render(bundle, connectors_by_id or {}, wires_by_id or {})
+    return "" if out is None else str(out)

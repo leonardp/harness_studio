@@ -11,7 +11,9 @@ from typing import Any, Callable
 from nicegui import ui
 
 from studio.catalog import load_catalog_maps
+from studio.diagram import list_diagram_renderers
 from studio.harness import (
+    DEFAULT_DIAGRAM_RENDERER,
     DraftHarness,
     EndpointRole,
     Harness,
@@ -27,6 +29,7 @@ from studio.harness import (
     get_external_link_base_url,
     is_template_cat_or_dwg,
     normalize_alpha_revision,
+    normalize_diagram_renderer,
     strip_revision_suffix,
     validate_harness_bundle,
 )
@@ -39,6 +42,7 @@ from studio.state import (
     normalize_cat_l1,
     normalize_cat_l2,
     open_confirm_modal,
+    set_select_options,
 )
 from studio.views.builder_draft import (
     DEFAULT_REV,
@@ -211,6 +215,12 @@ class BuilderTab:
 
         with ui.row().classes("w-full items-center gap-2 flex-wrap"):
             self.dwg_rev_inp = ui.input("Drawing / Rev").classes("w-52 font-mono").props("dense outlined readonly bg-color=grey-2").tooltip("Auto-generated Drawing No & Revision (read-only)")
+            self.renderer_sel = (
+                ui.select(list_diagram_renderers(), label="Renderer", value=DEFAULT_DIAGRAM_RENDERER)
+                .classes("w-48")
+                .props("dense outlined")
+                .tooltip("Diagram renderer saved with this drawing")
+            )
             self.legacy_pn_inp = (
                 ui.input("Legacy Part / Drawing No", placeholder="e.g. OLD-CAB-0042")
                 .classes("flex-1 min-w-72 font-mono")
@@ -225,6 +235,7 @@ class BuilderTab:
             )
 
         self.title_inp.on_value_change(self._on_meta_field_edit)
+        self.renderer_sel.on_value_change(self._on_meta_field_edit)
         self.legacy_pn_inp.on_value_change(self._on_meta_field_edit)
         self.external_link_inp.on_value_change(self._on_meta_field_edit)
         self.len_inp.on_value_change(self._on_overall_len_edit)
@@ -283,6 +294,7 @@ class BuilderTab:
                 external_link=str(self.external_link_inp.value or "").strip(),
                 notes=str(self.notes_editor.value or "").strip(),
                 hide_unconnected_pins=bool(self.hide_nc_pins_sw.value),
+                diagram_renderer=normalize_diagram_renderer(self.renderer_sel.value),
             )
             self.state.draft_harness = draft
         return draft
@@ -314,6 +326,7 @@ class BuilderTab:
         h.tol_m = parsed_tol if (parsed_tol is not None and parsed_tol >= 0) else default_length_tolerance_m(eff_len)
         h.notes = self._notes_text()
         h.hide_unconnected_pins = bool(self.hide_nc_pins_sw.value)
+        h.diagram_renderer = normalize_diagram_renderer(self.renderer_sel.value)
 
     def _update_stage_badge(self, draft: DraftHarness | None) -> None:
         if draft is None:
@@ -689,6 +702,12 @@ class BuilderTab:
             self.validation_box.clear()
             self.set_validation_pill("0 issues", "positive")
             self._update_stage_badge(None)
+            if reload_form_fields:
+                self._loading_form = True
+                try:
+                    set_select_options(self.renderer_sel, list_diagram_renderers(), value=DEFAULT_DIAGRAM_RENDERER)
+                finally:
+                    self._loading_form = False
             self.on_harnesses_changed()
             return
 
@@ -709,6 +728,11 @@ class BuilderTab:
                 self.len_inp.value = bundle.harness.length_m
                 self.tol_inp.value = bundle.harness.tol_m
                 self.hide_nc_pins_sw.value = bool(bundle.harness.hide_unconnected_pins)
+                renderer_opts = list_diagram_renderers()
+                eff_renderer = normalize_diagram_renderer(bundle.harness.diagram_renderer)
+                if eff_renderer not in renderer_opts:
+                    renderer_opts[eff_renderer] = f"{eff_renderer} (unavailable → Built-in)"
+                set_select_options(self.renderer_sel, renderer_opts, value=eff_renderer)
                 self.notes_editor.value = bundle.harness.notes or ""
                 self._apply_preview_visibility(bool(self.notes_preview_toggle.value))
             finally:
@@ -916,6 +940,7 @@ class BuilderTab:
             tol_m=float(dh.tol_m),
             notes=notes,
             hide_unconnected_pins=bool(dh.hide_unconnected_pins),
+            diagram_renderer=normalize_diagram_renderer(dh.diagram_renderer),
         )
         return self.repo.create_bundle(
             new_harness,

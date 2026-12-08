@@ -14,7 +14,11 @@ from typing import Any, Callable
 import zipfile
 
 from studio.catalog import catalog_connection, load_catalog_maps
-from studio.diagram import render_harness_diagram_svg
+from studio.diagram import (
+    DiagramRendererSpec,
+    render_harness_diagram_svg,
+    resolve_diagram_renderer,
+)
 from studio.harness import (
     ALLOWED_IMAGE_MIMES,
     HarnessBundle,
@@ -59,8 +63,15 @@ def _bundle_cache_sig(
     bundle: HarnessBundle,
     conns_by_id: dict[int, Any],
     wires_by_id: dict[int, Any],
+    *,
+    resolved_renderer: DiagramRendererSpec | None = None,
 ) -> tuple[Any, ...]:
     h = bundle.harness
+    eff_renderer = (
+        resolved_renderer
+        if resolved_renderer is not None
+        else resolve_diagram_renderer(h.diagram_renderer)
+    )
     return (
         h.id,
         h.dwg_no,
@@ -75,6 +86,8 @@ def _bundle_cache_sig(
         h.length_m,
         h.tol_m,
         bool(h.hide_unconnected_pins),
+        eff_renderer.key,
+        eff_renderer.version,
         tuple(
             (img.image_path, img.image_mime, img.caption, _blob_digest(img.image_blob))
             for img in bundle.images
@@ -128,10 +141,12 @@ def _validate_and_render_svg(
     bundle: HarnessBundle,
     conns_by_id: dict[int, Any],
     wires_by_id: dict[int, Any],
+    *,
+    renderer: DiagramRendererSpec | None = None,
 ) -> tuple[list[Any], str]:
-    """Validate bundle and render its topological SVG diagram."""
+    """Validate bundle and render its diagram using the drawing's resolved renderer."""
     issues = validate_harness_bundle(bundle, conns_by_id, wires_by_id)
-    svg_str = render_harness_diagram_svg(bundle, conns_by_id, wires_by_id)
+    svg_str = render_harness_diagram_svg(bundle, conns_by_id, wires_by_id, renderer=renderer)
     return issues, svg_str
 
 
@@ -141,14 +156,17 @@ def _render_cached_bundle_artifacts(
     wires_by_id: dict[int, Any],
 ) -> tuple[str, str, str]:
     """Return cached (svg_str, atr_html, mfg_html) for a bundle using a thread-safe bounded LRU cache."""
-    sig = _bundle_cache_sig(bundle, conns_by_id, wires_by_id)
+    resolved_renderer = resolve_diagram_renderer(bundle.harness.diagram_renderer)
+    sig = _bundle_cache_sig(bundle, conns_by_id, wires_by_id, resolved_renderer=resolved_renderer)
     with _CACHE_LOCK:
         cached = _REPORT_HTML_CACHE.get(sig)
         if cached is not None:
             _REPORT_HTML_CACHE.move_to_end(sig)
             return cached
 
-    issues, svg_str = _validate_and_render_svg(bundle, conns_by_id, wires_by_id)
+    issues, svg_str = _validate_and_render_svg(
+        bundle, conns_by_id, wires_by_id, renderer=resolved_renderer
+    )
     atr_html = render_continuity_html_form(
         bundle, conns_by_id, wires_by_id, issues=issues, diagram_svg=svg_str
     )
@@ -282,7 +300,8 @@ def build_harness_artifact_zip_bytes(
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(f"{prefix}_diagram.svg", svg_str.encode("utf-8"))
+        if svg_str and "<svg" in svg_str.lower():
+            zf.writestr(f"{prefix}_diagram.svg", svg_str.encode("utf-8"))
         zf.writestr(f"{prefix}_manufacturing_overview.html", mfg_html.encode("utf-8"))
         zf.writestr(f"{prefix}_atr.html", atr_html.encode("utf-8"))
         zf.writestr(f"{prefix}_bom.csv", bom_csv.encode("utf-8"))

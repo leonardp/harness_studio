@@ -306,6 +306,20 @@ def resolve_external_link(
     return f"{base}/{rel}" if base else rel
 
 
+DEFAULT_DIAGRAM_RENDERER = "builtin"
+DISABLED_DIAGRAM_RENDERER = "none"
+
+
+def normalize_diagram_renderer(val: str | None) -> str:
+    """Normalize a drawing's diagram renderer key (empty/None -> 'builtin'; 'disabled' -> 'none')."""
+    raw = str(val or "").strip().lower()
+    if not raw or raw == DEFAULT_DIAGRAM_RENDERER:
+        return DEFAULT_DIAGRAM_RENDERER
+    if raw in {DISABLED_DIAGRAM_RENDERER, "disabled"}:
+        return DISABLED_DIAGRAM_RENDERER
+    return raw
+
+
 @dataclass(slots=True)
 class Harness:
     dwg_no: str
@@ -320,6 +334,7 @@ class Harness:
     tol_m: float = 0.05
     notes: str = ""
     hide_unconnected_pins: bool = False
+    diagram_renderer: str = DEFAULT_DIAGRAM_RENDERER
     updated_at: str = ""
     image_count: int = 0
     id: int | None = None

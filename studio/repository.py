@@ -12,6 +12,7 @@ from typing import Any, Iterator, Sequence
 
 from studio.images import sanitize_image_mime
 from studio.models import (
+    DEFAULT_DIAGRAM_RENDERER,
     EndpointRole,
     Harness,
     HarnessBundle,
@@ -28,6 +29,7 @@ from studio.models import (
     is_template_cat_or_dwg,
     next_revision_label,
     normalize_alpha_revision,
+    normalize_diagram_renderer,
     normalize_harness_status,
     strip_revision_suffix,
 )
@@ -49,6 +51,7 @@ CREATE TABLE IF NOT EXISTS harnesses (
     tol_m       REAL NOT NULL DEFAULT 0.05,
     notes                 TEXT NOT NULL DEFAULT '',
     hide_unconnected_pins INTEGER NOT NULL DEFAULT 0,
+    diagram_renderer      TEXT NOT NULL DEFAULT 'builtin',
     updated_at            TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -191,6 +194,16 @@ class HarnessRepository:
                     return
         with self.transaction() as conn:
             conn.executescript(SCHEMA_SQL)
+            h_cols = {r["name"] for r in conn.execute("PRAGMA table_info(harnesses)").fetchall()}
+            if "diagram_renderer" not in h_cols:
+                try:
+                    conn.execute(
+                        f"ALTER TABLE harnesses ADD COLUMN diagram_renderer TEXT NOT NULL DEFAULT '{DEFAULT_DIAGRAM_RENDERER}'"
+                    )
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column name" not in str(exc).lower():
+                        raise
+            conn.commit()
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
         post_key = sqlite_schema_cache_key(self.db_path)
         if post_key is not None:
@@ -204,6 +217,7 @@ class HarnessRepository:
 
     @staticmethod
     def _row_to_harness(r: sqlite3.Row, *, image_count: int | None = None) -> Harness:
+        keys = set(r.keys())
         return Harness(
             id=int(r["id"]),
             dwg_no=str(r["dwg_no"]),
@@ -218,6 +232,7 @@ class HarnessRepository:
             tol_m=float(r["tol_m"]),
             notes=str(r["notes"] or ""),
             hide_unconnected_pins=bool(r["hide_unconnected_pins"]),
+            diagram_renderer=normalize_diagram_renderer(r["diagram_renderer"]) if "diagram_renderer" in keys else DEFAULT_DIAGRAM_RENDERER,
             updated_at=str(r["updated_at"] or ""),
             image_count=int(image_count or 0),
         )
@@ -328,13 +343,14 @@ class HarnessRepository:
             legacy_val = str(harness.legacy_pn or "").strip()
             ext_link_val = str(harness.external_link or "").strip()
             hide_nc_int = 1 if harness.hide_unconnected_pins else 0
+            renderer_val = normalize_diagram_renderer(harness.diagram_renderer)
             if harness.id is not None:
                 conn.execute(
                     """
                     UPDATE harnesses
                     SET dwg_no = ?, title = ?, rev = ?, status = ?, legacy_pn = ?, external_link = ?,
                         cat_l1 = ?, cat_l2 = ?, length_m = ?, tol_m = ?, notes = ?,
-                        hide_unconnected_pins = ?, updated_at = datetime('now')
+                        hide_unconnected_pins = ?, diagram_renderer = ?, updated_at = datetime('now')
                     WHERE id = ?
                     """,
                     (
@@ -350,6 +366,7 @@ class HarnessRepository:
                         harness.tol_m,
                         harness.notes,
                         hide_nc_int,
+                        renderer_val,
                         harness.id,
                     ),
                 )
@@ -359,9 +376,9 @@ class HarnessRepository:
                     """
                     INSERT INTO harnesses (
                         dwg_no, title, rev, status, legacy_pn, external_link, cat_l1, cat_l2,
-                        length_m, tol_m, notes, hide_unconnected_pins
+                        length_m, tol_m, notes, hide_unconnected_pins, diagram_renderer
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(dwg_no) DO UPDATE SET
                         title = excluded.title,
                         rev = excluded.rev,
@@ -374,6 +391,7 @@ class HarnessRepository:
                         tol_m = excluded.tol_m,
                         notes = excluded.notes,
                         hide_unconnected_pins = excluded.hide_unconnected_pins,
+                        diagram_renderer = excluded.diagram_renderer,
                         updated_at = datetime('now')
                     """,
                     (
@@ -389,6 +407,7 @@ class HarnessRepository:
                         harness.tol_m,
                         harness.notes,
                         hide_nc_int,
+                        renderer_val,
                     ),
                 )
                 row = conn.execute("SELECT id FROM harnesses WHERE dwg_no = ?", (harness.dwg_no,)).fetchone()
@@ -721,9 +740,9 @@ class HarnessRepository:
                     """
                     INSERT INTO harnesses (
                         dwg_no, title, rev, status, legacy_pn, external_link, cat_l1, cat_l2,
-                        length_m, tol_m, notes, hide_unconnected_pins
+                        length_m, tol_m, notes, hide_unconnected_pins, diagram_renderer
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         dwg_val,
@@ -738,6 +757,7 @@ class HarnessRepository:
                         harness.tol_m,
                         harness.notes,
                         1 if harness.hide_unconnected_pins else 0,
+                        normalize_diagram_renderer(harness.diagram_renderer),
                     ),
                 )
             except sqlite3.IntegrityError as exc:
