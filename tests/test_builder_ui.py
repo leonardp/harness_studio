@@ -640,7 +640,7 @@ class TestBuilderAndHarnessesUI(unittest.TestCase):
             db = Path(tmp) / "ui_reg.db"
             ensure_catalog_tables(db)
             with sqlite3.connect(str(db)) as conn:
-                cid = upsert_connector(conn, "CONN-1", "Conn 1", "D-Sub", "male", ["1", "2", "3"])
+                cid = upsert_connector(conn, "CONN-1", "Conn 1", "D-Sub", "male", 3)
                 wid = upsert_wire(conn, "WIRE-1", "Wire 1", "0.25 mm2", "Multi-core", ["BN", "BU", "BK"])
                 conn.commit()
             repo = HarnessRepository(db)
@@ -662,7 +662,7 @@ class TestBuilderAndHarnessesUI(unittest.TestCase):
                 b_view, c_view = ctrl.builder_tab.view, ctrl.admin_tabs.catalog_view
                 assert b_view.pin_table.view is not None
 
-                # Quick-Add and inline Core selects show canonical 1..N keys with color labels (no duplicate color keys)
+                # Quick-Add and inline Core selects strictly show canonical 1..N keys with color labels (never inject non-canonical tokens)
                 expected_core_opts = {"1": "1 (BN)", "2": "2 (BU)", "3": "3 (BK)"}
                 self.assertEqual(b_view.pin_table.view.qa_cc.options, expected_core_opts)
                 inline_cc_sel = next(
@@ -671,15 +671,16 @@ class TestBuilderAndHarnessesUI(unittest.TestCase):
                 )
                 self.assertEqual(inline_cc_sel.value, "1")
 
-                # Legacy saved color token on a connection row is preserved in its dropdown instead of being clobbered
+                # Non-canonical core values (e.g. 'RD' or 'BK') are never injected as separate list items; select clamps strictly to '1'
                 assert ctrl.state.draft_harness is not None
                 ctrl.state.draft_harness.bundle.connections[0].cable_core = "BK"
                 b_view.refresh_all(reload_form_fields=False)
-                legacy_cc_sel = next(
+                clamped_cc_sel = next(
                     e for e in walk_elems(b_view.pin_table.view.pin_table_container)
-                    if getattr(e, "_kind", None) == "select" and isinstance(e.options, dict) and "BK" in e.options
+                    if getattr(e, "_kind", None) == "select" and e.options == expected_core_opts
                 )
-                self.assertEqual(legacy_cc_sel.value, "BK")
+                self.assertEqual(clamped_cc_sel.value, "1")
+                self.assertNotIn("BK", clamped_cc_sel.options)
                 ctrl.state.draft_harness.bundle.connections[0].cable_core = "1"
                 b_view.refresh_all(reload_form_fields=False)
 
@@ -721,7 +722,7 @@ class TestBuilderAndHarnessesUI(unittest.TestCase):
             db = Path(tmp) / "rev_sync.db"
             ensure_catalog_tables(db)
             with sqlite3.connect(str(db)) as conn:
-                cid = upsert_connector(conn, "C-1", "Conn 1", "D-Sub", "male", ["1", "2"])
+                cid = upsert_connector(conn, "C-1", "Conn 1", "D-Sub", "male", 2)
                 wid = upsert_wire(conn, "W-1", "Wire 1", "0.25 mm2", "Multi-core", ["RD", "BK"])
                 conn.commit()
             repo = HarnessRepository(db)

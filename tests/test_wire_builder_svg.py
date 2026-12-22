@@ -26,7 +26,7 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
 
     def test_generate_harness_diagram_svg_and_html_report(self) -> None:
         with sqlite3.connect(str(self.db_path)) as conn:
-            c1 = upsert_connector(conn, "C-2P", "2-Pin Header", "Header", "male", ["1", "2"])
+            c1 = upsert_connector(conn, "C-2P", "2-Pin Header", "Header", "male", 2)
             w1 = upsert_wire(conn, "W-2C", "2-Core Wire", "0.25 mm2", "Multi-core", ["BN", "BU"])
             conn.commit()
         repo = HarnessRepository(self.db_path)
@@ -269,7 +269,7 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
             db_file = Path(tmp) / "hide_nc.db"
             ensure_catalog_tables(db_file)
             with sqlite3.connect(str(db_file)) as conn:
-                c9 = upsert_connector(conn, "C-DE9", "DE-9", "D-Sub", "male", [str(i) for i in range(1, 10)], has_case=True)
+                c9 = upsert_connector(conn, "C-DE9", "DE-9", "D-Sub", "male", 9, has_case=True)
                 w2 = upsert_wire(conn, "W-2C", "2-Core", "0.25 mm2", "Multi-core", ["RD", "BK"])
                 conn.commit()
 
@@ -358,7 +358,7 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
     def test_numeric_blue_core_bu_label_and_collapsed_net_header_count(self) -> None:
         from studio.harness import ConnectorSpec, HarnessBundle, WireSpec, build_electrical_nets
 
-        c1 = ConnectorSpec(id=1, part_number="C-2P", name="2P Conn", conn_type="Molex", subtype="female", pin_count=2, pins=["1", "2"])
+        c1 = ConnectorSpec(id=1, part_number="C-2P", name="2P Conn", conn_type="Molex", subtype="female", pin_count=2)
         w1 = WireSpec(id=1, part_number="W-3C", name="3C Wire", gauge="0.25 mm2", wire_type="Multi-core", colors=["BN", "BU", "BK"])
         bundle = HarnessBundle(
             harness=Harness(id=1, dwg_no="SC-PROD-2000-RA", title="Blue & Collapsed Nets", rev="A"),
@@ -378,7 +378,7 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
         self.assertIn(">BU</text>", svg)
         self.assertIn("Nets: 1 · Loops: 1", svg)
 
-    def test_per_drawing_diagram_renderer_disabled_pluggable_and_legacy_migration(self) -> None:
+    def test_per_drawing_diagram_renderer_disabled_and_pluggable(self) -> None:
         import io
         import zipfile
         from studio.diagram import (
@@ -412,43 +412,11 @@ class TestSvgWireBuilderAndHarnessWires(unittest.TestCase):
             unregister_diagram_renderer(DEFAULT_DIAGRAM_RENDERER)
 
         with tempfile.TemporaryDirectory() as tmp:
-            # 1. Legacy SQLite DB missing diagram_renderer column auto-migrates cleanly on open
-            legacy_db = Path(tmp) / "legacy.db"
-            ensure_catalog_tables(legacy_db)
-            with sqlite3.connect(str(legacy_db)) as conn:
-                conn.execute(
-                    """
-                    CREATE TABLE harnesses (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        dwg_no TEXT NOT NULL UNIQUE,
-                        title TEXT NOT NULL,
-                        rev TEXT NOT NULL DEFAULT 'A',
-                        status TEXT NOT NULL DEFAULT 'draft',
-                        legacy_pn TEXT NOT NULL DEFAULT '',
-                        external_link TEXT NOT NULL DEFAULT '',
-                        cat_l1 TEXT NOT NULL DEFAULT 'Standard',
-                        cat_l2 TEXT NOT NULL DEFAULT 'Production',
-                        length_m REAL NOT NULL DEFAULT 0.50,
-                        tol_m REAL NOT NULL DEFAULT 0.05,
-                        notes TEXT NOT NULL DEFAULT '',
-                        hide_unconnected_pins INTEGER NOT NULL DEFAULT 0,
-                        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-                    )
-                    """
-                )
-                conn.execute("INSERT INTO harnesses (dwg_no, title) VALUES ('STD-PROD-1000', 'Legacy Harness')")
-                conn.commit()
-
-            legacy_repo = HarnessRepository(legacy_db)
-            legacy_loaded = legacy_repo.list_harnesses()
-            self.assertEqual(len(legacy_loaded), 1)
-            self.assertEqual(legacy_loaded[0].diagram_renderer, DEFAULT_DIAGRAM_RENDERER)
-
-            # 2. Builtin vs Disabled ('none') rendering across SVG, ATR, Overview, cache, and ZIP
+            # 1. Builtin vs Disabled ('none') rendering across SVG, ATR, Overview, cache, and ZIP
             db = Path(tmp) / "renderers.db"
             ensure_catalog_tables(db)
             with sqlite3.connect(str(db)) as conn:
-                cid = upsert_connector(conn, "C-2P", "2P Header", "Molex", "male", ["1", "2"])
+                cid = upsert_connector(conn, "C-2P", "2P Header", "Molex", "male", 2)
                 wid = upsert_wire(conn, "W-2C", "2C Cable", "0.25 mm2", "Multi-core", ["RD", "BK"])
                 conn.commit()
             repo = HarnessRepository(db)

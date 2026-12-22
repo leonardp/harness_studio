@@ -23,7 +23,6 @@ from studio.catalog import (
     load_signal_definitions,
     load_signal_groups,
     load_wire,
-    normalize_pin_labels,
     save_connector,
     save_wire,
     update_signal_definition,
@@ -52,7 +51,7 @@ class TestMainPageAndSignalGroups(unittest.TestCase):
         self.db_path = Path(self.tmp.name) / "test_harness.db"
         ensure_catalog_tables(self.db_path)
         with sqlite3.connect(str(self.db_path)) as conn:
-            cid = upsert_connector(conn, "CONN-TEST-4F", "Test 4-Pin Connector", "Molex KK 254", "female", ["1", "2", "3", "4"], rated_current_a=3.5)
+            cid = upsert_connector(conn, "CONN-TEST-4F", "Test 4-Pin Connector", "Molex KK 254", "female", 4, rated_current_a=3.5)
             wid = upsert_wire(conn, "WIRE-TEST-4C", "Test 4-Core Cable", "0.25 mm2", "Multi-core", ["BN", "WH", "BU", "BK"], rated_current_a=2.5)
             conn.commit()
         repo = HarnessRepository(self.db_path)
@@ -65,12 +64,11 @@ class TestMainPageAndSignalGroups(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def test_pin_normalization_and_current_rating_persistence(self) -> None:
-        self.assertEqual(normalize_pin_labels(["1", "2", "3"], 3), ["1", "2", "3"])
-        self.assertEqual(normalize_pin_labels(["T", "R", "S", "T"], 4), ["T", "R", "S"])
-        self.assertEqual(normalize_pin_labels([], 3), ["1", "2", "3"])
+    def test_pin_count_effective_pins_and_current_rating_persistence(self) -> None:
         conns, wires = load_catalog_maps(self.db_path)
-        self.assertAlmostEqual(next(iter(conns.values())).rated_current_a, 3.5)
+        conn_spec = next(iter(conns.values()))
+        self.assertEqual((conn_spec.pin_count, conn_spec.effective_pins()), (4, ["1", "2", "3", "4"]))
+        self.assertAlmostEqual(conn_spec.rated_current_a, 3.5)
         self.assertAlmostEqual(next(iter(wires.values())).rated_current_a, 2.5)
 
     def test_signal_group_lifecycle_and_report_reference_table(self) -> None:
@@ -289,20 +287,20 @@ class TestMainPageAndSignalGroups(unittest.TestCase):
             ensure_catalog_tables(cat_only_db)
             with sqlite3.connect(str(cat_only_db)) as conn:
                 with self.assertRaises(ValueError):
-                    upsert_connector(conn, "C-X", "Missing", "D-Sub", "male", ["1"], connector_id=999)
+                    upsert_connector(conn, "C-X", "Missing", "D-Sub", "male", 1, connector_id=999)
                 with self.assertRaises(ValueError):
                     upsert_wire(conn, "W-X", "Missing", "0.25 mm2", "Single", ["BK"], wire_id=999)
-            solo_cid = save_connector(cat_only_db, "CAT-C1", "Solo Conn", "Header", "male", ["1", "2"])
+            solo_cid = save_connector(cat_only_db, "CAT-C1", "Solo Conn", "Header", "male", 2)
             solo_wid = save_wire(cat_only_db, "CAT-W1", "Solo Wire", "0.25 mm2", "Hookup", ["RD"])
             delete_connector(cat_only_db, solo_cid)
             delete_wire(cat_only_db, solo_wid)
             self.assertEqual(load_catalog_maps(cat_only_db), ({}, {}))
 
-            # 2. Full DB: lazy blobs, Pin Count edit, custom pins, persisted modal PN, re-click revert, ref-delete guard
+            # 2. Full DB: lazy blobs, Pin Count edit, persisted modal PN, re-click revert, ref-delete guard
             db = Path(tmp) / "cat_v2.db"
             ensure_catalog_tables(db)
-            cid_std = save_connector(db, "PN-4P", "Standard 4P", "Molex", "female", ["1", "2", "3", "4"], image_blob=tiny_png, image_mime="image/png")
-            cid_custom = save_connector(db, "PN-TRS", "TRS Jack", "Audio", "male", ["T", "R", "S"])
+            cid_std = save_connector(db, "PN-4P", "Standard 4P", "Molex", "female", 4, image_blob=tiny_png, image_mime="image/png")
+            cid_ref = save_connector(db, "PN-3P", "Referenced 3P", "Audio", "male", 3)
             wid = save_wire(db, "WIRE-2C", "2C Cable", "0.25 mm2", "Multi-core", ["RD", "BK"], image_blob=tiny_png, image_mime="image/png")
 
             conns_nb, wires_nb = load_catalog_maps(db, include_blobs=False)
@@ -314,12 +312,12 @@ class TestMainPageAndSignalGroups(unittest.TestCase):
             repo = HarnessRepository(db)
             repo.create_bundle(
                 Harness(dwg_no="STD-PROD-2000", title="Ref Harness", rev="A"),
-                endpoints=[HarnessEndpoint(harness_id=0, designator="X1", connector_id=cid_custom)],
+                endpoints=[HarnessEndpoint(harness_id=0, designator="X1", connector_id=cid_ref)],
                 cables=[HarnessCable(harness_id=0, cable_key="W1", wire_id=wid)],
                 connections=[],
             )
             with self.assertRaises(ValueError):
-                delete_connector(db, cid_custom)
+                delete_connector(db, cid_ref)
             with self.assertRaises(ValueError):
                 delete_wire(db, wid)
 
@@ -336,15 +334,7 @@ class TestMainPageAndSignalGroups(unittest.TestCase):
                 cat_view.save_connector()
                 updated_c = load_connector(db, cid_std)
                 assert updated_c is not None
-                self.assertEqual((updated_c.pin_count, updated_c.pins), (6, ["1", "2", "3", "4", "5", "6"]))
-
-                # Existing custom-pin connectors still load with their pin count and save canonically as 1..N
-                cat_view._populate_connector_editor(cid_custom)
-                self.assertEqual(cat_view.comp_conn_pins_cnt.value, 3)
-                cat_view.save_connector()
-                updated_custom = load_connector(db, cid_custom)
-                assert updated_custom is not None
-                self.assertEqual(updated_custom.pins, ["1", "2", "3"])
+                self.assertEqual((updated_c.pin_count, updated_c.effective_pins()), (6, ["1", "2", "3", "4", "5", "6"]))
 
                 # Delete confirmation shows persisted DB PN, not unsaved typed input
                 cat_view._populate_connector_editor(cid_std)

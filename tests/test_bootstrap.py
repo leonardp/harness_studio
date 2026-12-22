@@ -76,8 +76,8 @@ class TestBootstrapAndSchema(unittest.TestCase):
             db_file = Path(tmp) / "alt_pn.db"
             ensure_catalog_tables(db_file)
             with sqlite3.connect(str(db_file)) as conn:
-                cid = upsert_connector(conn, "CONN-TEST-1", "Test Connector", "D-Sub", "male", ["1", "2"], alt_part_numbers="ALT-1, ALT-2; ALT-1")
-                cid = upsert_connector(conn, "CONN-TEST-1-REV", "Test Connector Updated", "D-Sub", "male", ["1", "2"], alt_part_numbers=["ALT-3"], connector_id=cid)
+                cid = upsert_connector(conn, "CONN-TEST-1", "Test Connector", "D-Sub", "male", 2, alt_part_numbers="ALT-1, ALT-2; ALT-1")
+                cid = upsert_connector(conn, "CONN-TEST-1-REV", "Test Connector Updated", "D-Sub", "male", 2, alt_part_numbers=["ALT-3"], connector_id=cid)
                 wid = upsert_wire(conn, "WIRE-TEST-1", "Test Wire", "0.50 mm2", "Multi-core", ["BN", "BU"], alt_part_numbers=["W-ALT-1", "W-ALT-2"])
                 conn.commit()
 
@@ -277,9 +277,9 @@ class TestBootstrapAndSchema(unittest.TestCase):
             db_file = Path(tmp) / "img_catalog.db"
             bootstrap_component_library(db_file)
             with sqlite3.connect(str(db_file)) as conn:
-                cid_path = upsert_connector(conn, "IMG-CONN-1", "Image Connector", "D-Sub", "male", ["1", "2"], image_path="assets/de9.png")
+                cid_path = upsert_connector(conn, "IMG-CONN-1", "Image Connector", "D-Sub", "male", 2, image_path="assets/de9.png")
                 wid_path = upsert_wire(conn, "IMG-WIRE-1", "Image Cable", "0.25 mm2", "Multi-core", ["RD", "BK"], image_path="assets/cable.png")
-                cid_blob = upsert_connector(conn, "BLOB-CONN-1", "Blob Connector", "D-Sub", "male", ["1", "2"], image_blob=sample_png, image_mime="image/png")
+                cid_blob = upsert_connector(conn, "BLOB-CONN-1", "Blob Connector", "D-Sub", "male", 2, image_blob=sample_png, image_mime="image/png")
                 wid_blob = upsert_wire(conn, "BLOB-WIRE-1", "Blob Cable", "0.25 mm2", "Multi-core", ["RD", "BK"], image_blob=sample_png, image_mime="image/png")
                 conn.commit()
 
@@ -316,6 +316,7 @@ class TestBootstrapAndSchema(unittest.TestCase):
                 self.assertNotIn(img_col, cols["harnesses"])
             self.assertFalse({"shield_mode", "wirecount", "cable_type"} & cols["harness_cables"])
             self.assertNotIn("is_active", cols["harness_connections"])
+            self.assertNotIn("pins_json", cols["connectors"])
             self.assertTrue({"status", "external_link", "diagram_renderer"}.issubset(cols["harnesses"]))
             self.assertIn("has_case", cols["connectors"])
             self.assertIn("has_shield", cols["wires"])
@@ -356,8 +357,8 @@ class TestBootstrapAndSchema(unittest.TestCase):
         self.assertEqual(probe_image_dimensions(b"GIF89a" + struct.pack("<HH", 80, 120)), (80.0, 120.0))
         self.assertEqual(probe_image_dimensions(b'<svg viewBox="0 0 300 100"></svg>'), (300.0, 100.0))
 
-        c_tall = ConnectorSpec(id=1, part_number="C-TALL", name="Tall Conn", conn_type="Header", subtype="male", pin_count=2, pins=["1", "2"], image_blob=_fake_png(100, 200), image_mime="image/png")
-        c_wide = ConnectorSpec(id=2, part_number="C-WIDE", name="Wide Conn", conn_type="D-Sub", subtype="female", pin_count=2, pins=["1", "2"], image_blob=_fake_png(200, 100), image_mime="image/png")
+        c_tall = ConnectorSpec(id=1, part_number="C-TALL", name="Tall Conn", conn_type="Header", subtype="male", pin_count=2, image_blob=_fake_png(100, 200), image_mime="image/png")
+        c_wide = ConnectorSpec(id=2, part_number="C-WIDE", name="Wide Conn", conn_type="D-Sub", subtype="female", pin_count=2, image_blob=_fake_png(200, 100), image_mime="image/png")
         w_strip = WireSpec(id=1, part_number="W-STRIP", name="Strip Wire", gauge="0.25 mm2", wire_type="Multi-core", colors=["RD", "BK"], image_blob=_fake_png(400, 100), image_mime="image/png")
         w_med = WireSpec(id=2, part_number="W-MED", name="Med Wire", gauge="0.50 mm2", wire_type="Multi-core", colors=["BU", "BN"], image_blob=_fake_png(200, 100), image_mime="image/png")
 
@@ -402,8 +403,8 @@ class TestBootstrapAndSchema(unittest.TestCase):
             db_file = Path(tmp) / "case_shld.db"
             ensure_catalog_tables(db_file)
             with catalog_connection(db_file) as conn:
-                c_plain = upsert_connector(conn, "C-PLAIN", "Plain 2P", "Header", "male", ["1", "2"], has_case=False)
-                c_case = upsert_connector(conn, "C-CASE", "Shielded 2P", "D-Sub", "male", ["1", "2"], has_case=True)
+                c_plain = upsert_connector(conn, "C-PLAIN", "Plain 2P", "Header", "male", 2, has_case=False)
+                c_case = upsert_connector(conn, "C-CASE", "Shielded 2P", "D-Sub", "male", 2, has_case=True)
                 w_plain = upsert_wire(conn, "W-PLAIN", "Plain 2C", "0.25 mm2", "Multi-core", ["RD", "BK"], has_shield=False)
                 w_shld = upsert_wire(conn, "W-SHLD", "Shielded 2C", "0.25 mm2", "Shielded", ["RD", "BK"], has_shield=True)
 

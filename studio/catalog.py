@@ -38,23 +38,6 @@ def parse_alt_part_numbers(raw: str | list[str] | None) -> list[str]:
     return out
 
 
-def normalize_pin_labels(pins: list[str] | None, pin_count: int) -> list[str]:
-    """Normalize custom pin labels (preserving non-numeric labels like T, R, S) or default to '1'..'N'."""
-    count = max(1, int(pin_count))
-    if not pins:
-        return [str(i) for i in range(1, count + 1)]
-    seen: set[str] = set()
-    cleaned: list[str] = []
-    for p in pins:
-        tok = str(p).strip()
-        if tok and tok not in seen:
-            seen.add(tok)
-            cleaned.append(tok)
-    if not cleaned:
-        return [str(i) for i in range(1, count + 1)]
-    return cleaned
-
-
 @contextmanager
 def catalog_connection(
     db_path: Path = DEFAULT_DB_PATH,
@@ -95,7 +78,6 @@ def ensure_catalog_tables(db_path: Path = DEFAULT_DB_PATH) -> None:
                 conn_type TEXT NOT NULL,
                 subtype TEXT NOT NULL,
                 pin_count INTEGER NOT NULL,
-                pins_json TEXT NOT NULL,
                 rated_current_a REAL NOT NULL DEFAULT 3.0,
                 image_path TEXT NOT NULL DEFAULT '',
                 image_blob BLOB,
@@ -305,7 +287,7 @@ def upsert_connector(
     name: str,
     conn_type: str,
     subtype: str,
-    pins: list[str],
+    pin_count: int,
     alt_part_numbers: list[str] | str | None = None,
     connector_id: int | None = None,
     rated_current_a: float = 3.0,
@@ -332,8 +314,7 @@ def upsert_connector(
             ("name", name),
             ("conn_type", conn_type),
             ("subtype", subtype),
-            ("pin_count", len(pins)),
-            ("pins_json", json.dumps(pins)),
+            ("pin_count", max(1, int(pin_count))),
             ("rated_current_a", max(0.0, float(rated_current_a))),
             ("has_case", 1 if has_case else 0),
         ),
@@ -386,7 +367,7 @@ def save_connector(
     name: str,
     conn_type: str,
     subtype: str,
-    pins: list[str],
+    pin_count: int,
     *,
     alt_part_numbers: list[str] | str | None = None,
     connector_id: int | None = None,
@@ -406,7 +387,7 @@ def save_connector(
             name,
             conn_type,
             subtype,
-            pins,
+            pin_count,
             alt_part_numbers=alt_part_numbers,
             connector_id=connector_id,
             rated_current_a=rated_current_a,
@@ -481,8 +462,7 @@ def delete_wire(db_path: Path, wire_id: int) -> None:
 
 
 def _row_to_connector(row: Sequence[Any]) -> ConnectorSpec:
-    cid, pn, alts_json, name, ctype, sub, pcnt, pjson, cur_a, img_p, img_b, img_m, has_case_v = row
-    pins = json.loads(pjson) if pjson else [str(i) for i in range(1, int(pcnt) + 1)]
+    cid, pn, alts_json, name, ctype, sub, pcnt, cur_a, img_p, img_b, img_m, has_case_v = row
     alts = json.loads(alts_json) if alts_json else []
     return ConnectorSpec(
         id=int(cid),
@@ -490,7 +470,6 @@ def _row_to_connector(row: Sequence[Any]) -> ConnectorSpec:
         conn_type=str(ctype),
         subtype=str(sub),
         pin_count=int(pcnt),
-        pins=[str(x) for x in pins],
         part_number=str(pn or ""),
         alt_part_numbers=[str(x) for x in alts],
         rated_current_a=float(cur_a if cur_a is not None else 3.0),
@@ -527,7 +506,7 @@ def load_connector(db_path: Path, connector_id: int) -> ConnectorSpec | None:
     with catalog_connection(db_path) as conn:
         row = conn.execute(
             """
-            SELECT id, part_number, alt_part_numbers_json, name, conn_type, subtype, pin_count, pins_json,
+            SELECT id, part_number, alt_part_numbers_json, name, conn_type, subtype, pin_count,
                    rated_current_a, image_path, image_blob, image_mime, has_case
             FROM connectors WHERE id = ?
             """,
@@ -561,7 +540,7 @@ def load_catalog_maps(
     with catalog_connection(db_path) as conn:
         c_rows = conn.execute(
             f"""
-            SELECT id, part_number, alt_part_numbers_json, name, conn_type, subtype, pin_count, pins_json,
+            SELECT id, part_number, alt_part_numbers_json, name, conn_type, subtype, pin_count,
                    rated_current_a, image_path, {blob_col}, image_mime, has_case
             FROM connectors ORDER BY id
             """

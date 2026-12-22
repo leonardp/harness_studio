@@ -587,7 +587,6 @@ class AdminCatalogTabs:
             ui.notify("Connector Part Number and Name are required.", type="warning")
             return
         pin_cnt_val = max(1, safe_int(self.comp_conn_pins_cnt.value, 4))
-        pins = [str(i) for i in range(1, pin_cnt_val + 1)]
         cur_a_val = max(0.0, safe_float(self.comp_conn_cur_a.value, 3.0))
         alts = parse_alt_part_numbers(self.comp_conn_alt_pn.value)
         conn_img_val = (self.comp_conn_img.value or "").strip()
@@ -602,7 +601,7 @@ class AdminCatalogTabs:
                 name,
                 (self.comp_conn_type.value or "Generic").strip() or "Generic",
                 (self.comp_conn_sub.value or "female").strip() or "female",
-                pins,
+                pin_cnt_val,
                 alt_part_numbers=alts,
                 connector_id=target_conn_id,
                 rated_current_a=cur_a_val,

@@ -783,14 +783,19 @@ class PinTableView:
         self.net_count_badge.text = "0 rows"
 
     @staticmethod
-    def _sync_token_select(sel_el: Any, opts: list[str] | dict[str, str], *, enabled: bool = True) -> None:
+    def _sync_token_select(
+        sel_el: Any,
+        opts: list[str] | dict[str, str],
+        *,
+        enabled: bool = True,
+    ) -> None:
         if isinstance(opts, dict):
             if not enabled:
                 set_select_options(sel_el, {"": ""}, value="")
                 return
             cur_tok = str(sel_el.value or "").strip()
-            eff_dict = ({cur_tok: cur_tok} | opts) if (cur_tok and cur_tok not in opts) else dict(opts)
-            set_select_options(sel_el, eff_dict, value=cur_tok or next(iter(eff_dict), "1"))
+            eff_dict = dict(opts)
+            set_select_options(sel_el, eff_dict, value=cur_tok if cur_tok in eff_dict else next(iter(eff_dict), "1"))
             return
         if not enabled:
             set_select_options(sel_el, [""], value="")
@@ -836,7 +841,11 @@ class PinTableView:
 
         if structural:
             self._sync_token_select(row_w.fp_sel, pins_for_endpoint(cur_b, new_fe, c_by_id))
-            self._sync_token_select(row_w.cc_sel, core_options_for_cable(cur_b, new_ck, w_by_id) if new_ck else {}, enabled=bool(new_ck))
+            self._sync_token_select(
+                row_w.cc_sel,
+                core_options_for_cable(cur_b, new_ck, w_by_id) if new_ck else {},
+                enabled=bool(new_ck),
+            )
             self._sync_token_select(row_w.tp_sel, pins_for_endpoint(cur_b, new_te, c_by_id) if new_te else [], enabled=bool(new_te))
 
             new_max_a = max_path_current_a(cur_b, new_fe, new_ck, new_te, c_by_id, w_by_id)
@@ -954,9 +963,7 @@ class PinTableView:
 
                     if ck_val:
                         cc_opts = core_options_for_cable(bundle, ck_val, wires_by_id)
-                        if row.cable_core and row.cable_core not in cc_opts:
-                            cc_opts = {row.cable_core: row.cable_core} | cc_opts
-                        cc_val = row.cable_core or next(iter(cc_opts), "1")
+                        cc_val = row.cable_core if row.cable_core in cc_opts else next(iter(cc_opts), "1")
                     else:
                         cc_opts = {"": ""}
                         cc_val = ""

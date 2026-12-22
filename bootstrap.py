@@ -25,24 +25,24 @@ from studio.harness import (
     HarnessRepository,
 )
 
-_STARTER_CONNECTORS: dict[str, tuple[str, str, str, list[str], float, bool]] = {
-    "CONN-DE9-M": ("D-Sub DE-9 Male (Plug)", "D-Sub", "male", [str(i) for i in range(1, 10)], 3.0, False),
-    "CONN-DE9-F": ("D-Sub DE-9 Female (Receptacle)", "D-Sub", "female", [str(i) for i in range(1, 10)], 3.0, False),
-    "CONN-DE9-M-SHLD": ("D-Sub DE-9 Male (Plug, CASE/SHLD)", "D-Sub", "male", [str(i) for i in range(1, 10)], 3.0, True),
-    "CONN-DE9-F-SHLD": ("D-Sub DE-9 Female (Receptacle, CASE/SHLD)", "D-Sub", "female", [str(i) for i in range(1, 10)], 3.0, True),
-    "TERM-FERRULE-0.25": ("Crimp Ferrule 0.25 mm2 (24 AWG)", "Crimp Ferrule", "ferrule", ["1"], 3.0, False),
-    "TERM-FERRULE-0.50": ("Crimp Ferrule 0.50 mm2 (20 AWG)", "Crimp Ferrule", "ferrule", ["1"], 3.0, False),
-    "TERM-FERRULE-0.75": ("Crimp Ferrule 0.75 mm2 (18 AWG)", "Crimp Ferrule", "ferrule", ["1"], 3.0, False),
-    "TERM-FERRULE-1.00": ("Crimp Ferrule 1.00 mm2 (17 AWG)", "Crimp Ferrule", "ferrule", ["1"], 3.0, False),
-    "TERM-FERRULE-1.50": ("Crimp Ferrule 1.50 mm2 (16 AWG)", "Crimp Ferrule", "ferrule", ["1"], 3.0, False),
-    "TERM-TINNED-1P": ("Tinned Lead (Single Conductor)", "Tinned Lead", "tinned", ["1"], 3.0, False),
-    "TERM-TINNED-2P": ("Tinned Leads (2-Conductor)", "Tinned Lead", "tinned", ["1", "2"], 3.0, False),
-    "TERM-TINNED-4P": ("Tinned Leads (4-Conductor)", "Tinned Lead", "tinned", ["1", "2", "3", "4"], 3.0, False),
-    "CONN-KK254-3F": ("Molex KK 254 3-Pin Female", "Molex KK 254", "female", ["1", "2", "3"], 3.0, False),
-    "CONN-KK254-4F": ("Molex KK 254 4-Pin Female", "Molex KK 254", "female", ["1", "2", "3", "4"], 3.0, False),
-    "CONN-MICROFIT-4F": ("Molex Micro-Fit 3.0 4-Pin Female", "Molex Micro-Fit 3.0", "female", ["1", "2", "3", "4"], 3.0, False),
-    "CONN-BANANA-4MM-RD": ("4 mm Banana Plug (Red)", "Banana 4mm", "male", ["1"], 32.0, False),
-    "CONN-BANANA-4MM-BK": ("4 mm Banana Plug (Black)", "Banana 4mm", "male", ["1"], 32.0, False),
+_STARTER_CONNECTORS: dict[str, tuple[str, str, str, int, float, bool]] = {
+    "CONN-DE9-M": ("D-Sub DE-9 Male (Plug)", "D-Sub", "male", 9, 3.0, False),
+    "CONN-DE9-F": ("D-Sub DE-9 Female (Receptacle)", "D-Sub", "female", 9, 3.0, False),
+    "CONN-DE9-M-SHLD": ("D-Sub DE-9 Male (Plug, CASE/SHLD)", "D-Sub", "male", 9, 3.0, True),
+    "CONN-DE9-F-SHLD": ("D-Sub DE-9 Female (Receptacle, CASE/SHLD)", "D-Sub", "female", 9, 3.0, True),
+    "TERM-FERRULE-0.25": ("Crimp Ferrule 0.25 mm2 (24 AWG)", "Crimp Ferrule", "ferrule", 1, 3.0, False),
+    "TERM-FERRULE-0.50": ("Crimp Ferrule 0.50 mm2 (20 AWG)", "Crimp Ferrule", "ferrule", 1, 3.0, False),
+    "TERM-FERRULE-0.75": ("Crimp Ferrule 0.75 mm2 (18 AWG)", "Crimp Ferrule", "ferrule", 1, 3.0, False),
+    "TERM-FERRULE-1.00": ("Crimp Ferrule 1.00 mm2 (17 AWG)", "Crimp Ferrule", "ferrule", 1, 3.0, False),
+    "TERM-FERRULE-1.50": ("Crimp Ferrule 1.50 mm2 (16 AWG)", "Crimp Ferrule", "ferrule", 1, 3.0, False),
+    "TERM-TINNED-1P": ("Tinned Lead (Single Conductor)", "Tinned Lead", "tinned", 1, 3.0, False),
+    "TERM-TINNED-2P": ("Tinned Leads (2-Conductor)", "Tinned Lead", "tinned", 2, 3.0, False),
+    "TERM-TINNED-4P": ("Tinned Leads (4-Conductor)", "Tinned Lead", "tinned", 4, 3.0, False),
+    "CONN-KK254-3F": ("Molex KK 254 3-Pin Female", "Molex KK 254", "female", 3, 3.0, False),
+    "CONN-KK254-4F": ("Molex KK 254 4-Pin Female", "Molex KK 254", "female", 4, 3.0, False),
+    "CONN-MICROFIT-4F": ("Molex Micro-Fit 3.0 4-Pin Female", "Molex Micro-Fit 3.0", "female", 4, 3.0, False),
+    "CONN-BANANA-4MM-RD": ("4 mm Banana Plug (Red)", "Banana 4mm", "male", 1, 32.0, False),
+    "CONN-BANANA-4MM-BK": ("4 mm Banana Plug (Black)", "Banana 4mm", "male", 1, 32.0, False),
 }
 
 _STARTER_WIRES: dict[str, tuple[str, str, str, list[str], bool]] = {
@@ -103,9 +103,9 @@ _STARTER_SIGNAL_GROUPS: list[dict[str, Any]] = [
 
 
 def _upsert_starter_connector(conn: sqlite3.Connection, part_number: str) -> int:
-    name, conn_type, subtype, pins, rated_a, has_case = _STARTER_CONNECTORS[part_number]
+    name, conn_type, subtype, pin_count, rated_a, has_case = _STARTER_CONNECTORS[part_number]
     return upsert_connector(
-        conn, part_number, name, conn_type, subtype, pins, rated_current_a=rated_a, has_case=has_case
+        conn, part_number, name, conn_type, subtype, pin_count, rated_current_a=rated_a, has_case=has_case
     )
 
 

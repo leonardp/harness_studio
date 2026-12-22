@@ -12,7 +12,6 @@ from typing import Any, Iterator, Sequence
 
 from studio.images import sanitize_image_mime
 from studio.models import (
-    DEFAULT_DIAGRAM_RENDERER,
     EndpointRole,
     Harness,
     HarnessBundle,
@@ -194,16 +193,6 @@ class HarnessRepository:
                     return
         with self.transaction() as conn:
             conn.executescript(SCHEMA_SQL)
-            h_cols = {r["name"] for r in conn.execute("PRAGMA table_info(harnesses)").fetchall()}
-            if "diagram_renderer" not in h_cols:
-                try:
-                    conn.execute(
-                        f"ALTER TABLE harnesses ADD COLUMN diagram_renderer TEXT NOT NULL DEFAULT '{DEFAULT_DIAGRAM_RENDERER}'"
-                    )
-                except sqlite3.OperationalError as exc:
-                    if "duplicate column name" not in str(exc).lower():
-                        raise
-            conn.commit()
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
         post_key = sqlite_schema_cache_key(self.db_path)
         if post_key is not None:
@@ -217,7 +206,6 @@ class HarnessRepository:
 
     @staticmethod
     def _row_to_harness(r: sqlite3.Row, *, image_count: int | None = None) -> Harness:
-        keys = set(r.keys())
         return Harness(
             id=int(r["id"]),
             dwg_no=str(r["dwg_no"]),
@@ -232,7 +220,7 @@ class HarnessRepository:
             tol_m=float(r["tol_m"]),
             notes=str(r["notes"] or ""),
             hide_unconnected_pins=bool(r["hide_unconnected_pins"]),
-            diagram_renderer=normalize_diagram_renderer(r["diagram_renderer"]) if "diagram_renderer" in keys else DEFAULT_DIAGRAM_RENDERER,
+            diagram_renderer=normalize_diagram_renderer(r["diagram_renderer"]),
             updated_at=str(r["updated_at"] or ""),
             image_count=int(image_count or 0),
         )

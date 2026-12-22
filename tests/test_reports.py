@@ -39,7 +39,7 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
             db_file = Path(tmp) / "cont_catalog.db"
             ensure_catalog_tables(db_file)
             with sqlite3.connect(str(db_file)) as conn:
-                c_id = upsert_connector(conn, "CONN-3P", "3-Pin Connector", "Molex KK 254", "female", ["1", "2", "3"])
+                c_id = upsert_connector(conn, "CONN-3P", "3-Pin Connector", "Molex KK 254", "female", 3)
                 w_id = upsert_wire(conn, "WIRE-3C", "3-Core 0.25mm2", "0.25 mm2", "Multi-core", ["BN", "BU", "BK"])
                 conn.commit()
             repo = HarnessRepository(db_file)
@@ -124,8 +124,8 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
         self.assertEqual(normalize_signal_label("  CAN_H / CAN_L / CAN_H "), "CAN_H/CAN_L")
         self.assertEqual(normalize_signal_label("   "), "")
 
-        c1 = ConnectorSpec(id=1, name="Conn1", conn_type="Molex", subtype="KK", pin_count=2, pins=["1", "2"])
-        c2 = ConnectorSpec(id=2, name="Conn2", conn_type="Molex", subtype="KK", pin_count=2, pins=["1", "2"])
+        c1 = ConnectorSpec(id=1, name="Conn1", conn_type="Molex", subtype="KK", pin_count=2)
+        c2 = ConnectorSpec(id=2, name="Conn2", conn_type="Molex", subtype="KK", pin_count=2)
         w1 = WireSpec(id=1, name="Wire1", gauge="22 AWG", wire_type="Multi-core", colors=["RD", "BK"])
         bundle = HarnessBundle(
             harness=Harness(id=10, dwg_no="DWG-1010", rev="A", title="Signal Norm Test", length_m=0.5),
@@ -159,7 +159,7 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
         self.assertIn("<strong>CAN_H</strong>", mfg_html)
 
     def test_loop_continuity_and_union_find_isolation_collapsing(self) -> None:
-        c1 = ConnectorSpec(id=1, part_number="C-DE9", name="DE-9", conn_type="D-Sub", subtype="female", pin_count=9, pins=[str(i) for i in range(1, 10)])
+        c1 = ConnectorSpec(id=1, part_number="C-DE9", name="DE-9", conn_type="D-Sub", subtype="female", pin_count=9)
         w1 = WireSpec(id=1, part_number="W-3C", name="3-Core", gauge="0.25 mm2", wire_type="Multi-core", colors=["WH", "BN", "GN"])
 
         bundle = HarnessBundle(
@@ -215,7 +215,7 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
     def test_resistor_atr_window_isolation_safety_bom_and_svg(self) -> None:
         import xml.etree.ElementTree as ET
 
-        c1 = ConnectorSpec(id=1, part_number="C-DE9", name="DE-9", conn_type="D-Sub", subtype="female", pin_count=9, pins=[str(i) for i in range(1, 10)])
+        c1 = ConnectorSpec(id=1, part_number="C-DE9", name="DE-9", conn_type="D-Sub", subtype="female", pin_count=9)
         w1 = WireSpec(id=1, part_number="W-3C", name="3-Core", gauge="0.25 mm2", wire_type="Multi-core", colors=["WH", "BN", "GN"])
 
         bundle = HarnessBundle(
@@ -294,7 +294,7 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
         import io
         from studio.reports import build_bom_rows, render_bom_csv
 
-        c1 = ConnectorSpec(id=1, part_number="C-DE9", name="DE-9", conn_type="D-Sub", subtype="female", pin_count=9, pins=[str(i) for i in range(1, 10)], rated_current_a=3.0)
+        c1 = ConnectorSpec(id=1, part_number="C-DE9", name="DE-9", conn_type="D-Sub", subtype="female", pin_count=9, rated_current_a=3.0)
         w1 = WireSpec(id=1, part_number="W-3C", name="3-Core", gauge="0.25 mm2", wire_type="Multi-core", colors=["WH", "BN", "GN"], rated_current_a=2.5)
         bundle = HarnessBundle(
             harness=Harness(id=42, dwg_no="STD-PROD-1042", title="Artifact Test Harness", rev="A", length_m=0.75),
@@ -393,7 +393,7 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
         self.assertIn('<img ', img_out)
         self.assertIn('src="/reports/photo_1.img"', img_out)
 
-        conns_map = {1: ConnectorSpec(id=1, part_number="CONN-2P", name="2-Pin", conn_type="Header", subtype="female", pin_count=2, pins=["1", "2"])}
+        conns_map = {1: ConnectorSpec(id=1, part_number="CONN-2P", name="2-Pin", conn_type="Header", subtype="female", pin_count=2)}
         wires_map = {1: WireSpec(id=1, part_number="WIRE-2C", name="2-Core", gauge="0.25 mm2", wire_type="Multi-core", colors=["RD", "BK"])}
         bundle = HarnessBundle(
             harness=Harness(dwg_no="STD-PROD-1050", rev="A", title="MD Notes Test", length_m=0.5, tol_m=0.02, notes=md_notes),
@@ -521,7 +521,7 @@ class TestContinuityAcceptanceReport(unittest.TestCase):
         import shutil
         import subprocess
 
-        c1 = ConnectorSpec(id=1, name="2P", conn_type="Header", subtype="female", pin_count=2, pins=["1", "2"])
+        c1 = ConnectorSpec(id=1, name="2P", conn_type="Header", subtype="female", pin_count=2)
         w1 = WireSpec(id=1, name="2x0.25", gauge="0.25 mm2", colors=["BK", "RD"])
         bundle = HarnessBundle(
             harness=Harness(id=1, dwg_no="STD-PROD-1080", title="Pending Default Test", rev="A", length_m=0.5),
@@ -639,8 +639,8 @@ console.log(JSON.stringify({ res, afterDotPass, afterOlFail, afterPass, afterGar
             self.assertEqual(data["isoClear"], {"v": "PENDING", "fail": False})
 
     def test_signal_group_reference_series_min_rating_and_loop_formatting(self) -> None:
-        c_lo = ConnectorSpec(id=1, part_number="C-3A", name="3A Conn", conn_type="Molex", subtype="female", pin_count=2, pins=["1", "2"], rated_current_a=3.0)
-        c_hi = ConnectorSpec(id=2, part_number="C-32A", name="32A Banana", conn_type="Banana", subtype="male", pin_count=2, pins=["1", "2"], rated_current_a=32.0)
+        c_lo = ConnectorSpec(id=1, part_number="C-3A", name="3A Conn", conn_type="Molex", subtype="female", pin_count=2, rated_current_a=3.0)
+        c_hi = ConnectorSpec(id=2, part_number="C-32A", name="32A Banana", conn_type="Banana", subtype="male", pin_count=2, rated_current_a=32.0)
         w1 = WireSpec(id=1, part_number="W-1A", name="1A Wire", gauge="0.25 mm2", wire_type="Multi-core", colors=["BN", "BU", "BK"], rated_current_a=1.0)
         bundle = HarnessBundle(
             harness=Harness(id=1, dwg_no="STD-PROD-1002", title="Min Rating & Loop Ref", rev="A"),
@@ -666,7 +666,7 @@ console.log(JSON.stringify({ res, afterDotPass, afterOlFail, afterPass, afterGar
 
     def test_report_cache_invalidates_on_catalog_edits(self) -> None:
         clear_report_cache()
-        c1 = ConnectorSpec(id=1, part_number="PN-OLD", name="Old Name", conn_type="D-Sub", subtype="male", pin_count=2, pins=["1", "2"])
+        c1 = ConnectorSpec(id=1, part_number="PN-OLD", name="Old Name", conn_type="D-Sub", subtype="male", pin_count=2)
         w1 = WireSpec(id=1, part_number="W-OLD", name="Old Wire", gauge="0.25 mm2", wire_type="Multi-core", colors=["BN", "BU"])
         bundle = HarnessBundle(
             harness=Harness(id=1, dwg_no="STD-PROD-1000", title="Cache Test", rev="A", status=HarnessStatus.RELEASED),
@@ -683,7 +683,7 @@ console.log(JSON.stringify({ res, afterDotPass, afterOlFail, afterPass, afterGar
         self.assertIn("PN-OLD", mfg1)
         self.assertIn("W-OLD", mfg1)
 
-        c1_new = ConnectorSpec(id=1, part_number="PN-NEW", name="New Name", conn_type="D-Sub", subtype="male", pin_count=2, pins=["1", "2"])
+        c1_new = ConnectorSpec(id=1, part_number="PN-NEW", name="New Name", conn_type="D-Sub", subtype="male", pin_count=2)
         w1_new = WireSpec(id=1, part_number="W-NEW", name="New Wire", gauge="0.50 mm2", wire_type="Multi-core", colors=["BN", "BU"])
         _atr2, mfg2 = render_harness_reports_html(bundle, {1: c1_new}, {1: w1_new})
         self.assertIn("PN-NEW", mfg2)

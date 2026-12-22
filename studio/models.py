@@ -111,7 +111,6 @@ class ConnectorSpec:
     conn_type: str
     subtype: str
     pin_count: int
-    pins: list[str] = field(default_factory=list)
     part_number: str = ""
     alt_part_numbers: list[str] = field(default_factory=list)
     rated_current_a: float = 3.0
@@ -121,11 +120,9 @@ class ConnectorSpec:
     has_case: bool = False
 
     def effective_pins(self) -> list[str]:
-        """Return ordered pin labels, appending CASE when has_case is enabled."""
-        base = [str(p).strip() for p in self.pins if str(p).strip()]
-        if not base:
-            base = [str(i) for i in range(1, max(0, int(self.pin_count)) + 1)]
-        if self.has_case and not any(p.upper() == CASE_PIN_LABEL for p in base):
+        """Return ordered 1..N pin labels, appending CASE when has_case is enabled."""
+        base = [str(i) for i in range(1, max(0, int(self.pin_count)) + 1)]
+        if self.has_case:
             base.append(CASE_PIN_LABEL)
         return base
 

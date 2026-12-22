@@ -40,8 +40,8 @@ class TestCurrentFilteringAndPinPropagation(unittest.TestCase):
 
     def test_current_filtering_and_pin_label_propagation(self) -> None:
         with sqlite3.connect(str(self.db_path)) as conn:
-            c_low = upsert_connector(conn, "CONN-1A", "1A Signal Header", "Molex", "female", ["1", "2"], rated_current_a=1.0)
-            c_high = upsert_connector(conn, "CONN-25A", "25A Power Header", "Molex", "male", ["1", "2"], rated_current_a=25.0)
+            c_low = upsert_connector(conn, "CONN-1A", "1A Signal Header", "Molex", "female", 2, rated_current_a=1.0)
+            c_high = upsert_connector(conn, "CONN-25A", "25A Power Header", "Molex", "male", 2, rated_current_a=25.0)
             w_low = upsert_wire(conn, "WIRE-1A", "1A Signal Cable", "24 AWG", "Multi-core", ["WH", "BU"], rated_current_a=1.0)
             w_high = upsert_wire(conn, "WIRE-20A", "20A Power Cable", "12 AWG", "Multi-core", ["RD", "BK"], rated_current_a=20.0)
             conn.commit()
@@ -101,7 +101,7 @@ class TestCurrentFilteringAndPinPropagation(unittest.TestCase):
     def test_row_custom_signal_entry_and_multisignal_persistence(self) -> None:
         repo = HarnessRepository(self.db_path)
         with sqlite3.connect(str(self.db_path)) as conn:
-            c_id = upsert_connector(conn, "CONN-TEST-4", "Test 4-Pin Header", "Molex", "female", ["1", "2", "3", "4"], rated_current_a=3.0)
+            c_id = upsert_connector(conn, "CONN-TEST-4", "Test 4-Pin Header", "Molex", "female", 4, rated_current_a=3.0)
             w_id = upsert_wire(conn, "WIRE-TEST-4", "Test 4-Core Cable", "22 AWG", "Multi-core", ["RD", "BK", "WH", "BU"], rated_current_a=3.0)
             conn.commit()
         hid = repo.upsert_harness(Harness(dwg_no="STD-PROD-6601", rev="A", title="Row MultiSig Harness"))

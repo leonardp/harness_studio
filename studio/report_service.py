@@ -108,7 +108,6 @@ def _bundle_cache_sig(
                 v.conn_type,
                 v.subtype,
                 v.pin_count,
-                tuple(v.pins),
                 v.rated_current_a,
                 v.has_case,
                 v.image_path,

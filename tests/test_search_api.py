@@ -37,7 +37,7 @@ class TestHarnessSearchApi(unittest.TestCase):
         self.repo = HarnessRepository(self.db_path)
 
         with sqlite3.connect(str(self.db_path)) as conn:
-            self.cid = upsert_connector(conn, "CONN-4P", "4-Pin", "Generic", "male", ["1", "2", "3", "4"])
+            self.cid = upsert_connector(conn, "CONN-4P", "4-Pin", "Generic", "male", 4)
             self.wid = upsert_wire(conn, "WIRE-4C", "4-Core", "0.25 mm2", "Multi-core", ["BN", "WH", "BU", "BK"])
             conn.commit()
 

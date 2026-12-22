@@ -42,8 +42,8 @@ from studio.report_service import _ARTIFACT_ZIP_RE
 def _setup_sample_db(db_file: Path) -> tuple[HarnessRepository, int, dict, dict]:
     ensure_catalog_tables(db_file)
     with sqlite3.connect(str(db_file)) as conn:
-        c1_id = upsert_connector(conn, "CONN-3P-F", "3-Pin Female", "Molex KK 254", "female", ["1", "2", "3"])
-        c2_id = upsert_connector(conn, "CONN-3P-M", "3-Pin Male", "Molex KK 254", "male", ["1", "2", "3"])
+        c1_id = upsert_connector(conn, "CONN-3P-F", "3-Pin Female", "Molex KK 254", "female", 3)
+        c2_id = upsert_connector(conn, "CONN-3P-M", "3-Pin Male", "Molex KK 254", "male", 3)
         w_id = upsert_wire(conn, "WIRE-3C-025", "3-Core 0.25mm2", "0.25 mm2", "Multi-core", ["BN", "BU", "BK"])
         conn.commit()
 
@@ -167,7 +167,7 @@ class TestHarnessRepository(unittest.TestCase):
             )
 
         # Unknown connector_id emits MISSING_ENDPOINT without spurious PIN_OUT_OF_RANGE; empty from_pin emits PIN_OUT_OF_RANGE
-        c1 = ConnectorSpec(id=1, name="2P", conn_type="Header", subtype="female", pin_count=2, pins=["1", "2"])
+        c1 = ConnectorSpec(id=1, name="2P", conn_type="Header", subtype="female", pin_count=2)
         edge_bundle = HarnessBundle(
             harness=Harness(dwg_no="STD-PROD-1001", title="Val Edge", rev="A"),
             endpoints=[
@@ -223,7 +223,7 @@ class TestHarnessRepository(unittest.TestCase):
             ensure_catalog_tables(db_file)
             repo = HarnessRepository(db_file)
             with sqlite3.connect(str(db_file)) as conn:
-                cid = upsert_connector(conn, "C-DE9", "DE-9", "D-Sub", "female", [str(i) for i in range(1, 10)])
+                cid = upsert_connector(conn, "C-DE9", "DE-9", "D-Sub", "female", 9)
                 wid = upsert_wire(conn, "W-1C", "Single Wire", "0.25 mm2", "Single", ["RD"])
                 conn.commit()
             conns_map, wires_map = load_catalog_maps(db_file)
@@ -283,7 +283,7 @@ class TestHarnessRepository(unittest.TestCase):
             ensure_catalog_tables(db_file)
             repo = HarnessRepository(db_file)
             with sqlite3.connect(str(db_file)) as conn:
-                cid = upsert_connector(conn, "C-4P", "4-Pin", "Molex", "female", ["1", "2", "3", "4"])
+                cid = upsert_connector(conn, "C-4P", "4-Pin", "Molex", "female", 4)
                 wid = upsert_wire(conn, "W-2C", "2-Core", "0.25 mm2", "Multi-core", ["RD", "BK"])
                 conn.commit()
             conns_map, wires_map = load_catalog_maps(db_file)
@@ -338,7 +338,7 @@ class TestHarnessRepository(unittest.TestCase):
             db = Path(tmp) / "atomic.db"
             ensure_catalog_tables(db)
             with sqlite3.connect(str(db)) as conn:
-                cid = upsert_connector(conn, "C-1", "Conn", "D-Sub", "male", ["1", "2"])
+                cid = upsert_connector(conn, "C-1", "Conn", "D-Sub", "male", 2)
                 wid = upsert_wire(conn, "W-1", "Wire", "0.25 mm2", "Multi-core", ["RD", "BK"])
                 conn.commit()
             repo = HarnessRepository(db)
@@ -437,7 +437,7 @@ class TestHarnessRepository(unittest.TestCase):
             clear_harness_schema_cache()
             clear_catalog_schema_cache()
 
-            cid = save_connector(db, "C-SAVE-1", "Saved Conn", "D-Sub", "male", ["1", "2"])
+            cid = save_connector(db, "C-SAVE-1", "Saved Conn", "D-Sub", "male", 2)
             wid = save_wire(db, "W-SAVE-1", "Saved Wire", "0.25 mm2", "Multi-core", ["BN", "BU"])
             self.assertGreater(cid, 0)
             self.assertGreater(wid, 0)

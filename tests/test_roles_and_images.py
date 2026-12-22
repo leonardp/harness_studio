@@ -266,7 +266,7 @@ class TestRolesAndHarnessImages(unittest.TestCase):
 
         # Foreign-key enforcement via catalog_connection prevents deleting a referenced connector
         with catalog_connection(self.db_path) as conn:
-            cid = upsert_connector(conn, "CONN-FK-1", "FK Test Conn", "Header", "male", ["1", "2"])
+            cid = upsert_connector(conn, "CONN-FK-1", "FK Test Conn", "Header", "male", 2)
         self.repo.upsert_endpoint(HarnessEndpoint(self.hid_dwg, "X1", cid, EndpointRole.SOURCE, 1))
         with self.assertRaises(sqlite3.IntegrityError):
             with catalog_connection(self.db_path) as conn:
@@ -288,7 +288,7 @@ class TestRolesAndHarnessImages(unittest.TestCase):
 
     def test_editor_is_add_only_while_admin_can_update_and_delete(self) -> None:
         with catalog_connection(self.db_path) as conn:
-            cid = upsert_connector(conn, "CONN-EX-1", "Existing Conn", "Header", "male", ["1", "2"])
+            cid = upsert_connector(conn, "CONN-EX-1", "Existing Conn", "Header", "male", 2)
             wid = upsert_wire(conn, "WIRE-EX-1", "Existing Wire", "0.25 mm2", "Single", ["RD"])
         gid = upsert_signal_group(self.db_path, "Existing Group", max_current_a=10.0)
         add_signal_to_group(self.db_path, gid, "SIG_EX", typical_current_a=1.0)
@@ -299,8 +299,8 @@ class TestRolesAndHarnessImages(unittest.TestCase):
         # Catalog backend allow_update=False blocks updates on existing PN/group/signal
         with catalog_connection(self.db_path) as conn:
             for fn in (
-                lambda: upsert_connector(conn, "CONN-EX-1", "Hack", "Header", "male", ["1", "2"], allow_update=False),
-                lambda: upsert_connector(conn, "CONN-NEW-1", "Hack", "Header", "male", ["1", "2"], connector_id=cid, allow_update=False),
+                lambda: upsert_connector(conn, "CONN-EX-1", "Hack", "Header", "male", 2, allow_update=False),
+                lambda: upsert_connector(conn, "CONN-NEW-1", "Hack", "Header", "male", 2, connector_id=cid, allow_update=False),
                 lambda: upsert_wire(conn, "WIRE-EX-1", "Hack", "0.5 mm2", "Single", ["BK"], allow_update=False),
                 lambda: upsert_wire(conn, "WIRE-NEW-1", "Hack", "0.5 mm2", "Single", ["BK"], wire_id=wid, allow_update=False),
             ):
@@ -338,7 +338,7 @@ class TestRolesAndHarnessImages(unittest.TestCase):
 
     def test_post_save_status_workflow_and_strict_viewer_released_isolation(self) -> None:
         with sqlite3.connect(str(self.db_path)) as conn:
-            c1 = upsert_connector(conn, "C-2P", "2-Pin", "Header", "male", ["1", "2"])
+            c1 = upsert_connector(conn, "C-2P", "2-Pin", "Header", "male", 2)
             w1 = upsert_wire(conn, "W-2C", "2-Core", "0.25 mm2", "Multi-core", ["RD", "BK"])
             conn.commit()
         hid_rev_b = self.repo.upsert_harness(Harness(dwg_no="STD-PROD-1001-RB", title="Main Sensor Harness Rev B", rev="B", status=HarnessStatus.DRAFT))
@@ -479,7 +479,7 @@ class TestRolesAndHarnessImages(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             save_connector(
-                self.db_path, "PN-HTML", "Evil Conn", "D-Sub", "male", ["1", "2"],
+                self.db_path, "PN-HTML", "Evil Conn", "D-Sub", "male", 2,
                 image_blob=b"<html><script>alert(1)</script></html>", image_mime="text/html",
             )
 

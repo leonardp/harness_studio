@@ -46,7 +46,6 @@ _WIRE_COLOR_HEX: dict[str, str] = {
     "TQ": "#0891b2",
     "SR": "#94a3b8",
     "SL": "#94a3b8",
-    "SHIELD": "#475569",
     "SHLD": "#475569",
 }
 
@@ -142,13 +141,10 @@ def _resolve_core_color_tokens(
     core_tok: str,
     wire_spec: WireSpec | None,
 ) -> tuple[list[str], bool]:
-    """Resolve 1 or 2 IEC color codes for a cable core token and whether it matched a known color."""
+    """Resolve 1 or 2 IEC color codes for a canonical core token ('1'..'N' or 'SHLD')."""
     raw = str(core_tok or "").strip().upper()
-    if raw in ("SHIELD", "SHLD"):
-        return ["SHIELD"], True
-    parts = [p.strip() for p in raw.replace("-", "/").split("/") if p.strip()]
-    if parts and all(p in _WIRE_COLOR_HEX for p in parts):
-        return parts[:2], True
+    if raw == SHIELD_CORE_LABEL:
+        return [SHIELD_CORE_LABEL], True
     if wire_spec is not None and wire_spec.colors and raw.isdigit():
         idx = int(raw) - 1
         if 0 <= idx < len(wire_spec.colors):
@@ -163,7 +159,7 @@ def _color_tokens_for_core(
     core_tok: str,
     wire_spec: WireSpec | None,
 ) -> list[str]:
-    """Resolve 1 or 2 IEC color codes for a cable core token (by color name or 1-based index)."""
+    """Resolve 1 or 2 IEC color codes for a canonical cable core token ('1'..'N' or 'SHLD')."""
     tokens, _known = _resolve_core_color_tokens(core_tok, wire_spec)
     return tokens
 
@@ -319,7 +315,7 @@ def _build_diagram_inputs(
     for ep in endpoints:
         spec = conns_map.get(ep.connector_id)
         connected = connected_pins_by_ep.get(ep.designator, set())
-        if spec and (spec.pins or spec.pin_count):
+        if spec and spec.pin_count:
             all_ep_pins = spec.effective_pins()
             full_pin_count_by_ep[ep.designator] = len(all_ep_pins)
             if hide_unconnected_pins and connected:
