@@ -282,49 +282,48 @@ def pins_for_endpoint(bundle: HarnessBundle, desig: str, conns_by_id: dict[int, 
 
 
 def cores_for_cable(bundle: HarnessBundle, cable_key: str, wires_by_id: dict[int, Any]) -> list[str]:
+    """Return canonical 1..N cable core keys (plus SHLD when the wire is shielded)."""
     cab = next((c for c in bundle.cables if c.cable_key == cable_key), None)
     if cab is None:
         return ["1", "2", "3", "4"]
     wspec = wires_by_id.get(cab.wire_id)
-    cores: list[str] = []
-    if wspec and wspec.colors:
-        cores.extend([str(i) for i in range(1, len(wspec.colors) + 1)])
-        for col in wspec.colors:
-            tok = str(col).strip().upper()
-            if tok and tok not in cores:
-                cores.append(tok)
-    else:
-        wc = wspec.core_count if wspec is not None else 4
-        cores.extend([str(i) for i in range(1, wc + 1)])
-    has_shield = bool(wspec and wspec.has_shield)
-    if has_shield and SHIELD_CORE_LABEL not in cores:
+    wc = wspec.core_count if wspec is not None else 4
+    cores = [str(i) for i in range(1, wc + 1)]
+    if wspec and wspec.has_shield:
         cores.append(SHIELD_CORE_LABEL)
     return cores
+
+
+def core_options_for_cable(bundle: HarnessBundle, cable_key: str, wires_by_id: dict[int, Any]) -> dict[str, str]:
+    """Return ordered {core_key: display_label} options (e.g. '1': '1 (BN)', ..., 'SHLD': 'SHLD')."""
+    cab = next((c for c in bundle.cables if c.cable_key == cable_key), None)
+    if cab is None:
+        return {str(i): str(i) for i in range(1, 5)}
+    wspec = wires_by_id.get(cab.wire_id)
+    wc = wspec.core_count if wspec is not None else 4
+    colors = list(wspec.colors) if (wspec and wspec.colors) else []
+    opts: dict[str, str] = {}
+    for idx in range(1, wc + 1):
+        key = str(idx)
+        col = str(colors[idx - 1]).strip().upper() if idx - 1 < len(colors) else ""
+        opts[key] = f"{key} ({col})" if col else key
+    if wspec and wspec.has_shield:
+        opts[SHIELD_CORE_LABEL] = SHIELD_CORE_LABEL
+    return opts
 
 
 def physical_cores_for_cable(
     bundle: HarnessBundle,
     cable_key: str,
     wires_by_id: dict[int, Any],
-    *,
-    current_token: str = "",
 ) -> list[str]:
-    """Return non-overlapping physical conductor tokens for auto-stepping (never mixing numbers and color aliases)."""
+    """Return canonical 1..N physical conductor tokens (excluding SHLD) for auto-stepping."""
     cab = next((c for c in bundle.cables if c.cable_key == cable_key), None)
     if cab is None:
         return ["1", "2", "3", "4"]
     wspec = wires_by_id.get(cab.wire_id)
-    if wspec is None:
-        return ["1", "2", "3", "4"]
-    color_tokens: list[str] = []
-    for col in wspec.colors:
-        tok = str(col).strip().upper()
-        if tok and tok not in color_tokens:
-            color_tokens.append(tok)
-    cur = str(current_token or "").strip().upper()
-    if cur and cur in color_tokens:
-        return color_tokens
-    return [str(i) for i in range(1, wspec.core_count + 1)]
+    wc = wspec.core_count if wspec is not None else 4
+    return [str(i) for i in range(1, wc + 1)]
 
 
 def next_pin_token(cur_val: str, valid_pins: list[str]) -> str:

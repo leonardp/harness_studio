@@ -423,8 +423,10 @@ class TestBootstrapAndSchema(unittest.TestCase):
             )
             self.assertEqual(pins_for_endpoint(b_plain, "X1", conns_map), ["1", "2"])
             plain_cores = cores_for_cable(b_plain, "W1", wires_map)
-            self.assertEqual(plain_cores, ["1", "2", "RD", "BK"])
-            self.assertFalse({"s", SHIELD_CORE_LABEL} & set(plain_cores))
+            self.assertEqual(plain_cores, ["1", "2"])
+            self.assertFalse({"s", SHIELD_CORE_LABEL, "RD", "BK"} & set(plain_cores))
+            from studio.views.builder_draft import core_options_for_cable
+            self.assertEqual(core_options_for_cable(b_plain, "W1", wires_map), {"1": "1 (RD)", "2": "2 (BK)"})
 
             # Using CASE on a connector without has_case fails validation
             b_bad_case = HarnessBundle(
@@ -450,7 +452,11 @@ class TestBootstrapAndSchema(unittest.TestCase):
             )
             self.assertEqual(pins_for_endpoint(b_shld, "X1", conns_map), ["1", "2", CASE_PIN_LABEL])
             shld_cores = cores_for_cable(b_shld, "W1", wires_map)
-            self.assertIn(SHIELD_CORE_LABEL, shld_cores)
+            self.assertEqual(shld_cores, ["1", "2", SHIELD_CORE_LABEL])
+            self.assertEqual(
+                core_options_for_cable(b_shld, "W1", wires_map),
+                {"1": "1 (RD)", "2": "2 (BK)", SHIELD_CORE_LABEL: SHIELD_CORE_LABEL},
+            )
             self.assertNotIn("s", shld_cores)
             self.assertEqual(validate_harness_bundle(b_shld, conns_map, wires_map), [])
 

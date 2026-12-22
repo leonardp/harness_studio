@@ -24,6 +24,7 @@ from studio.search import expand_pin_tokens
 from studio.state import SessionState, set_select_options
 from studio.views.builder_draft import (
     compatible_signal_choices,
+    core_options_for_cable,
     cores_for_cable,
     format_multi_signal_tokens,
     max_path_current_a,
@@ -119,7 +120,7 @@ class PinTableView:
                     ui.label("From").classes("w-28 shrink-0")
                     ui.label("Pin").classes("w-24 shrink-0")
                     ui.label("Cable").classes("w-32 shrink-0")
-                    ui.label("Core").classes("w-24 shrink-0")
+                    ui.label("Core").classes("w-28 shrink-0")
                     ui.label("To").classes("w-28 shrink-0")
                     ui.label("Pin").classes("w-24 shrink-0")
                     ui.label("Resistor").classes("w-40 shrink-0")
@@ -148,7 +149,7 @@ class PinTableView:
             self.qa_fe = ui.select({"X1": "X1"}, label="From", value="X1").classes("w-24").props("dense outlined bg-white")
             self.qa_fp = ui.select(["1"], label="Pin", value="1", with_input=True, new_value_mode="add-unique").classes("w-24").props("dense outlined bg-white use-input hide-selected fill-input input-debounce=0")
             self.qa_ck = ui.select({"": "Direct / Loop", "W1": "W1"}, label="Cable", value="W1").classes("w-32").props("dense outlined bg-white")
-            self.qa_cc = ui.select(["1"], label="Core", value="1", with_input=True, new_value_mode="add-unique").classes("w-24").props("dense outlined bg-white use-input hide-selected fill-input input-debounce=0")
+            self.qa_cc = ui.select({"1": "1"}, label="Core", value="1").classes("w-28").props("dense outlined bg-white")
             self.qa_te = ui.select({"": "NC/Stub", "X2": "X2"}, label="To", value="X2").classes("w-28").props("dense outlined bg-white")
             self.qa_tp = ui.select(["1"], label="Pin", value="1", with_input=True, new_value_mode="add-unique").classes("w-24").props("dense outlined bg-white use-input hide-selected fill-input input-debounce=0")
 
@@ -258,14 +259,12 @@ class PinTableView:
             set_select_options(self.qa_fp, fp_list, value=fp_val)
 
             if str(ck_val or "").strip():
-                core_list = cores_for_cable(bundle, str(ck_val), wires_by_id)
+                core_opts = core_options_for_cable(bundle, str(ck_val), wires_by_id)
                 cur_cc = str(self.qa_cc.value or "").strip()
-                if cur_cc and cur_cc not in core_list:
-                    core_list = [cur_cc] + core_list
-                cc_val = cur_cc or (core_list[0] if core_list else "1")
-                set_select_options(self.qa_cc, core_list, value=cc_val)
+                cc_val = cur_cc if cur_cc in core_opts else next(iter(core_opts), "1")
+                set_select_options(self.qa_cc, core_opts, value=cc_val)
             else:
-                set_select_options(self.qa_cc, [""], value="")
+                set_select_options(self.qa_cc, {"": ""}, value="")
 
             if te_val:
                 tp_list = pins_for_endpoint(bundle, str(te_val), conns_by_id)
@@ -333,7 +332,7 @@ class PinTableView:
         draft = self.get_draft()
         conns = draft.bundle.connections
         hid_val = draft.bundle.harness.id or 0
-        cable_cores = physical_cores_for_cable(bundle, ck, wires_by_id, current_token=cc) if ck else []
+        cable_cores = physical_cores_for_cable(bundle, ck, wires_by_id) if ck else []
         cur_cc = cc
         last_tp = target_pins[-1]
         for idx_t, one_tp in enumerate(target_pins):
@@ -784,7 +783,15 @@ class PinTableView:
         self.net_count_badge.text = "0 rows"
 
     @staticmethod
-    def _sync_token_select(sel_el: Any, opts: list[str], *, enabled: bool = True) -> None:
+    def _sync_token_select(sel_el: Any, opts: list[str] | dict[str, str], *, enabled: bool = True) -> None:
+        if isinstance(opts, dict):
+            if not enabled:
+                set_select_options(sel_el, {"": ""}, value="")
+                return
+            cur_tok = str(sel_el.value or "").strip()
+            eff_dict = ({cur_tok: cur_tok} | opts) if (cur_tok and cur_tok not in opts) else dict(opts)
+            set_select_options(sel_el, eff_dict, value=cur_tok or next(iter(eff_dict), "1"))
+            return
         if not enabled:
             set_select_options(sel_el, [""], value="")
             return
@@ -829,7 +836,7 @@ class PinTableView:
 
         if structural:
             self._sync_token_select(row_w.fp_sel, pins_for_endpoint(cur_b, new_fe, c_by_id))
-            self._sync_token_select(row_w.cc_sel, cores_for_cable(cur_b, new_ck, w_by_id) if new_ck else [], enabled=bool(new_ck))
+            self._sync_token_select(row_w.cc_sel, core_options_for_cable(cur_b, new_ck, w_by_id) if new_ck else {}, enabled=bool(new_ck))
             self._sync_token_select(row_w.tp_sel, pins_for_endpoint(cur_b, new_te, c_by_id) if new_te else [], enabled=bool(new_te))
 
             new_max_a = max_path_current_a(cur_b, new_fe, new_ck, new_te, c_by_id, w_by_id)
@@ -946,14 +953,14 @@ class PinTableView:
                     ck_sel = ui.select(cable_choices, value=ck_val).classes("w-32 shrink-0").props("dense outlined")
 
                     if ck_val:
-                        cc_opts = list(cores_for_cable(bundle, ck_val, wires_by_id))
+                        cc_opts = core_options_for_cable(bundle, ck_val, wires_by_id)
                         if row.cable_core and row.cable_core not in cc_opts:
-                            cc_opts = [row.cable_core] + cc_opts
-                        cc_val = row.cable_core or (cc_opts[0] if cc_opts else "1")
+                            cc_opts = {row.cable_core: row.cable_core} | cc_opts
+                        cc_val = row.cable_core or next(iter(cc_opts), "1")
                     else:
-                        cc_opts = [""]
+                        cc_opts = {"": ""}
                         cc_val = ""
-                    cc_sel = ui.select(cc_opts, value=cc_val, with_input=True, new_value_mode="add-unique").classes("w-24 shrink-0").props("dense outlined use-input hide-selected fill-input input-debounce=0")
+                    cc_sel = ui.select(cc_opts, value=cc_val).classes("w-28 shrink-0").props("dense outlined")
 
                     te_val = row.to_endpoint if row.to_endpoint in to_endpoint_choices else ""
                     te_sel = ui.select(to_endpoint_choices, value=te_val).classes("w-28 shrink-0").props("dense outlined")

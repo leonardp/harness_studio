@@ -307,10 +307,10 @@ def populate_template_harnesses(db_path: Path = DEFAULT_DB_PATH) -> dict[str, in
     )
 
     split_bundle_conns = [
-        (1, "CAN_H", "X1", "1", "YE", "X4", "7"),
-        (2, "CAN_L", "X1", "2", "BU", "X4", "2"),
-        (3, "12V", "X1", "6", "RD", "X2", "1"),
-        (4, "GND", "X1", "7", "BK", "X3", "1"),
+        (1, "CAN_H", "X1", "1", "3", "X4", "7"),
+        (2, "CAN_L", "X1", "2", "4", "X4", "2"),
+        (3, "12V", "X1", "6", "1", "X2", "1"),
+        (4, "GND", "X1", "7", "2", "X3", "1"),
     ]
     split_conns: list[HarnessConnection] = [
         HarnessConnection(

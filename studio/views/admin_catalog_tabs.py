@@ -14,7 +14,6 @@ from studio.catalog import (
     load_catalog_maps,
     load_connector,
     load_wire,
-    normalize_pin_labels,
     parse_alt_part_numbers,
     save_connector,
     save_wire,
@@ -222,7 +221,6 @@ class AdminCatalogTabs:
                     self.comp_conn_sub = ui.input("Subtype / Gender", value="male").classes("w-40").props("dense outlined")
                     self.comp_conn_pins_cnt = ui.number("Pin Count", value=4, min=1, max=128, step=1).classes("w-28").props("dense outlined")
                     self.comp_conn_cur_a = ui.number("Rated Current (A)", value=3.0, min=0.0, max=200.0, step=0.25, format="%.2f").classes("w-36").props("dense outlined")
-                    self.comp_conn_pins_csv = ui.input("Pin Labels (comma-separated)", placeholder="Blank for 1..N (e.g. T, R, S)").classes("flex-1 min-w-52").props("dense outlined")
                     self.comp_conn_has_case, self.comp_conn_img = self._build_shield_and_image_controls(
                         kind_label="connector",
                         shield_tip="Include a CASE / shell shield terminal on this connector",
@@ -246,7 +244,6 @@ class AdminCatalogTabs:
                     {"name": "subtype", "label": "Gender / Subtype", "field": "subtype", "sortable": True, "align": "left"},
                     {"name": "pin_count", "label": "Pins", "field": "pin_count", "sortable": True, "align": "right"},
                     {"name": "rated_current_a", "label": "Rated (A)", "field": "rated_current_a", "sortable": True, "align": "right"},
-                    {"name": "pins_str", "label": "Pin Labels", "field": "pins_str", "sortable": False, "align": "left"},
                     {"name": "has_case_str", "label": "CASE / SHLD", "field": "has_case_str", "sortable": True, "align": "center"},
                     {"name": "image_path", "label": "Image", "field": "image_path", "sortable": True, "align": "left"},
                     {"name": "part_number", "label": "Part Number", "field": "part_number", "sortable": True, "align": "left"},
@@ -365,12 +362,6 @@ class AdminCatalogTabs:
         self.comp_conn_sub.value = c.subtype if c else "female"
         self.comp_conn_pins_cnt.value = c.pin_count if c else 4
         self.comp_conn_cur_a.value = float(c.rated_current_a) if c else 3.0
-        if c is not None:
-            norm_pins = normalize_pin_labels(c.pins, c.pin_count)
-            default_pins = [str(i) for i in range(1, max(1, int(c.pin_count)) + 1)]
-            self.comp_conn_pins_csv.value = "" if norm_pins == default_pins else ", ".join(norm_pins)
-        else:
-            self.comp_conn_pins_csv.value = ""
         self.comp_conn_has_case.value = bool(c.has_case) if c else False
         self.state.conn_img_blob = bytes(c.image_blob) if c else b""
         self.state.conn_img_mime = c.image_mime if c else ""
@@ -430,7 +421,6 @@ class AdminCatalogTabs:
                     "subtype": c.subtype,
                     "pin_count": int(c.pin_count),
                     "rated_current_a": round(float(c.rated_current_a), 2),
-                    "pins_str": ", ".join(c.pins),
                     "has_case_str": "CASE" if c.has_case else "—",
                     "image_path": c.image_path,
                 }
@@ -597,8 +587,7 @@ class AdminCatalogTabs:
             ui.notify("Connector Part Number and Name are required.", type="warning")
             return
         pin_cnt_val = max(1, safe_int(self.comp_conn_pins_cnt.value, 4))
-        raw_pins = [p.strip() for p in (self.comp_conn_pins_csv.value or "").split(",") if p.strip()]
-        pins = normalize_pin_labels(raw_pins, pin_cnt_val)
+        pins = [str(i) for i in range(1, pin_cnt_val + 1)]
         cur_a_val = max(0.0, safe_float(self.comp_conn_cur_a.value, 3.0))
         alts = parse_alt_part_numbers(self.comp_conn_alt_pn.value)
         conn_img_val = (self.comp_conn_img.value or "").strip()

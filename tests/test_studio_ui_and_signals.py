@@ -327,22 +327,24 @@ class TestMainPageAndSignalGroups(unittest.TestCase):
                 assert ctrl.admin_tabs is not None and ctrl.admin_tabs.catalog_view is not None
                 cat_view = ctrl.admin_tabs.catalog_view
 
-                # Loading standard 1..4 connector leaves comp_conn_pins_csv blank -> changing Pin Count 4 -> 6 works
+                # Tab 3 uses Pin Count only (1..N) with no separate Pin Labels input or column
+                self.assertFalse(hasattr(cat_view, "comp_conn_pins_csv"))
+                self.assertNotIn("pins_str", [col["name"] for col in cat_view.conn_table.columns])
                 cat_view._populate_connector_editor(cid_std)
-                self.assertEqual((cat_view.comp_conn_pins_csv.value, cat_view.comp_conn_pins_cnt.value), ("", 4))
+                self.assertEqual(cat_view.comp_conn_pins_cnt.value, 4)
                 cat_view.comp_conn_pins_cnt.value = 6
                 cat_view.save_connector()
                 updated_c = load_connector(db, cid_std)
                 assert updated_c is not None
                 self.assertEqual((updated_c.pin_count, updated_c.pins), (6, ["1", "2", "3", "4", "5", "6"]))
 
-                # Custom pins load verbatim and persist
+                # Existing custom-pin connectors still load with their pin count and save canonically as 1..N
                 cat_view._populate_connector_editor(cid_custom)
-                self.assertEqual(cat_view.comp_conn_pins_csv.value, "T, R, S")
+                self.assertEqual(cat_view.comp_conn_pins_cnt.value, 3)
                 cat_view.save_connector()
                 updated_custom = load_connector(db, cid_custom)
                 assert updated_custom is not None
-                self.assertEqual(updated_custom.pins, ["T", "R", "S"])
+                self.assertEqual(updated_custom.pins, ["1", "2", "3"])
 
                 # Delete confirmation shows persisted DB PN, not unsaved typed input
                 cat_view._populate_connector_editor(cid_std)

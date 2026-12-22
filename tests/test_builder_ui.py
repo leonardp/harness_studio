@@ -608,7 +608,9 @@ class TestBuilderAndHarnessesUI(unittest.TestCase):
             self.assertEqual(next(r for r in ht.table.rows if r["id"] == tpl2_id)["external_link_url"], "")
 
     def test_physical_cores_for_cable_and_reindex_draft_connections_unique_ids(self) -> None:
-        w = WireSpec(id=1, name="4C", gauge="0.25 mm2", colors=["BN", "WH", "BU", "BK"], has_shield=True)
+        from studio.views.builder_draft import core_options_for_cable
+
+        w = WireSpec(id=1, name="4C", gauge="0.25 mm2", colors=["BN", "WH", "BK", "BK"], has_shield=True)
         bundle = HarnessBundle(
             harness=Harness(id=1, dwg_no="STD-PROD-1003", title="Cores", rev="A"),
             cables=[HarnessCable(id=1, harness_id=1, cable_key="W1", wire_id=1)],
@@ -618,8 +620,11 @@ class TestBuilderAndHarnessesUI(unittest.TestCase):
                 HarnessConnection(id=-3, harness_id=1, seq=3, from_endpoint="X1", from_pin="3", to_endpoint="X2", to_pin="3"),
             ],
         )
-        self.assertEqual(physical_cores_for_cable(bundle, "W1", {1: w}, current_token="4"), ["1", "2", "3", "4"])
-        self.assertEqual(physical_cores_for_cable(bundle, "W1", {1: w}, current_token="BN"), ["BN", "WH", "BU", "BK"])
+        self.assertEqual(physical_cores_for_cable(bundle, "W1", {1: w}), ["1", "2", "3", "4"])
+        self.assertEqual(
+            core_options_for_cable(bundle, "W1", {1: w}),
+            {"1": "1 (BN)", "2": "2 (WH)", "3": "3 (BK)", "4": "4 (BK)", "SHLD": "SHLD"},
+        )
 
         draft = bundle_to_draft(bundle)
         draft.bundle.connections.pop(0)
@@ -655,6 +660,28 @@ class TestBuilderAndHarnessesUI(unittest.TestCase):
                 assert ctrl.builder_tab is not None and ctrl.builder_tab.view is not None
                 assert ctrl.admin_tabs is not None and ctrl.admin_tabs.catalog_view is not None
                 b_view, c_view = ctrl.builder_tab.view, ctrl.admin_tabs.catalog_view
+                assert b_view.pin_table.view is not None
+
+                # Quick-Add and inline Core selects show canonical 1..N keys with color labels (no duplicate color keys)
+                expected_core_opts = {"1": "1 (BN)", "2": "2 (BU)", "3": "3 (BK)"}
+                self.assertEqual(b_view.pin_table.view.qa_cc.options, expected_core_opts)
+                inline_cc_sel = next(
+                    e for e in walk_elems(b_view.pin_table.view.pin_table_container)
+                    if getattr(e, "_kind", None) == "select" and e.options == expected_core_opts
+                )
+                self.assertEqual(inline_cc_sel.value, "1")
+
+                # Legacy saved color token on a connection row is preserved in its dropdown instead of being clobbered
+                assert ctrl.state.draft_harness is not None
+                ctrl.state.draft_harness.bundle.connections[0].cable_core = "BK"
+                b_view.refresh_all(reload_form_fields=False)
+                legacy_cc_sel = next(
+                    e for e in walk_elems(b_view.pin_table.view.pin_table_container)
+                    if getattr(e, "_kind", None) == "select" and isinstance(e.options, dict) and "BK" in e.options
+                )
+                self.assertEqual(legacy_cc_sel.value, "BK")
+                ctrl.state.draft_harness.bundle.connections[0].cable_core = "1"
+                b_view.refresh_all(reload_form_fields=False)
 
                 # Endpoint rename updates connections referencing X1 -> J1
                 x1_inp = next(e for e in walk_elems(b_view.endpoints_container) if getattr(e, "placeholder", None) == "X1")
